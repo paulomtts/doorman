@@ -1,0 +1,28 @@
+from collections.abc import Callable
+from unittest.mock import Mock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.testclient import TestClient
+
+from app.modules.apps.contract import Admitted, Allowed, AppId, Passed
+from app.web.responses import invalid_request
+from app.web.routes import health, members, operator, registration, resources
+
+
+@pytest.fixture
+def client() -> Callable[..., TestClient]:
+    """The entry point around fake controllers: every caller is admitted as `billing` unless a test says otherwise."""
+
+    def build(access: object = None, **answers: object) -> TestClient:
+        web = FastAPI()
+        web.add_exception_handler(RequestValidationError, invalid_request)
+        defaults = {"authenticate": Admitted(AppId("billing")), "authenticate_operator": Allowed(), "throttle": Passed()}
+        web.state.apps = Mock(**{f"{name}.return_value": value for name, value in (defaults | answers).items()})
+        web.state.access = access or Mock()
+        for routes in (health, operator, registration, members, resources):
+            web.include_router(routes.router)
+        return TestClient(web, headers={"Authorization": "Bearer token"})
+
+    return build

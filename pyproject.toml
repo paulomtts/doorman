@@ -1,0 +1,32 @@
+[project]
+name = "doorman"
+version = "0.1.0"
+description = "Sign-in and access control for our apps, so no app builds them again."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "psycopg[binary]>=3.3.9",
+    "pyjwt[crypto]>=2.15.1",
+    "sqlmodel>=0.0.50",
+    "uvicorn>=0.55.0",
+]
+
+[tool.xarch]
+profile = "architecture/doorman/doorman.yaml"
+
+[tool.uv.sources]
+xarch = { git = "https://github.com/paulomtts/xarch", rev = "178950231e719ddc4dc4cc1826e71d69c2b2a7f3" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "xarch",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib"

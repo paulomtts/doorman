@@ -1,0 +1,40 @@
+[project]
+name = "doorman-client"
+version = "0.1.0"
+description = "Token verification and permission checks for apps that use doorman."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.28", "pyjwt[crypto]>=2.10"]
+
+[project.optional-dependencies]
+fastapi = ["fastapi>=0.115"]
+
+[dependency-groups]
+dev = ["pytest>=9", "pytest-asyncio>=1.0", "fastapi>=0.115", "ruff>=0.17"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/doorman_client"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "TID252", "ANN201", "T20", "DTZ", "RUF100", "PT"]
+
+[tool.ruff.lint.flake8-pytest-style]
+parametrize-names-type = "csv"
+
+[tool.ruff.lint.isort]
+known-first-party = ["doorman_client"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN201"]
