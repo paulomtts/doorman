@@ -1,38 +1,49 @@
 # doorman
 
-Sign-in and access control for our apps, so no app builds them again.
+doorman signs people in to your apps and tells each app who may do what, so no app builds that again.
 
-An app sends people to doorman to sign in, and asks it one question before it acts: may this person do this to this
-item? Accounts, invitations, roles and who was given what live in doorman; the app keeps only its own data.
+## What your app gets
 
-## What it does
+- **Sign-in.** Sign-in pages that show your app's title, colour and logo; sessions and sign-out; requests from other
+  sites refused; access tokens checked. One account works across every app it is invited to.
+- **Who gets in.** Only people you invite can sign in; a new account is emailed a link to set its password. Give
+  people roles across the whole app, remove them, and list your members.
+- **Who can do what.** Declare your kinds of items, their actions and your roles. Ask whether a person may act on an
+  item, share one item with one person, and list the items a person can see.
+- **Logs.** Your app's log lines appear in one shared log viewer, under your app's name, beside every other app's.
+- **Easy to plug in.** Describe your app in code and register it once. A Python SDK works with any framework or none;
+  other languages call the HTTP API. Calls that change things take one value or a list.
+- **Operator control.** An operator lets each app in with a one-time token, and can disable an app, enable it again
+  and renew its secret. After a leak, the app's members and grants can be listed to see what changed.
 
-- **Sign-in**: shared sign-in, password and reset pages, showing each app's own title, colour and logo.
-- **Members only**: only people an app invites can sign in to it; a new account is emailed a link to set its password.
-- **Permissions**: an app declares its item types, actions and roles, then asks whether a person may act on an item,
-  or which items they may see. Roles are given app-wide or on one item.
-- **Apps and operators**: an app registers itself with a one-time token from an operator, who can later disable it
-  or renew its secret.
-- **Logs**: an app's log lines reach a shared Grafana under the app's name.
-- **Python SDK** (`clients/python`): every call above, plus a `doorman` command. Other languages call the HTTP API.
+## An app using it
 
-## Under the hood
+```python
+from doorman_client import Branding, Definition, Doorman
 
-| Tool | What it does for us |
-|---|---|
-| [Keycloak](https://www.keycloak.org/) | Accounts, sign-in pages and tokens; our image adds a login theme and a members-only step |
-| [OpenFGA](https://openfga.dev/) | Who may do what on which item, one store per app |
-| [PostgreSQL](https://www.postgresql.org/) | Stores Keycloak's, OpenFGA's and doorman's data |
-| [FastAPI](https://fastapi.tiangolo.com/), [Uvicorn](https://www.uvicorn.org/) | doorman's HTTP API and its server |
-| [SQLModel](https://sqlmodel.tiangolo.com/), [psycopg](https://www.psycopg.org/), [Alembic](https://alembic.sqlalchemy.org/) | doorman's tables, the Postgres driver, and schema checks |
-| [HTTPX](https://www.python-httpx.org/), [PyJWT](https://pyjwt.readthedocs.io/) | Calls to the other services, and token checks (in doorman and the SDK) |
-| [Grafana Loki](https://grafana.com/oss/loki/) | Stores log lines |
-| [Grafana Alloy](https://grafana.com/docs/alloy/latest/) | Collects containers' log lines and sends them on |
-| [Grafana](https://grafana.com/oss/grafana/) | Where people read the logs, signed in through Keycloak |
-| [Mailpit](https://mailpit.axllent.org/) | Catches every email the local stack sends |
-| [uv](https://docs.astral.sh/uv/), [MkDocs Material](https://squidfunk.github.io/mkdocs-material/) | Python packaging, and this documentation site |
+doorman = Doorman(Definition(
+    name="notes",
+    redirect_uris=["http://localhost:9100/callback"],
+    resources={"note": ["read", "write"]},
+    roles={"owner": ["note:read", "note:write"], "reader": ["note:read"]},
+    branding=Branding(title="Notes", accent="#7e57c2"),
+))
 
-## Run it locally
+# In your request handlers, whatever the framework:
+start = await doorman.sessions.start()               # send the browser to start.url to sign in
+user = await doorman.sessions.user(method, headers)  # who is signed in
+
+await doorman.items.register("note", note_id, owner=user, role="owner")
+await doorman.require(user, "note:write", note_id)   # raises unless doorman says yes
+
+ana = await doorman.members.invite("ana@example.com")  # a new account is emailed a link
+await doorman.items.grant("note", note_id, ana, "reader")
+readable = [i async for i in doorman.items.visible_to(user, "note:read")]
+```
+
+Register it once, with a one-time token from an operator: `uv run doorman register myapp.main:doorman`.
+
+## Run it
 
 You need Docker and uv.
 
@@ -42,21 +53,14 @@ docker compose up -d --build
 uv run --project clients/python python deploy/e2e.py   # optional end-to-end check, about a minute
 ```
 
-doorman is then at http://localhost:8000 (API docs at `/docs`). This is a local development setup only: plain
-HTTP, Keycloak in development mode, every port bound to this machine.
+doorman is then at http://localhost:8000. This is for local development only: plain HTTP, every port bound to this
+machine.
+
+Built on Keycloak, OpenFGA and Grafana Loki.
 
 ## Documentation
 
-The guide is at https://paulomtts.github.io/doorman/ (or `uv run --group docs mkdocs serve`, then
-http://127.0.0.1:8001).
-
-- [Build an App](https://paulomtts.github.io/doorman/getting-started/build-an-app/): from an empty folder to a
-  signed-in person, with notes, sharing and logs
-- [Guide](https://paulomtts.github.io/doorman/guide/definition/): definition, sign-in, permissions, logs
-- [For operators](https://paulomtts.github.io/doorman/operators/): the stack, letting apps in, cutting them off
-- [Python SDK](https://paulomtts.github.io/doorman/reference/python-client/) and
-  [HTTP API](https://paulomtts.github.io/doorman/reference/http-api/)
-- Design notes, not published: `docs/project/`, `docs/rules/`, `docs/superpowers/specs/`
+https://paulomtts.github.io/doorman/
 
 ## Licence
 
