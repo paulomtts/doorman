@@ -225,7 +225,12 @@ ANSWERS = {
         ),
         pytest.param("get", "/deliveries/d1", None, "read", ReadDeliveries("billing", ("d1",)), id="read one"),
         pytest.param(
-            "post", "/deliveries/read", {"ids": ["d1", "d2", "d1"]}, "read", ReadDeliveries("billing", ("d1", "d2", "d1")), id="read"
+            "post",
+            "/deliveries/read",
+            {"ids": ["d1", "d2", "d1"]},
+            "read",
+            ReadDeliveries("billing", ("d1", "d2")),
+            id="read, each ID once",
         ),
         pytest.param("get", "/deliveries", None, "list", ListDeliveries("billing"), id="the first page"),
         pytest.param(
@@ -381,12 +386,24 @@ def test_sends_are_counted_apart_and_once_for_each_target(client, body, targets)
     assert counted == [("send-ip:testclient", 1200, 1), ("send-app:billing", 600, 1), *extra]
 
 
-def test_more_targets_than_a_send_may_name_are_left_for_the_module_to_refuse(client):
-    relay = Mock(send=Mock(return_value=Rejected("Send to 1 to 100 apps.")))
+@pytest.mark.parametrize(
+    "to",
+    [
+        pytest.param([f"app-{i}" for i in range(101)], id="101 apps"),
+        pytest.param(["shop"] * 101, id="one app named 101 times"),
+        pytest.param(["shop"] * 150, id="one app named 150 times"),
+    ],
+)
+def test_a_send_naming_more_than_100_apps_is_refused_before_it_is_counted_or_sent(client, to):
+    relay = Mock()
     web = client(relay=relay)
-    page = web.post("/jobs", json=JOB | {"to": [f"app-{i}" for i in range(101)]})
-    assert shown(page) == {"detail": "Send to 1 to 100 apps."}
+    page = web.post("/jobs", json=JOB | {"to": to})
+    assert ([problem["loc"] for problem in shown(page)["detail"]], page.status_code) == (
+        [["body", "to", "str"], ["body", "to", "list[str]"]],
+        422,
+    )
     assert [call.args[0].amount for call in web.app.state.apps.throttle.call_args_list] == [1, 1]
+    assert relay.mock_calls == []
 
 
 def test_a_send_over_the_limit_is_refused_whole(client):
@@ -401,9 +418,9 @@ def test_a_send_over_the_limit_is_refused_whole(client):
 
 OTHER_ROUTES = [
     pytest.param("get", "/deliveries/d1", None, "read", DeliveriesRead((SHOP,)), id="reading one"),
-    pytest.param("post", "/deliveries/read", IDS, "read", DeliveriesRead((SHOP,)), id="reading"),
+    pytest.param("post", "/deliveries/read", {"ids": ["d1"]}, "read", DeliveriesRead((SHOP,)), id="reading"),
     pytest.param("get", "/deliveries", None, "list", DeliveriesListed((), None), id="listing"),
-    pytest.param("post", "/deliveries/cancel", IDS, "cancel", Cancelled(()), id="cancelling"),
+    pytest.param("post", "/deliveries/cancel", {"ids": ["d1"]}, "cancel", Cancelled(()), id="cancelling"),
 ]
 
 
@@ -413,6 +430,46 @@ def test_reading_listing_and_cancelling_are_counted_as_calls(client, method, pat
     web.request(method.upper(), path, json=body)
     counted = [(call.args[0].key, call.args[0].limit, call.args[0].amount) for call in web.app.state.apps.throttle.call_args_list]
     assert counted == [("ip:testclient", 1200, 1), ("app:billing", 600, 1)]
+
+
+ID_LISTS = [
+    pytest.param("/deliveries/read", "read", DeliveriesRead(()), id="reading"),
+    pytest.param("/deliveries/cancel", "cancel", Cancelled(()), id="cancelling"),
+]
+
+
+@pytest.mark.parametrize("path, name, result", ID_LISTS)
+def test_a_list_of_ids_counts_once_for_each_id(client, path, name, result):
+    relay = Mock(**{f"{name}.return_value": result})
+    web = client(relay=relay)
+    web.post(path, json={"ids": ["d1", "d2", "d1", "d3"]})
+    counted = [(call.args[0].key, call.args[0].limit, call.args[0].amount) for call in web.app.state.apps.throttle.call_args_list]
+    assert counted == [("ip:testclient", 1200, 1), ("app:billing", 600, 1), ("app:billing", 600, 2), ("ip:testclient", 1200, 2)]
+    assert getattr(relay, name).call_args.args[0].ids == ("d1", "d2", "d3")
+
+
+@pytest.mark.parametrize("path, name, result", ID_LISTS)
+def test_a_list_of_ids_over_the_limit_is_refused_whole(client, path, name, result):
+    relay = Mock()
+    web = client(relay=relay)
+    web.app.state.apps.throttle.return_value = None
+    web.app.state.apps.throttle.side_effect = lambda counted: Passed() if counted.counts_refused else Limited(30)
+    page = web.post(path, json={"ids": ["d1", "d2"]})
+    assert (page.status_code, page.headers["Retry-After"], shown(page)) == (429, "30", {"detail": "Too many requests."})
+    assert relay.mock_calls == []
+
+
+@pytest.mark.parametrize("path, name, result", ID_LISTS)
+@pytest.mark.parametrize(
+    "ids", [pytest.param([f"d{i}" for i in range(101)], id="101 IDs"), pytest.param(["d1"] * 101, id="one ID 101 times")]
+)
+def test_a_list_of_more_than_100_ids_is_refused_before_it_is_counted_or_sent(client, path, name, result, ids):
+    relay = Mock()
+    web = client(relay=relay)
+    page = web.post(path, json={"ids": ids})
+    assert ([problem["loc"] for problem in shown(page)["detail"]], page.status_code) == ([["body", "ids"]], 422)
+    assert [call.args[0].amount for call in web.app.state.apps.throttle.call_args_list] == [1, 1]
+    assert relay.mock_calls == []
 
 
 EVERY_ROUTE = [pytest.param("post", "/jobs", JOB, "send", Sent({}, {}), id="sending"), *OTHER_ROUTES]

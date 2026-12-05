@@ -10,8 +10,8 @@ from doorman_client.transport import AppCalls, json_of
 
 Spend = str | tuple[str, int] | Mapping[str, int] | Iterable[str | tuple[str, int]]
 """Credits to take from the sender's balances for each job: a balance's name (one credit), a name and an amount
-(`("events:acme", 5)`), a mapping of names to amounts, or a list of names and pairs, a name given twice spending
-twice."""
+(`("events:acme", 5)`), a mapping of names to amounts, or a list of names and pairs. A name given twice spends
+once, as `credits.take` takes it; given with two amounts, it is a `ValueError`."""
 
 
 @dataclass(frozen=True)
@@ -110,12 +110,13 @@ def _spent(spend: object) -> dict[str, int]:
         pairs = [_one(spend)]
     else:
         pairs = [_one(each) for each in listed(spend, "balance to spend from")]
-    total: dict[str, int] = {}
+    spent: dict[str, int] = {}
     for balance, amount in pairs:
         if not isinstance(balance, str) or not isinstance(amount, int) or isinstance(amount, bool):
             raise ValueError("Spend whole numbers of credits from balances named as text.")
-        total[balance] = total.get(balance, 0) + amount
-    return total
+        if spent.setdefault(balance, amount) != amount:
+            raise ValueError(f"A balance to spend from is given two amounts: {balance}.")
+    return spent
 
 
 def _pair(value: object) -> bool:

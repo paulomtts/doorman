@@ -2,12 +2,13 @@ import json
 from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.modules.apps.application.controller import AppsController
 from app.modules.apps.contract import Admitted
 from app.modules.relay.application.controller import RelayController
 from app.modules.relay.contract import (
+    MOST_IDS,
     MOST_TARGETS,
     CancelDeliveries,
     Cancelled,
@@ -51,13 +52,13 @@ async def known_fields_only(request: Request) -> None:
 
 class IdsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    ids: list[str]
+    ids: list[str] = Field(max_length=MOST_IDS)
 
 
 @router.post("/jobs")
 def send(
     request: Request,
-    to: Annotated[str | list[str], Body()],
+    to: Annotated[str | Annotated[list[str], Field(max_length=MOST_TARGETS)], Body()],
     name: Annotated[str, Body()],
     payload: Annotated[Any, Body()] = None,
     max_wait: Annotated[StrictInt | None, Body()] = None,
@@ -71,8 +72,7 @@ def send(
     """One job for each app named, each of which must accept the job's name from the sender. The payload goes on as
     the JSON text of the value sent, its letters as they are: a payload is measured as that text's UTF-8 bytes."""
     targets = (to,) if isinstance(to, str) else tuple(dict.fromkeys(to))
-    if len(targets) <= MOST_TARGETS:
-        per_entry(request, apps, caller.app, "send-", len(targets), PER_APP, PER_ADDRESS)
+    per_entry(request, apps, caller.app, "send-", len(targets), PER_APP, PER_ADDRESS)
     try:
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     except RecursionError:
@@ -107,9 +107,15 @@ def read_one(id: str, caller: Admitted = Depends(calling_app), relay: RelayContr
 
 
 @router.post("/deliveries/read")
-def read(body: IdsBody, caller: Admitted = Depends(calling_app), relay: RelayController = Depends(relay_controller)) -> dict:
+def read(
+    body: IdsBody,
+    request: Request,
+    caller: Admitted = Depends(calling_app),
+    relay: RelayController = Depends(relay_controller),
+    apps: AppsController = Depends(apps_controller),
+) -> dict:
     """Each delivery named, once, in the order named; 404 when one is not among those the app sent."""
-    match relay.read(ReadDeliveries(caller.app, tuple(body.ids))):
+    match relay.read(ReadDeliveries(caller.app, _counted(request, apps, caller, body.ids))):
         case DeliveriesRead(deliveries):
             return {"deliveries": [_shown(delivery) for delivery in deliveries]}
         case failure:
@@ -133,14 +139,27 @@ def list_deliveries(
 
 
 @router.post("/deliveries/cancel")
-def cancel(body: IdsBody, caller: Admitted = Depends(calling_app), relay: RelayController = Depends(relay_controller)) -> dict:
+def cancel(
+    body: IdsBody,
+    request: Request,
+    caller: Admitted = Depends(calling_app),
+    relay: RelayController = Depends(relay_controller),
+    apps: AppsController = Depends(apps_controller),
+) -> dict:
     """Cancels each delivery named that the app sent and that still waits; `cancelled` names those that were. One in
     flight, final, or not the app's is not cancelled."""
-    match relay.cancel(CancelDeliveries(caller.app, tuple(body.ids))):
+    match relay.cancel(CancelDeliveries(caller.app, _counted(request, apps, caller, body.ids))):
         case Cancelled(ids):
             return {"cancelled": list(ids)}
         case failure:
             _refuse(failure)
+
+
+def _counted(request: Request, apps: AppsController, caller: Admitted, ids: list[str]) -> tuple[str, ...]:
+    """The IDs once each, counted once each against the app's and the address's limits before anything is done."""
+    unique = tuple(dict.fromkeys(ids))
+    per_entry(request, apps, caller.app, "", len(unique), PER_APP, PER_ADDRESS)
+    return unique
 
 
 def _sendable(name: str) -> str:

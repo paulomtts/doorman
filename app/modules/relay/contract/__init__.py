@@ -35,10 +35,11 @@ from app.modules.relay.contract.results import (
     Unreachable,
 )
 from app.modules.relay.contract.views import Attempt, DeliveryView
-from app.modules.relay.domain.published import MOST_TARGETS
+from app.modules.relay.domain.published import MOST_IDS, MOST_TARGETS
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 __all__ = [
+    "MOST_IDS",
     "MOST_TARGETS",
     "Attempt",
     "Busy",

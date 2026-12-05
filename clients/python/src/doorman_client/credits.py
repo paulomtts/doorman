@@ -1,5 +1,6 @@
 """`doorman.credits`: named balances of credits an app keeps in doorman, taken, given back and charged in one step."""
 
+import builtins
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import overload
@@ -131,9 +132,9 @@ class Credits:
     @overload
     async def read(self, name: str) -> Balance: ...
     @overload
-    async def read(self, name: Iterable[str]) -> list[Balance]: ...
+    async def read(self, name: Iterable[str]) -> builtins.list[Balance]: ...
 
-    async def read(self, name: str | Iterable[str]) -> Balance | list[Balance]:
+    async def read(self, name: str | Iterable[str]) -> Balance | builtins.list[Balance]:
         """The balance named as of now, or with a list, each in the order named. A name doorman does not hold raises
         `DoormanError` with status 404."""
         names = _names(name)
@@ -147,7 +148,7 @@ class Credits:
         """Removes the balance named, or each of a list; a name doorman does not hold is passed over."""
         await self._calls.call("POST", "/credits/delete", json={"names": list(_names(name))})
 
-    async def list(self, *, prefix: str = "", after: str | None = None) -> list[Balance]:
+    async def list(self, *, prefix: str = "", after: str | None = None) -> builtins.list[Balance]:
         """One page of up to 100 of the app's balances as of now, in name order, those whose name begins with
         `prefix` (case counts). For the next page, give the last name of this one as `after`; a page shorter than
         100 is the last.

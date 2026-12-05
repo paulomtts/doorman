@@ -35,7 +35,8 @@ async def test_one_target_answers_one_id_and_a_list_answers_each(doorman, server
         pytest.param({"labels:acme": 2, "events:acme": 5}, {"labels:acme": 2, "events:acme": 5}, id="a mapping"),
         pytest.param(["labels:acme", ("events:acme", 5)], {"labels:acme": 1, "events:acme": 5}, id="a list of both"),
         pytest.param(("labels:acme", "events:acme"), {"labels:acme": 1, "events:acme": 1}, id="a tuple of two names"),
-        pytest.param(["labels:acme", "labels:acme"], {"labels:acme": 2}, id="a name twice spends twice"),
+        pytest.param(["labels:acme", "labels:acme"], {"labels:acme": 1}, id="a name twice spends once, as credits.take takes it"),
+        pytest.param([("labels:acme", 3), ("labels:acme", 3)], {"labels:acme": 3}, id="a pair twice spends once"),
     ],
 )
 async def test_spend_is_written_three_ways(doorman, server, spend, sent_as):
@@ -116,6 +117,9 @@ async def test_an_answer_that_misses_a_target_is_an_error(doorman, server):
         pytest.param(lambda d: d.jobs.send("shop", "print-label", spend=("labels", True)), "whole numbers", id="an amount as a bool"),
         pytest.param(lambda d: d.jobs.send("shop", "print-label", spend={"labels": "1"}), "whole numbers", id="an amount as text"),
         pytest.param(lambda d: d.jobs.send("shop", "print-label", spend={7: 1}), "named as text", id="a balance's name that is not text"),
+        pytest.param(
+            lambda d: d.jobs.send("shop", "print-label", spend=["labels", ("labels", 5)]), "two amounts", id="one balance, two amounts"
+        ),
         pytest.param(lambda d: d.jobs.send("shop", "print-label", spend=[("labels", 1, 2)]), "its name and an amount", id="a triple"),
         pytest.param(lambda d: d.jobs.send("shop", "print-label", float("nan")), "JSON value", id="a payload that is not JSON"),
     ],

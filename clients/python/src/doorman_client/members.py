@@ -1,5 +1,6 @@
 """`doorman.members`: who belongs to the app, with which app-wide roles."""
 
+import builtins
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import overload
@@ -91,7 +92,7 @@ class Members:
         within(len(people))
         await self._calls.call("POST", "/members/remove", json={"user_ids": list(people)})
 
-    async def list(self) -> list[Member]:
+    async def list(self) -> builtins.list[Member]:
         """Everyone holding one of the app's roles, read at once. doorman allows 10 listings a minute for each app."""
         rows = json_of(await self._calls.call("GET", "/members"))["members"]
         return [Member(row["user_id"], row["email"], frozenset(row["roles"])) for row in rows]

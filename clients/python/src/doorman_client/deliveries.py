@@ -1,6 +1,7 @@
 """Deliveries: what doorman delivers to an app, a job sent to it or an event it subscribed to, checked as it arrives;
 and what became of the deliveries the app sent."""
 
+import builtins
 import json
 from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -74,9 +75,9 @@ class Deliveries:
     @overload
     async def get(self, id: str) -> DeliveryStatus: ...
     @overload
-    async def get(self, id: Iterable[str]) -> list[DeliveryStatus]: ...
+    async def get(self, id: Iterable[str]) -> builtins.list[DeliveryStatus]: ...
 
-    async def get(self, id: str | Iterable[str]) -> DeliveryStatus | list[DeliveryStatus]:
+    async def get(self, id: str | Iterable[str]) -> DeliveryStatus | builtins.list[DeliveryStatus]:
         """The delivery with this ID as of now, or with a list of up to 100, each once in the order named.
 
         Example:
@@ -98,7 +99,7 @@ class Deliveries:
             raise DoormanError(None, "doorman did not answer every delivery named.")
         return found
 
-    async def cancel(self, id: str | Iterable[str]) -> list[str]:
+    async def cancel(self, id: str | Iterable[str]) -> builtins.list[str]:
         """Cancels the delivery with this ID, or each of a list of up to 100, if it still waits. Returns the IDs of
         those cancelled: one in flight, already final, or not this app's is not cancelled, and is not an error."""
         answer = json_of(await self._calls.call("POST", "/deliveries/cancel", json={"ids": list(_ids(id))}))

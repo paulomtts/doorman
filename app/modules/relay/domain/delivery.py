@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from app.modules.relay.domain.errors import DeliveriesInvalid, PayloadTooLarge, SendInvalid
 from app.modules.relay.domain.peer import Peer
-from app.modules.relay.domain.published import MOST_TARGETS
+from app.modules.relay.domain.published import MOST_IDS, MOST_TARGETS
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 PENDING, DELIVERING, DELIVERED, FAILED, EXPIRED, CANCELLED = "pending", "delivering", "delivered", "failed", "expired", "cancelled"
@@ -20,8 +20,8 @@ MOST_FROM_ONE, MOST_WAITING, MOST_IN_FLIGHT, MOST_A_PAGE = 1000, 10_000, 4, 100
 """Pending for one receiver from one sender, and in all; attempts in flight to one receiver; deliveries listed a page."""
 RECEIVERS_A_ROUND = 100
 """Receivers a claim lists to visit, oldest first, until its room is used."""
-MOST_IDS, LONGEST_ID = 100, 100
-"""Deliveries named in one call; characters of an ID a caller names."""
+LONGEST_ID = 100
+"""Characters of an ID a caller names."""
 MOST_SPENT, LONGEST_BALANCE, MOST_CREDITS = 100, 200, 10**12
 """Balances one send spends from; characters of a balance's name; credits spent from one."""
 NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
