@@ -50,7 +50,7 @@ class Claiming(Protocol):
     def take(self, ids: tuple[str, ...], now: int) -> Mapping[str, int]:
         """Makes each of these rows that is still `pending` and whose `expires_at` is after `now` `delivering`, adds
         one to its attempts and sets its lease to `now` + `LEASE`; returns the attempt number of each taken, by ID.
-        `now` is read again just before, since the token may have taken a while to come."""
+        `now` is the time the claim began."""
         ...
 
 
@@ -87,7 +87,8 @@ class Queue(Protocol):
 
     def claiming(self, receiver: str, now: int) -> AbstractContextManager[Claiming | None]:
         """One transaction holding `claim:<receiver>`, taken without waiting; None, and nothing done, when another
-        dispatcher holds it. The transaction commits when the block ends, and rolls back if it raises."""
+        dispatcher holds it. The transaction commits when the block ends, and rolls back if it raises; a commit that
+        fails raises `Unavailable` on leaving the block, and then nothing in it happened."""
         ...
 
     def finish(self, id: str, attempts: int, status: str, http_status: int | None, due_at: int | None, now: int) -> Record | None:
@@ -97,12 +98,13 @@ class Queue(Protocol):
         ...
 
     def sweeping(self) -> AbstractContextManager[bool]:
-        """Tries the `sweep` lock without waiting; whether this process holds it for the block."""
+        """Tries the `sweep` lock without waiting; whether this process holds it for the block. The lock is held on a
+        connection of its own and opens no transaction: each step of the sweep commits on its own."""
         ...
 
     def expire(self, now: int) -> tuple[Record, ...]:
         """Makes every `pending` row whose `expires_at` has come `expired`; returns those it changed. A `delivering`
-        row is never expired."""
+        row is never expired. In a transaction of its own, committed before it returns."""
         ...
 
     def routes(self) -> tuple[tuple[str, str, str, str], ...]:
@@ -110,10 +112,11 @@ class Queue(Protocol):
         ...
 
     def cancel_route(self, kind: str, sender: str, receiver: str, name: str, now: int) -> tuple[Record, ...]:
-        """Makes every `pending` row of this route `cancelled`; returns those it changed."""
+        """Makes every `pending` row of this route `cancelled`; returns those it changed. In a transaction of its own,
+        committed before it returns."""
         ...
 
     def forget(self, now: int) -> None:
         """Removes the payload of each delivery final for 3 days, each delivery final for 30, and each key older than a
-        day."""
+        day. In a transaction of its own; it may be run again at any time."""
         ...

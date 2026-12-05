@@ -52,7 +52,8 @@ class FakeQueue:
     `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
     receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
     seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran. `failing` names calls
-    that raise `Unavailable`: a method's name, or `claim:<receiver>` for one receiver's claim."""
+    that raise `Unavailable`: a method's name, `claim:<receiver>` for the start of one receiver's claim, or
+    `commit:<receiver>` for its commit (the fake's changes are not undone)."""
 
     def __init__(
         self,
@@ -138,6 +139,7 @@ class FakeQueue:
     def claiming(self, receiver, now):
         self._answer(f"claim:{receiver}")
         yield None if receiver in self.claimed else FakeClaiming(self, receiver, now)
+        self._answer(f"commit:{receiver}")
 
     def finish(self, id, attempts, status, http_status, due_at, now):
         self._answer()

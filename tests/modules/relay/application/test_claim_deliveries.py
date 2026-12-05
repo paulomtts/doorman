@@ -169,6 +169,15 @@ def desk(*numbers, **fields):
             Unreachable(),
             id="the database fails before anything was claimed",
         ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], failing={"commit:crm"}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1),)),
+            id="a claim whose commit fails hands out none of its attempts",
+        ),
+        pytest.param(
+            dict(queued=shop(1), failing={"commit:shop"}), ClaimDeliveries(20), Unreachable(), id="the only claim fails to commit"
+        ),
         pytest.param(dict(queued=shop(1), down=True), ClaimDeliveries(20), Unreachable(), id="the database is down"),
     ],
 )
@@ -217,10 +226,43 @@ def test_a_lapsed_lease_is_put_back(peers, after):
     assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == after
 
 
-def test_no_token_is_asked_for_when_there_is_nothing_to_deliver():
+@pytest.mark.parametrize(
+    "peers",
+    [
+        pytest.param(SHOP_DISABLED, id="a disabled receiver"),
+        pytest.param(PEERS[1:], id="a receiver that is gone"),
+    ],
+)
+def test_no_token_is_asked_for(peers):
     tokens = FakeCallbackTokens()
-    controller(queued=shop(1, status=DELIVERING, attempts=6, lease=NOW_S), tokens=tokens).claim(ClaimDeliveries(20))
+    queue = FakeQueue(queued=shop(1, status=DELIVERING, attempts=1, lease=NOW_S), disabled={peer.name for peer in peers if peer.disabled})
+    controller(peers=peers, queue=queue, tokens=tokens).claim(ClaimDeliveries(20))
     assert tokens.asked == []
+
+
+def test_the_token_is_fetched_before_the_claim_begins():
+    queue, tokens = FakeQueue(queued=shop(1), claimed={"shop"}), FakeCallbackTokens()
+    controller(queue=queue, tokens=tokens).claim(ClaimDeliveries(20))
+    assert tokens.asked == ["shop"]
+
+
+def test_without_a_token_a_job_that_lost_its_consent_is_still_cancelled_and_recorded():
+    queue, outcomes = FakeQueue(queued=shop(1)), Mock(spec=Outcomes)
+    controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes, tokens=FakeCallbackTokens(none_for=("shop",))).claim(
+        ClaimDeliveries(20)
+    )
+    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+    assert queue.rows[an_id(1)].status == CANCELLED
+
+
+def test_a_claim_whose_commit_fails_hands_out_and_records_nothing_of_it():
+    queue, outcomes = (
+        FakeQueue(queued=[*shop(1), *crm(2, status=DELIVERING, attempts=6, lease=NOW_S), *crm(3)], failing={"commit:crm"}),
+        Mock(spec=Outcomes),
+    )
+    claimed = controller(queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
+    assert claimed == Claimed((attempt(1),))
+    outcomes.record.assert_not_called()
 
 
 def test_time_is_read_again_for_each_receiver_and_for_the_lease():

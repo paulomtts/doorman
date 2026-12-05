@@ -20,11 +20,12 @@ class DispatchService:
 
     def claim(self, room: int) -> tuple[Attempt, ...]:
         """Up to `room` attempts, at most `MOST_IN_FLIGHT` in flight to any one receiver, visiting the receivers due in
-        turn, oldest first, until the room is used. Each receiver's lapsed leases are put back first, whatever else;
-        the callback token is asked for only when there is something to deliver, and with none nothing is taken. A
-        receiver whose claim another dispatcher holds is passed over. Time is read again for each receiver. What a claim
-        made final is recorded once its transaction has committed. When the database fails, what was already claimed is
-        handed out; with nothing claimed, the failure is raised."""
+        turn, oldest first, until the room is used. The callback token of a receiver that exists and is enabled is
+        fetched before its claim begins, so no lock waits on Keycloak; time is read after it. Under the claim, lapsed
+        leases are put back and deliveries that lost their consent cancelled whatever the token; with no token nothing
+        is taken. A receiver whose claim another dispatcher holds is passed over. A claim's attempts are handed out, and
+        what it made final recorded, only once its transaction has committed. When the database fails, what was already
+        committed is handed out; with nothing, the failure is raised."""
         if room <= 0:
             return ()
         attempts: list[Attempt] = []
@@ -32,15 +33,20 @@ class DispatchService:
         for receiver in self._queue.due(self._now(), RECEIVERS_A_ROUND):
             if len(attempts) >= room:
                 break
+            to = self._peer(receiver, peers)
+            token = self._tokens.token_for(receiver) if to is not None and not to.disabled else None
+            claimed: list[Attempt] = []
             final: list[Record] = []
             try:
-                with self._queue.claiming(receiver, self._now()) as claiming:
+                now = self._now()
+                with self._queue.claiming(receiver, now) as claiming:
                     if claiming is not None:
-                        attempts += self._claim_for(claiming, receiver, room - len(attempts), peers, final)
+                        claimed = self._claim_for(claiming, receiver, token, room - len(attempts), now, peers, final)
             except Unavailable:
                 if not attempts:
                     raise
                 break
+            attempts += claimed
             for record in final:
                 self._outcomes.record(record)
         return tuple(attempts)
@@ -80,10 +86,19 @@ class DispatchService:
             self._queue.forget(now)
             return len(expired), cancelled
 
-    def _claim_for(self, claiming: Claiming, receiver: str, room: int, peers: dict[str, Peer | None], final: list[Record]) -> list[Attempt]:
+    def _claim_for(
+        self,
+        claiming: Claiming,
+        receiver: str,
+        token: str | None,
+        room: int,
+        now: int,
+        peers: dict[str, Peer | None],
+        final: list[Record],
+    ) -> list[Attempt]:
         """Under the receiver's claim: lost leases put back, then its due deliveries that still have consent taken, up
-        to its free places and `room`; those that lost it cancelled. A disabled receiver gets nothing, and its
-        deliveries wait. Every delivery made final is added to `final`."""
+        to its free places and `room`, when there is a token; those that lost it cancelled. A disabled receiver gets
+        nothing, and its deliveries wait. Every delivery made final is added to `final`."""
         final += claiming.put_back()
         to = self._peer(receiver, peers)
         places = min(MOST_IN_FLIGHT - claiming.in_flight(), room)
@@ -99,12 +114,9 @@ class DispatchService:
                 going.append((job, address[0]))
         if refused:
             final += claiming.cancel(tuple(refused))
-        if not going:
+        if not going or token is None:
             return []
-        token = self._tokens.token_for(receiver)
-        if token is None:
-            return []
-        taken = claiming.take(tuple(job.id for job, _ in going), self._now())
+        taken = claiming.take(tuple(job.id for job, _ in going), now)
         return [
             Attempt(job.id, receiver, taken[job.id], url, token, DeliveryRules.body(job, taken[job.id]))
             for job, url in going
