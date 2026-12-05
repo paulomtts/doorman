@@ -39,7 +39,8 @@ class DeliveryRow(SQLModel, table=True):
 
 
 class PublicationRow(SQLModel, table=True):
-    """One publish of an event, whose copies are deliveries."""
+    """One publish of an event, whose copies are deliveries. `key` is the publisher's key, cleared a day after it was
+    accepted; the row is deleted 30 days after it was accepted, once none of its copies is left."""
 
     __tablename__ = "publications"
     __table_args__ = (UniqueConstraint("publisher", "key", name="uq_publications_publisher_key"),)
@@ -48,6 +49,9 @@ class PublicationRow(SQLModel, table=True):
     event: str
     key: str | None = None
     copies: int = 0
+    skipped: list | None = Field(default=None, sa_column=Column(JSON))
+    """The names of the subscribers left out because their queue was full, so a key seen again answers with them.
+    Internal: the publisher is told only how many."""
     spent: dict | None = Field(default=None, sa_column=Column(JSON))
     refunded: bool = False
     accepted_at: int = Field(sa_type=BigInteger)

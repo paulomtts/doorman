@@ -5,17 +5,27 @@ from app.modules.relay.application.ports.callbacks import Callbacks
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.application.ports.peers import Peers
 from app.modules.relay.application.ports.queue import Claiming, Queue
+from app.modules.relay.application.ports.subscriptions import Subscriptions
 from app.modules.relay.contract import Attempt
-from app.modules.relay.domain.delivery import DELIVERED, MOST_IN_FLIGHT, RECEIVERS_A_ROUND, DeliveryRules, Record
+from app.modules.relay.domain.delivery import DELIVERED, EVENT, MOST_IN_FLIGHT, RECEIVERS_A_ROUND, DeliveryRules, Record, Subscription
 from app.modules.relay.domain.peer import Peer
 
 
 class DispatchService:
-    """What a dispatcher claims, what came of each attempt, and the sweep. Consent and whether the apps are enabled are
-    read again at every claim and every sweep, never kept from the send."""
+    """What a dispatcher claims, what came of each attempt, and the sweep. Consent, an event copy's subscription and
+    whether the apps are enabled are read again at every claim and every sweep, never kept from the send."""
 
-    def __init__(self, peers: Peers, queue: Queue, tokens: CallbackTokens, callbacks: Callbacks, outcomes: Outcomes, clock: Clock):
-        self._peers, self._queue, self._tokens, self._callbacks = peers, queue, tokens, callbacks
+    def __init__(
+        self,
+        peers: Peers,
+        queue: Queue,
+        subscriptions: Subscriptions,
+        tokens: CallbackTokens,
+        callbacks: Callbacks,
+        outcomes: Outcomes,
+        clock: Clock,
+    ):
+        self._peers, self._queue, self._subscriptions, self._tokens, self._callbacks = peers, queue, subscriptions, tokens, callbacks
         self._outcomes, self._clock = outcomes, clock
 
     def claim(self, room: int) -> tuple[Attempt, ...]:
@@ -79,7 +89,7 @@ class DispatchService:
                 self._outcomes.record(record)
             cancelled = 0
             for kind, sender, receiver, name in self._queue.routes():
-                if DeliveryRules.endpoint(kind, name, self._peer(sender, peers), self._peer(receiver, peers)) is None:
+                if self._endpoint(kind, sender, receiver, name, peers) is None:
                     changed = self._queue.cancel_route(kind, sender, receiver, name, now)
                     for record in changed:
                         self._outcomes.record(record)
@@ -107,7 +117,7 @@ class DispatchService:
             return []
         going, refused = [], []
         for job in claiming.candidates(places):
-            endpoint = DeliveryRules.endpoint(job.kind, job.name, self._peer(job.sender, peers), to)
+            endpoint = self._endpoint(job.kind, job.sender, receiver, job.name, peers)
             address = None if endpoint is None or to is None else to.address(endpoint)
             if address is None:
                 refused.append(job.id)
@@ -123,6 +133,13 @@ class DispatchService:
             for job, url in going
             if job.id in taken
         ]
+
+    def _endpoint(self, kind: str, sender: str, receiver: str, name: str, peers: dict[str, Peer | None]) -> str | None:
+        """Where a delivery of this route goes now; for an event's copy, the receiver's subscription is read anew."""
+        subscription: Subscription | None = None
+        if kind == EVENT:
+            subscription = self._subscriptions.get(receiver, sender, name)
+        return DeliveryRules.endpoint(kind, name, self._peer(sender, peers), self._peer(receiver, peers), subscription)
 
     def _peer(self, name: str, peers: dict[str, Peer | None]) -> Peer | None:
         """The app as it is now, read once a claim or a sweep."""

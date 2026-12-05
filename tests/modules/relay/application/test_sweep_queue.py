@@ -7,7 +7,7 @@ import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import Busy, SweepQueue, Swept, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EXPIRED, PENDING
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, EXPIRED, PENDING, Subscription
 from tests.fakes.relay import FakeQueue
 from tests.modules.relay.application.helpers import PEERS, controller, queued
 from tests.modules.relay.builders import NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
@@ -28,6 +28,11 @@ MIXED = [
 ]
 """For shop from billing: one waiting its turn, one waiting for a retry; one for crm from billing; one in flight; one
 that shop sent itself."""
+BILLING_PUBLISHES = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund": ("shop",)}), PEERS[2])
+BILLING_STOPS_LISTING = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund": ("crm",)}), PEERS[2])
+HEARD = Subscription("billing", "refund", "shop", "jobs")
+COPIES = [queued(1, kind=EVENT), queued(2, kind=EVENT)]
+"""Two copies of `billing`'s event `refund` for `shop`."""
 
 
 @pytest.mark.parametrize(
@@ -73,6 +78,21 @@ that shop sent itself."""
             dict(queued=MIXED, peers=BILLING_DISABLED, sweep_busy=True), SweepQueue(), Busy(), id="another process holds the sweep"
         ),
         pytest.param(dict(queued=MIXED, down=True), SweepQueue(), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(queued=COPIES, peers=BILLING_PUBLISHES, subscribed=[HEARD]), SweepQueue(), Swept(0, 0), id="event copies with consent wait"
+        ),
+        pytest.param(
+            dict(queued=COPIES, peers=BILLING_PUBLISHES),
+            SweepQueue(),
+            Swept(0, 2),
+            id="copies whose subscription was removed are cancelled",
+        ),
+        pytest.param(
+            dict(queued=COPIES, peers=BILLING_STOPS_LISTING, subscribed=[HEARD]),
+            SweepQueue(),
+            Swept(0, 2),
+            id="copies whose subscriber was taken off the publisher's list are cancelled",
+        ),
     ],
 )
 def test_sweep_queue(given, when, then):

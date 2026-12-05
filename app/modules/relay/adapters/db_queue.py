@@ -1,13 +1,14 @@
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
-from sqlmodel import and_, case, col, delete, func, or_, select, union_all, update
+from sqlmodel import and_, case, col, delete, exists, func, or_, select, union_all, update
 
 from app.kernel.errors import Unavailable
-from app.modules.relay.application.ports.queue import Accepted
+from app.modules.relay.application.ports.queue import Accepted, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERING,
+    EVENT,
     EXPIRED,
     FAILED,
     LEASE,
@@ -35,6 +36,7 @@ PAYLOAD_KEPT, RECORD_KEPT = 3 * DAY, 30 * DAY
 SWEEP = "relay:sweep"
 """The sweep's lock. An app's own lock is its bare name, which never holds a colon."""
 D = DeliveryRow
+P = PublicationRow
 
 
 class DbQueue:
@@ -59,6 +61,29 @@ class DbQueue:
             if accepted is not None:
                 return accepted
         raise Unavailable("The send could not be written.")
+
+    def published(self, publisher: str, key: str, now: int) -> Publication | None:
+        with transaction(self._engine) as session:
+            return self._published(session, publisher, key, now)
+
+    def publish(
+        self,
+        publication: PublicationId,
+        publisher: str,
+        event: str,
+        copies: tuple[Waiting, ...],
+        key: str | None,
+        spend: Mapping[str, int],
+        now: int,
+    ) -> Publication:
+        """Tried again once, as `accept` is, when another publish under the same key wrote first and its answer is gone
+        by the time it is read."""
+        for _ in range(2):
+            with transaction(self._engine) as session:
+                published = self._publish(session, publication, publisher, event, copies, key, now)
+            if published is not None:
+                return published
+        raise Unavailable("The publish could not be written.")
 
     def get(self, sender: str, ids: tuple[str, ...]) -> tuple[Record, ...]:
         with transaction(self._engine) as session:
@@ -159,12 +184,10 @@ class DbQueue:
         with transaction(self._engine) as session:
             session.exec(update(D).where(col(D.finished_at) <= now - PAYLOAD_KEPT, col(D.payload).is_not(None)).values(payload=None))
             session.exec(delete(D).where(col(D.finished_at) <= now - RECORD_KEPT))
+            copies_left = exists().where(col(D.publication_id) == col(P.id))
+            session.exec(delete(P).where(col(P.accepted_at) <= now - RECORD_KEPT, ~copies_left))
             session.exec(update(D).where(col(D.key).is_not(None), col(D.accepted_at) <= now - KEPT_FOR).values(key=None))
-            session.exec(
-                update(PublicationRow)
-                .where(col(PublicationRow.key).is_not(None), col(PublicationRow.accepted_at) <= now - KEPT_FOR)
-                .values(key=None)
-            )
+            session.exec(update(P).where(col(P.key).is_not(None), col(P.accepted_at) <= now - KEPT_FOR).values(key=None))
             forget_keys(session, now - KEPT_FOR + 1)
 
     def _accept(self, session: Session, jobs: tuple[Waiting, ...], key: str | None, now: int) -> Accepted | None:
@@ -179,7 +202,8 @@ class DbQueue:
                 return answer
             held = and_(col(D.sender) == sender, col(D.key) == key, col(D.accepted_at) <= now - KEPT_FOR)
             session.exec(update(D).where(held).values(key=None))
-        self._check_room(session, sender, receivers)
+        if self._full(session, sender, receivers):
+            raise QueueFull()
         rows = [
             D(
                 id=job.id,
@@ -201,6 +225,58 @@ class DbQueue:
             return Accepted({job.receiver: job.id for job in jobs}, {})
         return None if key is None else self._answered(session, sender, key, now)
 
+    def _publish(
+        self,
+        session: Session,
+        publication: PublicationId,
+        publisher: str,
+        event: str,
+        copies: tuple[Waiting, ...],
+        key: str | None,
+        now: int,
+    ) -> Publication | None:
+        """None when another publish under the key wrote first and its answer could not be read back. A copy carries no
+        key: the key is the publication's, so it never meets a job's key in `deliveries`."""
+        if key is not None:
+            xact_lock(session, f"publish:{publisher}:{key}")
+        for receiver in sorted({copy.receiver for copy in copies}):
+            xact_lock(session, f"queue:{receiver}")
+        if key is not None:
+            if (answer := self._published(session, publisher, key, now)) is not None:
+                return answer
+            held = and_(col(P.publisher) == publisher, col(P.key) == key, col(P.accepted_at) <= now - KEPT_FOR)
+            session.exec(update(P).where(held).values(key=None))
+        full = self._full(session, publisher, sorted({copy.receiver for copy in copies}))
+        made = [copy for copy in copies if copy.receiver not in full]
+        skipped = [copy.receiver for copy in copies if copy.receiver in full]
+        row = P(id=publication, publisher=publisher, event=event, key=key, copies=len(made), skipped=skipped, accepted_at=now)
+        rows = [
+            D(
+                id=copy.id,
+                kind=EVENT,
+                sender=publisher,
+                receiver=copy.receiver,
+                name=event,
+                publication_id=publication,
+                payload=copy.payload,
+                status=PENDING,
+                attempts=0,
+                accepted_at=now,
+                expires_at=copy.expires_at,
+                due_at=now,
+            )
+            for copy in made
+        ]
+        if written(session, [row, *rows]):
+            return Publication(publication, len(made), tuple(skipped), {})
+        return None if key is None else self._published(session, publisher, key, now)
+
+    def _published(self, session: Session, publisher: str, key: str, now: int) -> Publication | None:
+        found = session.exec(select(P).where(col(P.publisher) == publisher, col(P.key) == key, col(P.accepted_at) > now - KEPT_FOR)).first()
+        if found is None:
+            return None
+        return Publication(PublicationId(found.id), found.copies, tuple(found.skipped or ()), dict(found.spent or {}))
+
     def _answered(self, session: Session, sender: str, key: str, now: int) -> Accepted | None:
         rows = session.exec(
             select(D.receiver, D.id, D.spent)
@@ -215,16 +291,19 @@ class DbQueue:
                 charged[balance] = charged.get(balance, 0) + amount
         return Accepted({receiver: DeliveryId(id) for receiver, id, _ in rows}, charged)
 
-    def _check_room(self, session: Session, sender: str, receivers: list[str]) -> None:
-        """Only `pending` rows count: what is in flight or final waits for nothing."""
+    def _full(self, session: Session, sender: str, receivers: list[str]) -> set[str]:
+        """The receivers with `MOST_WAITING` pending, or `MOST_FROM_ONE` from `sender`. Only `pending` rows count: what
+        is in flight or final waits for nothing."""
         statement = (
             select(col(D.receiver), func.count(), func.sum(case((col(D.sender) == sender, 1), else_=0)))
             .where(col(D.status) == PENDING, col(D.receiver).in_(receivers))
             .group_by(col(D.receiver))
         )
-        for _, waiting, from_sender in session.exec(statement):
-            if waiting >= MOST_WAITING or from_sender >= MOST_FROM_ONE:
-                raise QueueFull()
+        return {
+            receiver
+            for receiver, waiting, from_sender in session.exec(statement)
+            if waiting >= MOST_WAITING or from_sender >= MOST_FROM_ONE
+        }
 
     def _change(self, session: Session, conditions: tuple, values: dict) -> tuple[Record, ...]:
         """Locks the rows that meet `conditions` in ID order, then changes those that still meet them."""

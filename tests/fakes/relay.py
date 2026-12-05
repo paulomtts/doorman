@@ -2,7 +2,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from app.kernel.errors import Unavailable
-from app.modules.relay.application.ports.queue import Accepted
+from app.modules.relay.application.ports.queue import Accepted, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERING,
@@ -13,12 +13,14 @@ from app.modules.relay.domain.delivery import (
     MOST_ATTEMPTS,
     MOST_FROM_ONE,
     MOST_IN_FLIGHT,
+    MOST_SUBSCRIPTIONS,
     MOST_WAITING,
     PENDING,
     Record,
+    Subscription,
     Waiting,
 )
-from app.modules.relay.domain.errors import QueueFull
+from app.modules.relay.domain.errors import QueueFull, TooManySubscriptions
 
 DAY = 24 * 60 * 60
 
@@ -48,10 +50,53 @@ class Queued:
     lease: int | None = None
 
 
+class FakeSubscriptions:
+    """Subscriptions as `{(subscriber, publisher, event): endpoint}`, in the order made; at most `most` for one
+    subscriber. `down=True` makes every call raise `Unavailable`."""
+
+    def __init__(self, subscriptions=(), most=MOST_SUBSCRIPTIONS, down=False):
+        self.held = {(held.subscriber, held.publisher, held.event): held.endpoint for held in subscriptions}
+        self.most, self.down = most, down
+
+    def put(self, subscriber, events, endpoint):
+        self._answer()
+        named = {(subscriber, publisher, event) for publisher, event in events}
+        if len({key for key in self.held if key[0] == subscriber} | named) > self.most:
+            raise TooManySubscriptions()
+        for key in sorted(named):
+            self.held[key] = endpoint
+
+    def remove(self, subscriber, publisher, event):
+        self._answer()
+        self.held.pop((subscriber, publisher, event), None)
+
+    def of(self, subscriber):
+        self._answer()
+        return self._where(lambda key: key[0] == subscriber)
+
+    def to(self, publisher, event):
+        self._answer()
+        return self._where(lambda key: key[1:] == (publisher, event))
+
+    def get(self, subscriber, publisher, event):
+        self._answer()
+        endpoint = self.held.get((subscriber, publisher, event))
+        return None if endpoint is None else Subscription(publisher, event, subscriber, endpoint)
+
+    def _where(self, matches):
+        return tuple(Subscription(*key[1:], key[0], self.held[key]) for key in sorted(self.held) if matches(key))
+
+    def _answer(self):
+        if self.down:
+            raise Unavailable()
+
+
 class FakeQueue:
     """Deliveries as `{id: Record}`, oldest first, with each job's `Waiting` in `jobs`, its retry time in `due_at`, its
-    lease in `leases`, and each answer by `(sender, key)` in `keys` (which may be given), with the time it was given. `most_from_one` and
-    `most_waiting` are the caps; `short`, an error, is raised by every `accept` as a balance that is short would;
+    lease in `leases`, and each answer by `(sender, key)` in `keys` (which may be given), with the time it was given;
+    each publication's answer by `(publisher, key)` in `publications` alike. `most_from_one` and
+    `most_waiting` are the caps; `short`, an error, is raised by every `accept`, and by a `publish` that makes a copy,
+    as a balance that is short would;
     `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
     receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
     seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran. `failing` names calls
@@ -72,9 +117,11 @@ class FakeQueue:
         balances=None,
         failing=(),
         keys=None,
+        publications=None,
     ):
         self.rows = {record.id: record for record in records}
         self.jobs, self.keys, self.due_at, self.leases = {}, dict(keys or {}), {}, {}
+        self.publications = dict(publications or {})
         self.down, self.short, self.most_from_one, self.most_waiting = down, short, most_from_one, most_waiting
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
         self.balances, self.forgotten, self.failing = dict(balances or {}), [], set(failing)
@@ -93,10 +140,8 @@ class FakeQueue:
         self._answer()
         if key is not None and (accepted := self.answered(jobs[0].sender, key, now)) is not None:
             return accepted
-        for job in jobs:
-            waiting = [row for row in self.rows.values() if row.status == PENDING and row.receiver == job.receiver]
-            if len(waiting) >= self.most_waiting or sum(row.sender == job.sender for row in waiting) >= self.most_from_one:
-                raise QueueFull()
+        if any(self._full(job.sender, job.receiver) for job in jobs):
+            raise QueueFull()
         if self.short is not None:
             raise self.short
         for job in jobs:
@@ -106,6 +151,26 @@ class FakeQueue:
         if key is not None:
             self.keys[jobs[0].sender, key] = (accepted, now)
         return accepted
+
+    def published(self, publisher, key, now):
+        self._answer()
+        return self._published(publisher, key, now)
+
+    def publish(self, publication, publisher, event, copies, key, spend, now):
+        """Looks the key up again itself, as the database does inside the publish's transaction."""
+        self._answer()
+        if key is not None and (first := self._published(publisher, key, now)) is not None:
+            return first
+        made = [copy for copy in copies if not self._full(publisher, copy.receiver)]
+        if made and self.short is not None:
+            raise self.short
+        for copy in made:
+            self.jobs[copy.id] = copy
+            self.rows[copy.id] = Record(copy.id, copy.kind, publisher, copy.receiver, event, PENDING, 0, None, publication)
+        answer = Publication(publication, len(made), tuple(copy.receiver for copy in copies if copy not in made), {})
+        if key is not None:
+            self.publications[publisher, key] = (answer, now)
+        return answer
 
     def get(self, sender, ids):
         self._answer()
@@ -181,6 +246,15 @@ class FakeQueue:
     def forget(self, now):
         self._answer("forget")
         self.forgotten.append(now)
+
+    def _published(self, publisher, key, now):
+        publication, at = self.publications.get((publisher, key), (None, now - DAY))
+        return publication if now - at < DAY else None
+
+    def _full(self, sender, receiver):
+        """`receiver` waits for as many as the caps let it, in all or from `sender`."""
+        waiting = [row for row in self.rows.values() if row.status == PENDING and row.receiver == receiver]
+        return len(waiting) >= self.most_waiting or sum(row.sender == sender for row in waiting) >= self.most_from_one
 
     def _due(self, row, now):
         """Pending, its retry time passed, and not past its `max_wait`."""

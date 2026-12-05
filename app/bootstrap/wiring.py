@@ -33,12 +33,14 @@ from app.modules.logs.application.controller import LogsController
 from app.modules.logs.application.services.intake_service import IntakeService
 from app.modules.relay.adapters.db_peers import DbPeers
 from app.modules.relay.adapters.db_queue import DbQueue
+from app.modules.relay.adapters.db_subscriptions import DbSubscriptions
 from app.modules.relay.adapters.http_callbacks import HttpCallbacks
 from app.modules.relay.adapters.keycloak_callback_tokens import KeycloakCallbackTokens
 from app.modules.relay.adapters.loki_outcomes import LokiOutcomes
 from app.modules.relay.application.controller import RelayController
 from app.modules.relay.application.services.dispatch_service import DispatchService
 from app.modules.relay.application.services.sending_service import SendingService
+from app.modules.relay.application.services.subscription_service import SubscriptionService
 from app.platform.callbacks import CallbackTokenClient, Webhooks, webhook_client
 from app.platform.keycloak import KeycloakAdmin
 from app.platform.loki import Loki
@@ -93,7 +95,7 @@ def build_relay(
     """The relay, for the API and for the dispatcher alike. The API gives a token client with no secret, so it never
     holds the `doorman-callbacks` secret and asks Keycloak for no callback token: delivering is the dispatcher's.
     `http` is the shared client the others were built on; the relay's own parts call out only through them."""
-    peers, queue, outcomes = DbPeers(engine), DbQueue(engine), LokiOutcomes(loki)
-    sending = SendingService(peers, queue, outcomes, clock)
-    dispatch = DispatchService(peers, queue, KeycloakCallbackTokens(tokens), HttpCallbacks(webhooks), outcomes, clock)
-    return RelayController(sending, dispatch)
+    peers, queue, subscriptions, outcomes = DbPeers(engine), DbQueue(engine), DbSubscriptions(engine), LokiOutcomes(loki)
+    sending = SendingService(peers, queue, subscriptions, outcomes, clock)
+    dispatch = DispatchService(peers, queue, subscriptions, KeycloakCallbackTokens(tokens), HttpCallbacks(webhooks), outcomes, clock)
+    return RelayController(sending, dispatch, SubscriptionService(peers, subscriptions))

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.modules.relay.domain.delivery import Record, Waiting
-from app.modules.relay.domain.values import DeliveryId
+from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 
 @dataclass(frozen=True)
@@ -12,6 +12,19 @@ class Accepted:
     """What a send queued: a delivery ID for each receiver, and the credits taken from each balance spent from."""
 
     ids: Mapping[str, DeliveryId]
+    charged: Mapping[str, int]
+
+
+@dataclass(frozen=True)
+class Publication:
+    """What a publish made: its ID, the copies queued, the subscribers left out because their queue was full, and the
+    credits taken from each balance spent from."""
+
+    id: PublicationId
+    made: int
+    """The copies queued."""
+    full: tuple[str, ...]
+    """The subscribers left out because their queue was full, by name; only how many is told to the publisher."""
     charged: Mapping[str, int]
 
 
@@ -68,6 +81,30 @@ class Queue(Protocol):
         `MOST_WAITING` pending, or `MOST_FROM_ONE` from this sender; CreditsShort when a balance spent from is short."""
         ...
 
+    def published(self, publisher: str, key: str, now: int) -> Publication | None:
+        """The answer a publish by `publisher` under `key` was given in the 24 hours before `now`; None when there is
+        none."""
+        ...
+
+    def publish(
+        self,
+        publication: PublicationId,
+        publisher: str,
+        event: str,
+        copies: tuple[Waiting, ...],
+        key: str | None,
+        spend: Mapping[str, int],
+        now: int,
+    ) -> Publication:
+        """Writes the publication and queues its copies, each of kind `event` from `publisher` to one subscriber,
+        `pending` with no attempt and no key, in one transaction. It counts what waits for each subscriber and leaves
+        out every copy whose receiver already has `MOST_WAITING` pending, or `MOST_FROM_ONE` from this publisher:
+        `full` names those subscribers, `made` counts the rows written; a publish is never refused for a full
+        queue. With no copy written nothing is taken from `spend` and `charged` is empty. A `(publisher, key)` seen in
+        the last 24 hours returns that publish's answer, its skips included, and changes nothing: an answer whose ID is
+        not `publication` is such a one. Takes the same `queue:` locks as `accept`, so the caps are exact."""
+        ...
+
     def get(self, sender: str, ids: tuple[str, ...]) -> tuple[Record, ...]:
         """The deliveries of these IDs that `sender` sent; any other ID is passed over."""
         ...
@@ -121,6 +158,7 @@ class Queue(Protocol):
         ...
 
     def forget(self, now: int) -> None:
-        """Removes the payload of each delivery final for 3 days, each delivery final for 30, and each key older than a
-        day. In a transaction of its own; it may be run again at any time."""
+        """Removes the payload of each delivery final for 3 days, each delivery final for 30, each publication 30 days
+        old none of whose copies is left, and each key older than a day. In a transaction of its own; it may be run
+        again at any time."""
         ...

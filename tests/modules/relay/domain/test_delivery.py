@@ -3,8 +3,8 @@ from functools import partial
 
 import pytest
 
-from app.modules.relay.domain.delivery import EVENT, FAILED, JOB, LONGEST_WAIT, MOST_PAYLOAD, PENDING, DeliveryRules, Waiting
-from app.modules.relay.domain.errors import PayloadTooLarge, SendInvalid
+from app.modules.relay.domain.delivery import EVENT, FAILED, JOB, LONGEST_WAIT, MOST_PAYLOAD, PENDING, DeliveryRules, Subscription, Waiting
+from app.modules.relay.domain.errors import PayloadTooLarge, SendInvalid, SubscriptionInvalid
 from app.modules.relay.domain.peer import Peer
 from app.modules.relay.domain.values import DeliveryId
 
@@ -108,11 +108,14 @@ def test_a_waiting_job_s_repr_never_shows_its_payload():
     assert "hunter2" not in repr(job)
 
 
-def a_peer(name, disabled=False, accepts=None):
-    return Peer(name, disabled, None, {"jobs": ("https://shop.example/hooks", None)}, accepts or {}, {})
+def a_peer(name, disabled=False, accepts=None, publishes=None):
+    return Peer(name, disabled, None, {"jobs": ("https://shop.example/hooks", None)}, accepts or {}, publishes or {})
 
 
 SHOP = a_peer("shop", accepts={"refund": ("jobs", ("billing",))})
+BILLING = a_peer("billing", publishes={"refund": ("shop",)})
+"""`billing` lets `shop` hear its event `refund`."""
+HEARD = Subscription("billing", "refund", "shop", "jobs")
 
 
 @pytest.mark.parametrize(
@@ -123,11 +126,109 @@ SHOP = a_peer("shop", accepts={"refund": ("jobs", ("billing",))})
         pytest.param(JOB, None, SHOP, None, id="not from a sender that is gone"),
         pytest.param(JOB, a_peer("billing"), None, None, id="not to a receiver that is gone"),
         pytest.param(JOB, a_peer("crm"), SHOP, None, id="not from a sender the receiver does not take it from"),
-        pytest.param(EVENT, a_peer("billing"), SHOP, None, id="not an event, not yet"),
+        pytest.param(JOB, a_peer("billing"), SHOP, "jobs", id="a job's endpoint is the receiver's, whatever a subscription says"),
     ],
 )
 def test_endpoint(kind, sender, receiver, endpoint):
-    assert DeliveryRules.endpoint(kind, "refund", sender, receiver) == endpoint
+    assert DeliveryRules.endpoint(kind, "refund", sender, receiver, None) == endpoint
+
+
+@pytest.mark.parametrize(
+    "sender, receiver, subscription, endpoint",
+    [
+        pytest.param(BILLING, SHOP, HEARD, "jobs", id="an event's copy goes to the subscription's endpoint"),
+        pytest.param(BILLING, SHOP, None, None, id="not once the subscription is removed"),
+        pytest.param(a_peer("billing", publishes={"refund": ("crm",)}), SHOP, HEARD, None, id="not once the publisher stops listing it"),
+        pytest.param(a_peer("billing"), SHOP, HEARD, None, id="not once the publisher no longer declares the event"),
+        pytest.param(
+            BILLING, SHOP, Subscription("billing", "refund", "shop", "gone"), None, id="not to an endpoint the receiver no longer declares"
+        ),
+        pytest.param(BILLING, SHOP, Subscription("billing", "refund", "crm", "jobs"), None, id="not on another app's subscription"),
+        pytest.param(BILLING, SHOP, Subscription("crm", "refund", "shop", "jobs"), None, id="not on a subscription to another publisher"),
+        pytest.param(BILLING, SHOP, Subscription("billing", "paid", "shop", "jobs"), None, id="not on a subscription to another event"),
+        pytest.param(
+            a_peer("billing", disabled=True, publishes={"refund": ("shop",)}), SHOP, HEARD, None, id="not from a disabled publisher"
+        ),
+        pytest.param(None, SHOP, HEARD, None, id="not from a publisher that is gone"),
+        pytest.param(BILLING, None, HEARD, None, id="not to a subscriber that is gone"),
+    ],
+)
+def test_the_endpoint_of_an_event_s_copy(sender, receiver, subscription, endpoint):
+    assert DeliveryRules.endpoint(EVENT, "refund", sender, receiver, subscription) == endpoint
+
+
+@pytest.mark.parametrize(
+    "event, parts",
+    [
+        pytest.param("billing.invoice-paid", ("billing", "invoice-paid"), id="an app's name, a dot, an event's name"),
+        pytest.param("ab.e", ("ab", "e"), id="the shortest names"),
+        pytest.param(f"{'a' * 40}.{'e' * 40}", ("a" * 40, "e" * 40), id="the longest names"),
+    ],
+)
+def test_check_event(event, parts):
+    assert DeliveryRules.check_event(event) == parts
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param("invoice-paid", id="no publisher"),
+        pytest.param("billing.", id="no event"),
+        pytest.param(".invoice-paid", id="an empty publisher"),
+        pytest.param("a.invoice-paid", id="a publisher of one letter, which no app is named"),
+        pytest.param("billing.invoice.paid", id="two dots"),
+        pytest.param("Billing.invoice-paid", id="a capital"),
+        pytest.param(f"billing.{'e' * 41}", id="an event of 41"),
+        pytest.param(f"{'a' * 41}.paid", id="a publisher of 41"),
+        pytest.param("billing.paid\n", id="a trailing line break"),
+        pytest.param(7, id="not text"),
+    ],
+)
+def test_an_event_not_written_publisher_dot_event_is_refused(event):
+    with pytest.raises(SubscriptionInvalid):
+        DeliveryRules.check_event(event)
+
+
+def test_check_events_names_each_once_in_the_order_first_named():
+    events = ("billing.paid", "crm.won", "billing.paid")
+    assert DeliveryRules.check_events(events) == (("billing", "paid"), ("crm", "won"))
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param((), id="none"),
+        pytest.param(tuple(f"billing.e{i}" for i in range(101)), id="101"),
+        pytest.param("billing.paid", id="a bare string"),
+        pytest.param(("billing.paid", "nope"), id="one not written as one"),
+    ],
+)
+def test_check_events_refuses(events):
+    with pytest.raises(SubscriptionInvalid):
+        DeliveryRules.check_events(events)
+
+
+def test_100_events_pass():
+    assert len(DeliveryRules.check_events(tuple(f"billing.e{i}" for i in range(100)))) == 100
+
+
+@pytest.mark.parametrize(
+    "event, raises",
+    [
+        pytest.param("invoice-paid", PASSES, id="an event's name passes"),
+        pytest.param("billing.invoice-paid", refused(), id="a dotted name is not an event's own name"),
+        pytest.param("e" * 41, refused(), id="41 is too long"),
+    ],
+)
+def test_check_publish(event, raises):
+    with raises:
+        assert DeliveryRules.check_publish(event, "{}", None, None) == LONGEST_WAIT
+
+
+def test_a_publish_s_name_is_called_an_event_s():
+    with pytest.raises(SendInvalid) as refusal:
+        DeliveryRules.check_publish("Paid", "{}", None, None)
+    assert refusal.value.reason == "An event's name is a lowercase letter, then up to 39 lowercase letters, digits or hyphens."
 
 
 def test_the_body_carries_the_payload_as_it_was_sent():

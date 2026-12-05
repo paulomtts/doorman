@@ -1,8 +1,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from app.modules.relay.contract.views import Attempt, DeliveryView
-from app.modules.relay.domain.values import DeliveryId
+from app.modules.relay.contract.views import Attempt, DeliveryView, SubscriptionView
+from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 
 @dataclass(frozen=True)
@@ -14,9 +14,37 @@ class Sent:
 
 
 @dataclass(frozen=True)
+class Published:
+    id: PublicationId
+    """The publication, by which its copies are listed."""
+    copies: int
+    """Copies queued, one for each subscriber that gets one."""
+    skipped: int
+    """Subscribers left out because their queue was full; who they are is not told."""
+    charged: Mapping[str, int]
+    """The credits taken from each balance; empty when none was, as when no copy was made."""
+
+
+@dataclass(frozen=True)
+class Subscribed:
+    """The app is subscribed to each event named, at the endpoint named."""
+
+
+@dataclass(frozen=True)
+class Unsubscribed:
+    """The app is subscribed to none of the events named."""
+
+
+@dataclass(frozen=True)
+class SubscriptionsListed:
+    subscriptions: tuple[SubscriptionView, ...]
+    """The app's own, by event."""
+
+
+@dataclass(frozen=True)
 class Unknown:
-    """No such app, or one that does not take this job from the sender; no such delivery among the sender's. The
-    caller cannot tell which."""
+    """No such app, or one that does not take this job from the sender; no such publisher, or one that does not let
+    the app hear the event; no such delivery among the sender's. The caller cannot tell which."""
 
 
 @dataclass(frozen=True)
@@ -42,7 +70,7 @@ class Rejected:
 
 @dataclass(frozen=True)
 class Refused:
-    """The sender is disabled, or its token was issued before its last cut-off."""
+    """The caller is disabled, or its token was issued before its last cut-off."""
 
 
 @dataclass(frozen=True)
@@ -116,3 +144,7 @@ CancelDeliveriesResult = Cancelled | Rejected | Unreachable
 ClaimDeliveriesResult = Claimed | Unreachable
 DeliverAttemptResult = Delivered | Retrying | Failed | Lost | Unreachable
 SweepQueueResult = Swept | Busy | Unreachable
+PublishEventResult = Published | Rejected | Short | TooLarge | Refused | Unreachable
+SubscribeResult = Subscribed | Unknown | Rejected | Refused | Unreachable
+UnsubscribeResult = Unsubscribed | Rejected | Refused | Unreachable
+ListSubscriptionsResult = SubscriptionsListed | Unreachable

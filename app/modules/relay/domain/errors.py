@@ -9,13 +9,26 @@ class DeliveriesInvalid(DomainError):
     reason = "The request about deliveries is not valid."
 
 
+class SubscriptionInvalid(DomainError):
+    reason = "The request about subscriptions is not valid."
+
+
+class TooManySubscriptions(DomainError):
+    reason = "An app has at most 200 subscriptions."
+
+
+class NotPublished(DomainError):
+    reason = "The app's definition does not publish this event."
+
+
 class PayloadTooLarge(DomainError):
     reason = "A payload is at most 64 KiB (65,536 bytes) once encoded."
 
 
 class NoSuchTarget(DomainError):
-    """One answer for an app that does not exist, that does not take the job, or does not take it from this sender:
-    a sender cannot tell them apart."""
+    """One answer for an app that does not exist, that does not take the job, or does not take it from this sender; and
+    for a publisher that does not exist, does not publish the event, or does not let this app hear it: a caller cannot
+    tell them apart."""
 
     reason = "No such app, or it does not accept this from you."
 

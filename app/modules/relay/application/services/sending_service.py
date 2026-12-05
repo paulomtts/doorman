@@ -4,19 +4,20 @@ from collections.abc import Mapping, Sequence
 from app.kernel.time import Clock
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.application.ports.peers import Peers
-from app.modules.relay.application.ports.queue import Accepted, Queue
+from app.modules.relay.application.ports.queue import Accepted, Publication, Queue
+from app.modules.relay.application.ports.subscriptions import Subscriptions
 from app.modules.relay.contract import DeliveryView
-from app.modules.relay.domain.delivery import JOB, MOST_A_PAGE, DeliveryRules, Record, Waiting
-from app.modules.relay.domain.errors import NoSuchDelivery, NoSuchTarget, SenderRefused
-from app.modules.relay.domain.values import DeliveryId
+from app.modules.relay.domain.delivery import EVENT, JOB, MOST_A_PAGE, DeliveryRules, Record, Waiting
+from app.modules.relay.domain.errors import NoSuchDelivery, NoSuchTarget, NotPublished, SenderRefused
+from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 
 class SendingService:
-    """Jobs an app sends, and what it reads, lists and cancels of the deliveries it sent; each call checked before the
-    queue is touched."""
+    """Jobs an app sends and events it publishes, and what it reads, lists and cancels of the deliveries it sent; each
+    call checked before the queue is touched."""
 
-    def __init__(self, peers: Peers, queue: Queue, outcomes: Outcomes, clock: Clock):
-        self._peers, self._queue, self._outcomes, self._clock = peers, queue, outcomes, clock
+    def __init__(self, peers: Peers, queue: Queue, subscriptions: Subscriptions, outcomes: Outcomes, clock: Clock):
+        self._peers, self._queue, self._subscriptions, self._outcomes, self._clock = peers, queue, subscriptions, outcomes, clock
 
     def send(
         self,
@@ -48,6 +49,43 @@ class SendingService:
         sender.require_current(issued_at)
         jobs = tuple(Waiting(DeliveryId(uuid.uuid4().hex), JOB, app, target, name, payload, now + wait) for target in targets)
         return self._queue.accept(jobs, key, dict(spend), now)
+
+    def publish(
+        self,
+        app: str,
+        event: str,
+        payload: str,
+        max_wait: int | None,
+        spend: Mapping[str, int],
+        key: str | None,
+        issued_at: int,
+    ) -> Publication:
+        """One copy of the event for each app subscribed to it that the publisher still lets hear it, at an endpoint it
+        still declares; a subscriber whose queue is full is left out, and each one left out is said once, in the logs
+        of both apps. A key the publisher used in the last 24 hours gets that publish's answer before anything else is
+        read, and says nothing again. The publisher must be current and its definition must publish the event."""
+        wait = DeliveryRules.check_publish(event, payload, max_wait, key)
+        DeliveryRules.check_spend(spend)
+        now = self._now()
+        if key is not None and (answer := self._queue.published(app, key, now)) is not None:
+            return answer
+        publisher = self._peers.get(app)
+        if publisher is None:
+            raise SenderRefused()
+        publisher.require_current(issued_at)
+        if event not in publisher.publishes:
+            raise NotPublished()
+        copies = tuple(
+            Waiting(DeliveryId(uuid.uuid4().hex), EVENT, app, held.subscriber, event, payload, now + wait)
+            for held in self._subscriptions.to(app, event)
+            if DeliveryRules.endpoint(EVENT, event, publisher, self._peers.get(held.subscriber), held) is not None
+        )
+        id = PublicationId(uuid.uuid4().hex)
+        publication = self._queue.publish(id, app, event, copies, key, dict(spend), now)
+        if publication.id == id:
+            for subscriber in publication.full:
+                self._outcomes.skipped(id, app, subscriber, event)
+        return publication
 
     def read(self, app: str, ids: Sequence[str]) -> tuple[DeliveryView, ...]:
         """Each delivery named, once, in the order named; NoSuchDelivery when one is not among those `app` sent."""

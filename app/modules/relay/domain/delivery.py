@@ -4,9 +4,9 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from app.modules.relay.domain.errors import DeliveriesInvalid, PayloadTooLarge, SendInvalid
+from app.modules.relay.domain.errors import DeliveriesInvalid, PayloadTooLarge, SendInvalid, SubscriptionInvalid
 from app.modules.relay.domain.peer import Peer
-from app.modules.relay.domain.published import MOST_IDS, MOST_TARGETS
+from app.modules.relay.domain.published import MOST_EVENTS, MOST_IDS, MOST_TARGETS
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 PENDING, DELIVERING, DELIVERED, FAILED, EXPIRED, CANCELLED = "pending", "delivering", "delivered", "failed", "expired", "cancelled"
@@ -18,6 +18,8 @@ LONGEST_WAIT, MOST_PAYLOAD, LONGEST_KEY = 604_800, 64 * 1024, 100
 """Seconds a delivery may wait; bytes of an encoded payload; characters of a key."""
 MOST_FROM_ONE, MOST_WAITING, MOST_IN_FLIGHT, MOST_A_PAGE = 1000, 10_000, 4, 100
 """Pending for one receiver from one sender, and in all; attempts in flight to one receiver; deliveries listed a page."""
+MOST_SUBSCRIPTIONS = 200
+"""Subscriptions one app holds."""
 RECEIVERS_A_ROUND = 100
 """Receivers a claim lists to visit, oldest first, until its room is used."""
 LONGEST_ID = 100
@@ -28,6 +30,10 @@ NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 """A job's or an event's name."""
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{1,39}")
 """An app's name, as registration allows it."""
+SUBSCRIBED_EVENT = re.compile(r"([a-z][a-z0-9-]{1,39})\.([a-z][a-z0-9-]{0,39})")
+"""An event as a subscriber names it: the publisher's name, a dot, the event's name."""
+JOB_NAME_RULE = "A job's name is a lowercase letter, then up to 39 lowercase letters, digits or hyphens."
+EVENT_NAME_RULE = "An event's name is a lowercase letter, then up to 39 lowercase letters, digits or hyphens."
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,17 @@ class Waiting:
     payload: str = field(repr=False)
     expires_at: int
     """Epoch seconds after which it is expired rather than sent."""
+
+
+@dataclass(frozen=True)
+class Subscription:
+    """An event another app publishes, the app subscribed to it, and the endpoint of its own the copies go to."""
+
+    publisher: str
+    event: str
+    subscriber: str
+    endpoint: str
+    """The name of one of the subscriber's endpoints, read at each attempt."""
 
 
 @dataclass(frozen=True)
@@ -73,12 +90,22 @@ class DeliveryRules:
         return PENDING, now + RETRY_WAITS[max(attempts, 1) - 1]
 
     @staticmethod
-    def endpoint(kind: str, name: str, sender: Peer | None, receiver: Peer | None) -> str | None:
-        """Where a delivery goes now, read at every attempt: None when its sender is gone or disabled, its receiver is
-        gone, or the receiver no longer takes it from the sender at a declared endpoint. Only a job is taken so far."""
-        if kind != JOB or sender is None or sender.disabled or receiver is None:
+    def endpoint(kind: str, name: str, sender: Peer | None, receiver: Peer | None, subscription: Subscription | None) -> str | None:
+        """Where a delivery goes now, read at every attempt: None when its sender is gone or disabled, or its receiver
+        is gone. A job goes where the receiver takes it from the sender, if it still does. An event's copy goes to the
+        endpoint of the receiver's subscription to the sender's event, while there is one, the endpoint is still
+        declared and the publisher still lets the receiver hear the event."""
+        if sender is None or sender.disabled or receiver is None:
             return None
-        return receiver.takes(name, sender.name)
+        if kind == JOB:
+            return receiver.takes(name, sender.name)
+        if kind != EVENT or subscription is None:
+            return None
+        if (subscription.subscriber, subscription.publisher, subscription.event) != (receiver.name, sender.name, name):
+            return None
+        if not sender.lets_hear(name, receiver.name) or receiver.address(subscription.endpoint) is None:
+            return None
+        return subscription.endpoint
 
     @staticmethod
     def body(job: Waiting, attempt: int) -> str:
@@ -94,7 +121,35 @@ class DeliveryRules:
         follows `NAME`; a key, if any, is 1 to `LONGEST_KEY` characters with no control or surrogate characters; the
         payload is JSON text of at most `MOST_PAYLOAD` bytes once encoded as UTF-8. No refusal repeats the payload."""
         if not isinstance(name, str) or not NAME.fullmatch(name):
-            raise SendInvalid("A job's name is a lowercase letter, then up to 39 lowercase letters, digits or hyphens.")
+            raise SendInvalid(JOB_NAME_RULE)
+        return DeliveryRules._check_message(payload, max_wait, key)
+
+    @staticmethod
+    def check_publish(event: str, payload: str, max_wait: int | None, key: str | None) -> int:
+        """As `check_send`, for a publish of the publisher's own event, named as `NAME` says."""
+        if not isinstance(event, str) or not NAME.fullmatch(event):
+            raise SendInvalid(EVENT_NAME_RULE)
+        return DeliveryRules._check_message(payload, max_wait, key)
+
+    @staticmethod
+    def check_event(event: str) -> tuple[str, str]:
+        """The publisher and the event of an event a subscriber names, written `<publisher>.<event>`: an app's name as
+        registration allows it, a dot, and an event's name as `NAME` says."""
+        found = SUBSCRIBED_EVENT.fullmatch(event) if isinstance(event, str) else None
+        if found is None:
+            raise SubscriptionInvalid("An event is written <publisher>.<event>: an app's name, a dot, then the event's name.")
+        return found.group(1), found.group(2)
+
+    @staticmethod
+    def check_events(events: Sequence[str]) -> tuple[tuple[str, str], ...]:
+        """1 to `MOST_EVENTS` events, each as `check_event` reads it, each once, in the order first named."""
+        if isinstance(events, str) or not 1 <= len(events) <= MOST_EVENTS:
+            raise SubscriptionInvalid(f"Name 1 to {MOST_EVENTS} events at a time.")
+        return tuple(dict.fromkeys(DeliveryRules.check_event(event) for event in events))
+
+    @staticmethod
+    def _check_message(payload: str, max_wait: int | None, key: str | None) -> int:
+        """What a send and a publish share: the wait, the key and the payload."""
         if max_wait is not None and not DeliveryRules._whole(max_wait, 1, LONGEST_WAIT):
             raise SendInvalid(f"max_wait is a whole number of seconds from 1 to {LONGEST_WAIT}.")
         if key is not None and not DeliveryRules._text(key, LONGEST_KEY):

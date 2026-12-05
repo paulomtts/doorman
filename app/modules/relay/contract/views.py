@@ -34,3 +34,12 @@ class Attempt:
     """The callback token whose audience is the receiver."""
     body: str = field(repr=False)
     """The JSON text posted: the delivery's ID, kind, sender, name, payload and attempt number."""
+
+
+@dataclass(frozen=True)
+class SubscriptionView:
+    """A subscription as its subscriber sees it."""
+
+    event: str
+    """Written `<publisher>.<event>`."""
+    endpoint: str

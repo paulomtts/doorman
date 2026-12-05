@@ -6,11 +6,12 @@ from sqlmodel import SQLModel, insert, select
 from app.kernel.errors import Unavailable
 from app.modules.relay.adapters import db_queue
 from app.modules.relay.adapters.db_queue import DbQueue
-from app.modules.relay.application.ports.queue import Accepted
+from app.modules.relay.application.ports.queue import Accepted, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERED,
     DELIVERING,
+    EVENT,
     EXPIRED,
     FAILED,
     JOB,
@@ -20,10 +21,11 @@ from app.modules.relay.domain.delivery import (
     Waiting,
 )
 from app.modules.relay.domain.errors import QueueFull
+from app.modules.relay.domain.values import PublicationId
 from app.platform.sql import Session, open_engine
 from app.platform.sql.tables.apps import AppRow
 from app.platform.sql.tables.credits import CreditKeyRow
-from app.platform.sql.tables.relay import DeliveryRow
+from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
 from tests.modules.relay.builders import NOW_S, a_job, an_id
 
 DAY = 24 * 60 * 60
@@ -477,3 +479,161 @@ def test_a_database_that_cannot_be_reached_is_unavailable(tmp_path):
         claiming.in_flight()
     with pytest.raises(Unavailable):
         queue.finish(an_id(1), 1, DELIVERED, 204, None, NOW_S)
+
+
+def a_copy(number, receiver, publisher="shop", event="order-shipped", expires_at=NOW_S + 3600):
+    """A copy of `publisher`'s event for `receiver`."""
+    return Waiting(an_id(number), EVENT, publisher, receiver, event, PAYLOAD, expires_at)
+
+
+def publication(queue, id):
+    with Session(queue._engine) as session:
+        return session.get(PublicationRow, id)
+
+
+def copies_of(queue, id):
+    with Session(queue._engine) as session:
+        return session.exec(select(DeliveryRow).where(DeliveryRow.publication_id == id).order_by(DeliveryRow.receiver)).all()
+
+
+def test_publish_writes_the_publication_and_its_copies():
+    queue = a_queue()
+    published = queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"), a_copy(2, "billing")), "k", {}, NOW_S)
+    assert published == Publication("p1", 2, (), {})
+    kept = publication(queue, "p1")
+    assert (kept.publisher, kept.event, kept.key, kept.copies, kept.skipped, kept.accepted_at, kept.refunded) == (
+        "shop",
+        "order-shipped",
+        "k",
+        2,
+        [],
+        NOW_S,
+        False,
+    )
+    written = copies_of(queue, "p1")
+    assert [(row.id, row.kind, row.sender, row.receiver, row.name, row.status, row.key) for row in written] == [
+        (an_id(2), EVENT, "shop", "billing", "order-shipped", PENDING, None),
+        (an_id(1), EVENT, "shop", "crm", "order-shipped", PENDING, None),
+    ]
+    assert {(row.payload, row.accepted_at, row.due_at, row.expires_at, row.attempts) for row in written} == {
+        (PAYLOAD, NOW_S, NOW_S, NOW_S + 3600, 0)
+    }
+    assert queue.page("shop", None, "p1", None) == tuple(
+        Record(an_id(n), EVENT, "shop", receiver, "order-shipped", PENDING, 0, None, "p1") for n, receiver in ((1, "crm"), (2, "billing"))
+    )
+
+
+def test_a_publish_with_no_copy_is_still_a_publication():
+    queue = a_queue()
+    assert queue.publish(PublicationId("p1"), "shop", "order-shipped", (), "k", {}, NOW_S) == Publication("p1", 0, (), {})
+    assert (publication(queue, "p1").copies, copies_of(queue, "p1")) == (0, [])
+    assert queue.published("shop", "k", NOW_S) == Publication("p1", 0, (), {})
+
+
+def test_a_second_publish_with_the_key_returns_the_first():
+    queue = a_queue()
+    first = queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"),), "k", {}, NOW_S)
+    again = queue.publish(PublicationId("p2"), "shop", "order-shipped", (a_copy(2, "crm"), a_copy(3, "billing")), "k", {}, NOW_S + DAY - 1)
+    assert again == first == queue.published("shop", "k", NOW_S + DAY - 1) == Publication("p1", 1, (), {})
+    assert (publication(queue, "p2"), row(queue, 2), row(queue, 3)) == (None, None, None)
+    assert queue.published("crm", "k", NOW_S) is None
+
+
+def test_a_publish_key_a_day_old_is_new():
+    queue = a_queue()
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (), "k", {}, NOW_S)
+    assert queue.published("shop", "k", NOW_S + DAY) is None
+    assert queue.publish(PublicationId("p2"), "shop", "order-shipped", (), "k", {}, NOW_S + DAY) == Publication("p2", 0, (), {})
+    assert (publication(queue, "p1").key, publication(queue, "p2").key) == (None, "k")
+
+
+def test_a_publish_key_and_a_job_key_never_meet():
+    queue = a_queue()
+    sent = queue.accept((a_job(1, sender="shop", receiver="crm"),), "k", {}, NOW_S)
+    published = queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(2, "crm"),), "k", {}, NOW_S)
+    assert (sent, published) == (Accepted({"crm": an_id(1)}, {}), Publication("p1", 1, (), {}))
+    assert queue.answered("shop", "k", NOW_S) == sent
+
+
+def test_a_key_two_requests_publish_under_at_once_makes_one_publication(monkeypatch):
+    """The other request wrote its publication after this one looked the key up: the unique index refuses this one,
+    which is rolled back, and the other's answer is returned."""
+    queue = a_queue()
+    first = queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"),), "k", {}, NOW_S)
+    looked_up = []
+    published = queue._published
+
+    def missed_once(session, publisher, key, now):
+        looked_up.append(key)
+        return None if len(looked_up) == 1 else published(session, publisher, key, now)
+
+    monkeypatch.setattr(queue, "_published", missed_once)
+    assert queue.publish(PublicationId("p2"), "shop", "order-shipped", (a_copy(2, "crm"),), "k", {}, NOW_S + 1) == first
+    assert (publication(queue, "p2"), row(queue, 2), len(looked_up)) == (None, None, 2)
+
+
+def test_a_publish_locks_its_key_then_its_subscribers_in_name_order(monkeypatch):
+    queue, taken = a_queue(), []
+    monkeypatch.setattr(db_queue, "xact_lock", lambda session, key: taken.append(key))
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"), a_copy(2, "billing")), "k", {}, NOW_S)
+    assert taken == ["publish:shop:k", "queue:billing", "queue:crm"]
+
+
+def test_a_publish_leaves_out_only_the_subscribers_whose_queue_is_full():
+    queue = a_queue()
+    put(
+        queue,
+        *many(1000, sender="shop", receiver="crm"),
+        *many(999, start=2000, sender="shop", receiver="billing"),
+        *many(10, start=3000, sender="shop", receiver="billing", status=DELIVERED),
+        *many(5, start=3100, sender="shop", receiver="billing", status=FAILED),
+        *many(10_000, start=10_000, sender="desk", receiver="ops"),
+        *many(9_999, start=30_000, sender="desk", receiver="hr"),
+        *many(3, start=50_000, sender="shop", receiver="hr", status=CANCELLED),
+    )
+    copies = tuple(a_copy(100_000 + n, receiver) for n, receiver in enumerate(("crm", "billing", "ops", "hr")))
+    published = queue.publish(PublicationId("p1"), "shop", "order-shipped", copies, "k", {"events": 1}, NOW_S)
+    assert published == Publication("p1", 2, ("crm", "ops"), {})
+    assert [row.receiver for row in copies_of(queue, "p1")] == ["billing", "hr"]
+    assert (publication(queue, "p1").copies, publication(queue, "p1").skipped) == (2, ["crm", "ops"])
+
+
+def test_rows_in_flight_do_not_count_toward_a_cap():
+    queue = a_queue()
+    put(queue, *many(999, sender="shop", receiver="crm"), *many(5, start=2000, sender="shop", receiver="crm", status=DELIVERING))
+    assert queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"),), None, {}, NOW_S) == Publication(
+        "p1", 1, (), {}
+    )
+
+
+def test_a_publish_whose_every_subscriber_is_full_is_kept_with_its_skips():
+    queue = a_queue()
+    put(queue, *many(1000, sender="shop", receiver="crm"))
+    published = queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"),), "k", {}, NOW_S)
+    assert published == Publication("p1", 0, ("crm",), {})
+    assert (row(queue, 9000), copies_of(queue, "p1")) == (None, [])
+    assert queue.published("shop", "k", NOW_S + 1) == published
+
+
+def test_forget_removes_a_publication_once_its_copies_are_gone_and_it_is_30_days_old():
+    queue = a_queue()
+    for id, at in (("old", NOW_S - 30 * DAY), ("kept", NOW_S - 30 * DAY), ("young", NOW_S - 30 * DAY + 1), ("done", NOW_S - 40 * DAY)):
+        queue.publish(PublicationId(id), "shop", "order-shipped", (), None, {}, at)
+    put(
+        queue,
+        dict(number=1, kind=EVENT, publication_id="kept", status=DELIVERED, finished_at=NOW_S - 30 * DAY + 1, accepted_at=NOW_S - 30 * DAY),
+        dict(number=2, kind=EVENT, publication_id="done", status=FAILED, finished_at=NOW_S - 30 * DAY, accepted_at=NOW_S - 40 * DAY),
+    )
+    for _ in range(2):
+        queue.forget(NOW_S)
+    with Session(queue._engine) as session:
+        assert sorted(session.exec(select(PublicationRow.id)).all()) == ["kept", "young"]
+    assert (row(queue, 1).status, row(queue, 2)) == (DELIVERED, None)
+
+
+def test_a_publish_to_a_database_that_cannot_be_reached_is_unavailable(tmp_path):
+    queue = DbQueue(open_engine(f"sqlite:///{tmp_path}/missing/queue.db"))
+    with pytest.raises(Unavailable):
+        queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"),), "k", {}, NOW_S)
+    with pytest.raises(Unavailable):
+        queue.published("shop", "k", NOW_S)

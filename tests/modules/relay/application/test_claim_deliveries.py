@@ -7,7 +7,7 @@ import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, FAILED, LEASE, PENDING
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, FAILED, LEASE, PENDING, Subscription
 from tests.fakes.clock import FakeClock
 from tests.fakes.relay import FakeCallbackTokens, FakeQueue
 from tests.modules.relay.application.helpers import PEERS, controller, queued
@@ -23,10 +23,20 @@ LIVE = NOW_S + 30
 DESK = a_peer("desk", accepts={"refund": ("jobs", ("billing",))})
 WITH_DESK = (*PEERS, DESK)
 """`desk` takes `refund` from `billing` too."""
+BILLING_PUBLISHES = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund": ("shop",)}), PEERS[2])
+"""`billing` also publishes an event `refund` and lets `shop` hear it."""
+BILLING_STOPS_LISTING = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund": ("crm",)}), PEERS[2])
+HEARD = Subscription("billing", "refund", "shop", "jobs")
+"""`shop` hears `billing.refund` at its endpoint `jobs`, not at `billing`, where it takes the job `refund`."""
 
 
-def body(number, attempt=1, payload=PAYLOAD):
-    return f'{{"id":"{an_id(number)}","kind":"job","sender":"billing","name":"refund","payload":{payload},"attempt":{attempt}}}'
+def body(number, attempt=1, payload=PAYLOAD, kind="job"):
+    return f'{{"id":"{an_id(number)}","kind":"{kind}","sender":"billing","name":"refund","payload":{payload},"attempt":{attempt}}}'
+
+
+def copy_attempt(number):
+    """The first attempt of an event's copy, to `shop`'s endpoint `jobs`."""
+    return Attempt(an_id(number), "shop", 1, JOBS_URL, "token-for-shop", body(number, kind=EVENT))
 
 
 def attempt(number, attempt=1, receiver="shop"):
@@ -186,6 +196,24 @@ def desk(*numbers, **fields):
         ),
         pytest.param(dict(queued=shop(1), unreadable={"shop"}), ClaimDeliveries(20), Unreachable(), id="the first receiver cannot be read"),
         pytest.param(dict(queued=shop(1), down=True), ClaimDeliveries(20), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(queued=shop(1, kind=EVENT), peers=BILLING_PUBLISHES, subscribed=[HEARD]),
+            ClaimDeliveries(20),
+            Claimed((copy_attempt(1),)),
+            id="an event copy goes to the subscription's endpoint, with kind event, the publisher as sender",
+        ),
+        pytest.param(
+            dict(queued=shop(1, kind=EVENT), peers=BILLING_PUBLISHES),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="a copy whose subscription was removed is cancelled",
+        ),
+        pytest.param(
+            dict(queued=shop(1, kind=EVENT), peers=BILLING_STOPS_LISTING, subscribed=[HEARD]),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="a copy whose subscriber was taken off the publisher's list is cancelled",
+        ),
     ],
 )
 def test_claim_deliveries(given, when, then):
@@ -313,3 +341,19 @@ def test_an_attempt_never_shows_its_url_token_or_payload():
     secret = Attempt(an_id(1), "shop", 1, "https://shop.example/hook?key=s3cret", "tok3n", body(1, payload='{"card": "4242"}'))
     shown = repr(Claimed((secret,))) + repr(DeliverAttempt(secret))
     assert not any(text in shown for text in ("s3cret", "tok3n", "4242"))
+
+
+@pytest.mark.parametrize(
+    "peers, subscribed",
+    [
+        pytest.param(BILLING_PUBLISHES, [], id="its subscription was removed"),
+        pytest.param(BILLING_STOPS_LISTING, [HEARD], id="its subscriber was taken off the publisher's list"),
+        pytest.param(BILLING_PUBLISHES, [Subscription("billing", "refund", "shop", "gone")], id="its endpoint is gone"),
+        pytest.param(PEERS, [HEARD], id="the publisher no longer declares the event"),
+    ],
+)
+def test_an_event_copy_that_lost_its_consent_is_cancelled_and_recorded(peers, subscribed):
+    queue, outcomes = FakeQueue(queued=shop(1, kind=EVENT)), Mock(spec=Outcomes)
+    controller(peers=peers, queue=queue, outcomes=outcomes, subscribed=subscribed).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (CANCELLED, 0)
+    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])

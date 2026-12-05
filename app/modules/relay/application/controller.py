@@ -1,6 +1,7 @@
 from app.kernel.errors import Unavailable
 from app.modules.relay.application.services.dispatch_service import DispatchService
 from app.modules.relay.application.services.sending_service import SendingService
+from app.modules.relay.application.services.subscription_service import SubscriptionService
 from app.modules.relay.contract import (
     Busy,
     CancelDeliveries,
@@ -18,7 +19,12 @@ from app.modules.relay.contract import (
     Full,
     ListDeliveries,
     ListDeliveriesResult,
+    ListSubscriptions,
+    ListSubscriptionsResult,
     Lost,
+    Published,
+    PublishEvent,
+    PublishEventResult,
     ReadDeliveries,
     ReadDeliveriesResult,
     Refused,
@@ -28,12 +34,19 @@ from app.modules.relay.contract import (
     SendJobsResult,
     Sent,
     Short,
+    Subscribe,
+    Subscribed,
+    SubscribeResult,
+    SubscriptionsListed,
     SweepQueue,
     SweepQueueResult,
     Swept,
     TooLarge,
     Unknown,
     Unreachable,
+    Unsubscribe,
+    Unsubscribed,
+    UnsubscribeResult,
 )
 from app.modules.relay.domain.delivery import DELIVERED, FAILED
 from app.modules.relay.domain.errors import (
@@ -41,16 +54,19 @@ from app.modules.relay.domain.errors import (
     DeliveriesInvalid,
     NoSuchDelivery,
     NoSuchTarget,
+    NotPublished,
     PayloadTooLarge,
     QueueFull,
     SenderRefused,
     SendInvalid,
+    SubscriptionInvalid,
+    TooManySubscriptions,
 )
 
 
 class RelayController:
-    def __init__(self, sending: SendingService, dispatch: DispatchService):
-        self._sending, self._dispatch = sending, dispatch
+    def __init__(self, sending: SendingService, dispatch: DispatchService, subscriptions: SubscriptionService):
+        self._sending, self._dispatch, self._subscriptions = sending, dispatch, subscriptions
 
     def send(self, command: SendJobs) -> SendJobsResult:
         try:
@@ -72,6 +88,54 @@ class RelayController:
         except Unavailable:
             return Unreachable()
         return Sent(accepted.ids, accepted.charged)
+
+    def publish(self, command: PublishEvent) -> PublishEventResult:
+        try:
+            publication = self._sending.publish(
+                command.app, command.event, command.payload, command.max_wait, command.spend, command.key, command.issued_at
+            )
+        except (SendInvalid, NotPublished) as error:
+            return Rejected(error.reason)
+        except PayloadTooLarge:
+            return TooLarge()
+        except SenderRefused:
+            return Refused()
+        except CreditsShort as error:
+            return Short(error.retry_after)
+        except Unavailable:
+            return Unreachable()
+        return Published(publication.id, publication.made, len(publication.full), publication.charged)
+
+    def subscribe(self, command: Subscribe) -> SubscribeResult:
+        try:
+            self._subscriptions.subscribe(command.app, command.events, command.endpoint, command.issued_at)
+        except (SubscriptionInvalid, TooManySubscriptions) as error:
+            return Rejected(error.reason)
+        except NoSuchTarget:
+            return Unknown()
+        except SenderRefused:
+            return Refused()
+        except Unavailable:
+            return Unreachable()
+        return Subscribed()
+
+    def unsubscribe(self, command: Unsubscribe) -> UnsubscribeResult:
+        try:
+            self._subscriptions.unsubscribe(command.app, command.events, command.issued_at)
+        except SubscriptionInvalid as error:
+            return Rejected(error.reason)
+        except SenderRefused:
+            return Refused()
+        except Unavailable:
+            return Unreachable()
+        return Unsubscribed()
+
+    def subscriptions(self, command: ListSubscriptions) -> ListSubscriptionsResult:
+        try:
+            subscriptions = self._subscriptions.list(command.app)
+        except Unavailable:
+            return Unreachable()
+        return SubscriptionsListed(subscriptions)
 
     def read(self, command: ReadDeliveries) -> ReadDeliveriesResult:
         try:
