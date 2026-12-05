@@ -983,3 +983,56 @@ def test_forget_keeps_every_copy_of_a_publication_until_all_are_final_for_30_day
     queue.forget(NOW_S + 1)
     assert [row(queue, n) is not None for n in range(1, 6)] == [True, True, False, False, False]
     assert (publication(queue, "p1") is not None, publication(queue, "p2")) == (True, None)
+
+
+def delivered_publication(queue, delivered_at=NOW_S + 2):
+    """`p1`, by `shop`, paid 2, accepted now, whose one copy was delivered at `delivered_at`."""
+    a_balance(queue, app="shop", amount=3)
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"),), None, {"labels": 2}, NOW_S)
+    with Session(queue._engine) as session:
+        copy = session.get(DeliveryRow, an_id(1))
+        copy.status, copy.finished_at, copy.due_at = DELIVERED, delivered_at, None
+        session.commit()
+
+
+def test_a_publication_whose_copies_were_removed_before_it_is_never_refunded(monkeypatch):
+    """`forget` removed the delivered copy, then failed before it removed the publication."""
+    queue, steps = a_queue(), []
+    delivered_publication(queue)
+    real = db_queue.transaction
+
+    @contextmanager
+    def failing_at_the_third(engine):
+        steps.append(1)
+        if len(steps) == 3:
+            raise Unavailable()
+        with real(engine) as session:
+            yield session
+
+    monkeypatch.setattr(db_queue, "transaction", failing_at_the_third)
+    with pytest.raises(Unavailable):
+        queue.forget(NOW_S + 31 * DAY)
+    monkeypatch.setattr(db_queue, "transaction", real)
+    assert (row(queue, 1), publication(queue, "p1").refunded) == (None, False)
+    assert (queue.refund_publications(NOW_S + 31 * DAY), amounts(queue)) == (0, {("shop", "labels"): 1})
+
+
+def test_a_copy_finished_before_its_publication_was_accepted_leaves_nothing_to_refund():
+    """The dispatcher's clock is 2 seconds behind the API's: one `forget` removes the copy and keeps the publication."""
+    queue = a_queue()
+    delivered_publication(queue, delivered_at=NOW_S - 2)
+    queue.forget(NOW_S - 2 + 30 * DAY)
+    assert (row(queue, 1), publication(queue, "p1") is not None) == (None, True)
+    assert (queue.refund_publications(NOW_S + 30 * DAY), amounts(queue)) == (0, {("shop", "labels"): 1})
+
+
+def test_a_publication_that_spent_nothing_is_not_even_looked_at(monkeypatch):
+    queue = a_queue()
+    paid_publication(queue, spent={})
+    queue.cancel("shop", (an_id(1), an_id(2)), NOW_S + 1)
+    with Session(queue._engine) as session:
+        assert session.exec(select(PublicationRow.id).where(PublicationRow.spent.is_(None))).all() == ["p1"]
+    statements = []
+    event.listen(queue._engine, "before_cursor_execute", lambda conn, cursor, statement, *rest: statements.append(statement))
+    queue.refund_publications(NOW_S + 2)
+    assert any("publications.spent IS NOT NULL" in statement for statement in statements)

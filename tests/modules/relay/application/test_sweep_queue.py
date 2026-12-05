@@ -186,3 +186,9 @@ def test_publications_are_given_back_before_anything_is_forgotten():
     queue = FakeQueue(queued=[queued(1, kind=EVENT, status=FAILED, publication="p1")], paid={"p1": ("billing", PAID)})
     controller(queue=queue).sweep(SweepQueue())
     assert queue.steps[-2:] == ["refund_publications", "forget"]
+
+
+def test_a_publication_none_of_whose_copies_is_left_is_not_given_back():
+    queue = FakeQueue(credits={LABELS: balance(5)}, paid={"p1": ("billing", PAID)})
+    controller(queue=queue).sweep(SweepQueue())
+    assert queue.credits[LABELS][0] == 5

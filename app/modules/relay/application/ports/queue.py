@@ -169,14 +169,15 @@ class Queue(Protocol):
 
     def refund_publications(self, now: int) -> int:
         """Gives back to its publisher's balances what each publication spent, once, when every one of its copies is
-        `failed`, `expired` or `cancelled`, and returns how many it gave back. A copy is never given back on its own. In
-        a transaction of its own; run before `forget`, which removes no copy of a publication until all of them are
-        final, so none is removed before its publication was weighed."""
+        `failed`, `expired` or `cancelled`, and returns how many it gave back. A copy is never given back on its own,
+        and a publication none of whose copies is left is never given back. In a transaction of its own; run before
+        `forget`, which removes no copy of a publication until all of them are final, so none is removed before its
+        publication was weighed."""
         ...
 
     def forget(self, now: int) -> None:
         """Removes the payload of each delivery final for 3 days, each delivery final for 30 (an event's copies only
         once every copy of its publication is), each publication 30 days old none of whose copies is left, and each key
-        older than a day. In a transaction of its own; it may be run
-        again at any time."""
+        older than a day. Each of these steps is a transaction of its own, so a failure may leave the later ones undone
+        (a publication may outlive its copies until the next run); it may be run again at any time."""
         ...

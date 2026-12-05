@@ -34,7 +34,8 @@ class DeliveryRow(SQLModel, table=True):
     lease_until: int | None = Field(default=None, sa_type=BigInteger)
     finished_at: int | None = Field(default=None, sa_type=BigInteger)
     key: str | None = None
-    spent: dict | None = Field(default=None, sa_column=Column(JSON))
+    spent: dict | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
+    """What was taken from each of the sender's balances; SQL NULL, not JSON `null`, when nothing was."""
     refunded: bool = False
 
 
@@ -52,7 +53,8 @@ class PublicationRow(SQLModel, table=True):
     skipped: list | None = Field(default=None, sa_column=Column(JSON))
     """The names of the subscribers left out because their queue was full, so a key seen again answers with them.
     Internal: the publisher is told only how many."""
-    spent: dict | None = Field(default=None, sa_column=Column(JSON))
+    spent: dict | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
+    """What was taken from each of the sender's balances; SQL NULL, not JSON `null`, when nothing was."""
     refunded: bool = False
     accepted_at: int = Field(sa_type=BigInteger)
 

@@ -196,10 +196,13 @@ class DbQueue:
             return self._made_final(session, (*route, col(D.status) == PENDING), CANCELLED, now)
 
     def refund_publications(self, now: int) -> int:
-        """Looks at each publication not given back that made a copy, none of whose copies is still to be tried or was
-        delivered. Copies only ever move on to a final status, so one found so stays so."""
+        """Looks at each paid publication not given back that still has a copy, none of whose copies is still to be
+        tried or was delivered. Copies only ever move on to a final status, so one found so stays so. A publication
+        with no copy left is never given back: its copies, a delivered one among them, may have been removed by
+        `forget` while it was kept, so what is left of it is no evidence."""
         settled = ~exists().where(col(D.publication_id) == col(P.id), col(D.status).in_((PENDING, DELIVERING, DELIVERED)))
-        due = (col(P.refunded).is_(False), col(P.copies) > 0, settled)
+        held = exists().where(col(D.publication_id) == col(P.id))
+        due = (col(P.refunded).is_(False), col(P.spent).is_not(None), col(P.copies) > 0, held, settled)
         with transaction(self._engine) as session:
             found = session.exec(select(P.id, P.publisher, P.spent).where(*due).order_by(col(P.id)).with_for_update()).all()
             owed = [(id, publisher, spent) for id, publisher, spent in found if spent]
