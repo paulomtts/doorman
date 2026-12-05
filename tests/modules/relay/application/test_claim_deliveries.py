@@ -8,9 +8,10 @@ import pytest
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Unreachable
 from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, FAILED, LEASE, PENDING
+from tests.fakes.clock import FakeClock
 from tests.fakes.relay import FakeCallbackTokens, FakeQueue
 from tests.modules.relay.application.helpers import PEERS, controller, queued
-from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
+from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
 
 PAYLOAD = '{"order": 42}'
 BILLING_DISABLED = (PEERS[0], a_peer("billing", disabled=True, accepts={}), PEERS[2])
@@ -19,6 +20,9 @@ SHOP_TAKES_NO_REFUND_FROM_BILLING = (a_peer(accepts={**SHOP_ACCEPTS, "refund": (
 SHOP_ENDPOINT_GONE = (a_peer(endpoints={"jobs": SHOP_ENDPOINTS["jobs"]}), *PEERS[1:])
 LIVE = NOW_S + 30
 """A lease still running."""
+DESK = a_peer("desk", accepts={"refund": ("jobs", ("billing",))})
+WITH_DESK = (*PEERS, DESK)
+"""`desk` takes `refund` from `billing` too."""
 
 
 def body(number, attempt=1, payload=PAYLOAD):
@@ -36,6 +40,10 @@ def shop(*numbers, **fields):
 
 def crm(*numbers, **fields):
     return [queued(number, receiver="crm", **fields) for number in numbers]
+
+
+def desk(*numbers, **fields):
+    return [queued(number, receiver="desk", **fields) for number in numbers]
 
 
 @pytest.mark.parametrize(
@@ -128,6 +136,39 @@ def crm(*numbers, **fields):
             Claimed(()),
             id="an expired lease on the sixth attempt fails",
         ),
+        pytest.param(
+            dict(
+                peers=WITH_DESK,
+                queued=[
+                    *shop(1, 2, 3, 4, status=DELIVERING, attempts=1, lease=LIVE),
+                    *shop(5, 6),
+                    *crm(7, 8, 9, 10, status=DELIVERING, attempts=1, lease=LIVE),
+                    *crm(11, 12),
+                    *desk(13),
+                ],
+            ),
+            ClaimDeliveries(2),
+            Claimed((attempt(13, receiver="desk"),)),
+            id="receivers at the cap with older backlogs do not hide one below it",
+        ),
+        pytest.param(
+            dict(peers=WITH_DESK, queued=[*shop(1), *crm(2), *desk(3)], tokens=FakeCallbackTokens(none_for=("shop", "crm"))),
+            ClaimDeliveries(2),
+            Claimed((attempt(3, receiver="desk"),)),
+            id="older receivers with no token do not hide one that has a token",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], failing={"claim:crm"}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1),)),
+            id="what was claimed before the database failed is handed out",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], failing={"claim:shop"}),
+            ClaimDeliveries(20),
+            Unreachable(),
+            id="the database fails before anything was claimed",
+        ),
         pytest.param(dict(queued=shop(1), down=True), ClaimDeliveries(20), Unreachable(), id="the database is down"),
     ],
 )
@@ -156,10 +197,44 @@ def test_a_claimed_delivery_is_in_flight_on_a_lease_of_60_seconds():
     assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts, queue.leases[an_id(1)]) == (DELIVERING, 1, NOW_S + LEASE)
 
 
-def test_a_receiver_with_no_token_counts_no_attempt_and_is_not_touched():
+def test_a_receiver_with_no_token_counts_no_attempt_but_its_lapsed_lease_is_put_back():
     queue = FakeQueue(queued=[*shop(1), *shop(2, status=DELIVERING, attempts=1, lease=NOW_S)])
     controller(queue=queue, tokens=FakeCallbackTokens(none_for=("shop",))).claim(ClaimDeliveries(20))
-    assert [(row.status, row.attempts) for row in queue.rows.values()] == [(PENDING, 0), (DELIVERING, 1)]
+    assert [(row.status, row.attempts) for row in queue.rows.values()] == [(PENDING, 0), (PENDING, 1)]
+
+
+@pytest.mark.parametrize(
+    "peers, after",
+    [
+        pytest.param(SHOP_DISABLED, (PENDING, 1), id="of a disabled receiver, to wait"),
+        pytest.param(PEERS[1:], (CANCELLED, 1), id="of a receiver that is gone, and then cancelled"),
+    ],
+)
+def test_a_lapsed_lease_is_put_back(peers, after):
+    disabled = {peer.name for peer in peers if peer.disabled}
+    queue = FakeQueue(queued=shop(1, status=DELIVERING, attempts=1, lease=NOW_S), disabled=disabled)
+    controller(peers=peers, queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == after
+
+
+def test_no_token_is_asked_for_when_there_is_nothing_to_deliver():
+    tokens = FakeCallbackTokens()
+    controller(queued=shop(1, status=DELIVERING, attempts=6, lease=NOW_S), tokens=tokens).claim(ClaimDeliveries(20))
+    assert tokens.asked == []
+
+
+def test_time_is_read_again_for_each_receiver_and_for_the_lease():
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=[*shop(1), *crm(2, expires_at=NOW_S + 5)])
+    claimed = controller(queue=queue, clock=clock, tokens=FakeCallbackTokens(clock=clock, slow=10)).claim(ClaimDeliveries(20))
+    assert (claimed, queue.leases[an_id(1)], queue.rows[an_id(2)].attempts) == (Claimed((attempt(1),)), NOW_S + 10 + LEASE, 0)
+
+
+def test_a_delivery_that_expires_while_the_token_is_fetched_is_not_taken():
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=shop(1, expires_at=NOW_S + 5))
+    claimed = controller(queue=queue, clock=clock, tokens=FakeCallbackTokens(clock=clock, slow=10)).claim(ClaimDeliveries(20))
+    assert (claimed, queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (Claimed(()), PENDING, 0)
 
 
 @pytest.mark.parametrize(

@@ -47,9 +47,10 @@ class Claiming(Protocol):
         """Leaves a `pending` row as it is but due at `until`; no attempt is counted."""
         ...
 
-    def take(self, ids: tuple[str, ...]) -> Mapping[str, int]:
-        """Makes each of these rows that is still `pending` `delivering`, adds one to its attempts and sets its lease to
-        now + `LEASE`; returns the attempt number of each taken, by ID."""
+    def take(self, ids: tuple[str, ...], now: int) -> Mapping[str, int]:
+        """Makes each of these rows that is still `pending` and whose `expires_at` is after `now` `delivering`, adds
+        one to its attempts and sets its lease to `now` + `LEASE`; returns the attempt number of each taken, by ID.
+        `now` is read again just before, since the token may have taken a while to come."""
         ...
 
 
@@ -77,8 +78,11 @@ class Queue(Protocol):
         ...
 
     def due(self, now: int, limit: int) -> tuple[str, ...]:
-        """Up to `limit` receivers, oldest first, that are not disabled and have a `pending` row whose retry time has
-        passed and whose `expires_at` has not, or a `delivering` row whose lease has run out."""
+        """Up to `limit` receivers, each once, oldest first by their oldest such row, that have either a `delivering`
+        row whose lease has run out (`lease_until <= now`), whatever the receiver's state, disabled or gone included; or
+        a `pending` row whose retry time has passed (`due_at <= now`) and whose `expires_at` has not
+        (`expires_at > now`), while the receiver is not disabled and has fewer than `MOST_IN_FLIGHT` `delivering` rows
+        on a live lease. A receiver with no app row is not disabled: its jobs are listed, to be cancelled."""
         ...
 
     def claiming(self, receiver: str, now: int) -> AbstractContextManager[Claiming | None]:

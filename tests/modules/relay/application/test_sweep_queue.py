@@ -108,3 +108,16 @@ def test_a_sweep_forgets_what_is_old():
     queue = FakeQueue()
     controller(queue=queue).sweep(SweepQueue())
     assert queue.forgotten == [NOW_S]
+
+
+@pytest.mark.parametrize(
+    "failing, recorded",
+    [
+        pytest.param("cancel_route", [1], id="expired ones, when cancelling fails"),
+        pytest.param("forget", [1, 2], id="expired and cancelled ones, when forgetting fails"),
+    ],
+)
+def test_what_a_failed_sweep_already_made_final_is_recorded(failing, recorded):
+    queue, outcomes = FakeQueue(queued=[queued(1, expires_at=PAST), queued(2)], failing={failing}), Mock(spec=Outcomes)
+    assert controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue()) == Unreachable()
+    assert outcomes.record.call_args_list == [((queue.rows[an_id(n)],),) for n in recorded]

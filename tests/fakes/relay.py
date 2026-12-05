@@ -12,6 +12,7 @@ from app.modules.relay.domain.delivery import (
     MOST_A_PAGE,
     MOST_ATTEMPTS,
     MOST_FROM_ONE,
+    MOST_IN_FLIGHT,
     MOST_WAITING,
     PENDING,
     Record,
@@ -50,7 +51,8 @@ class FakeQueue:
     `most_waiting` are the caps; `short`, an error, is raised by every `accept` as a balance that is short would;
     `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
     receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
-    seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran."""
+    seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran. `failing` names calls
+    that raise `Unavailable`: a method's name, or `claim:<receiver>` for one receiver's claim."""
 
     def __init__(
         self,
@@ -64,12 +66,13 @@ class FakeQueue:
         claimed=(),
         sweep_busy=False,
         balances=None,
+        failing=(),
     ):
         self.rows = {record.id: record for record in records}
         self.jobs, self.keys, self.due_at, self.leases = {}, {}, {}, {}
         self.down, self.short, self.most_from_one, self.most_waiting = down, short, most_from_one, most_waiting
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
-        self.balances, self.forgotten = dict(balances or {}), []
+        self.balances, self.forgotten, self.failing = dict(balances or {}), [], set(failing)
         for entry in queued:
             job = entry.job
             self.jobs[job.id] = job
@@ -127,15 +130,13 @@ class FakeQueue:
     def due(self, now, limit):
         self._answer()
         found = [
-            row.receiver
-            for row in self.rows.values()
-            if row.receiver not in self.disabled and (self._due(row, now) or self._lost(row, now))
+            row.receiver for row in self.rows.values() if self._lost(row, now) or (self._due(row, now) and self._open(row.receiver, now))
         ]
         return tuple(dict.fromkeys(found))[:limit]
 
     @contextmanager
     def claiming(self, receiver, now):
-        self._answer()
+        self._answer(f"claim:{receiver}")
         yield None if receiver in self.claimed else FakeClaiming(self, receiver, now)
 
     def finish(self, id, attempts, status, http_status, due_at, now):
@@ -153,7 +154,7 @@ class FakeQueue:
         yield not self.sweep_busy
 
     def expire(self, now):
-        self._answer()
+        self._answer("expire")
         return self._change((row for row in self.rows.values() if row.status == PENDING and self._expired(row, now)), EXPIRED)
 
     def routes(self):
@@ -161,7 +162,7 @@ class FakeQueue:
         return tuple(dict.fromkeys((row.kind, row.sender, row.receiver, row.name) for row in self.rows.values() if row.status == PENDING))
 
     def cancel_route(self, kind, sender, receiver, name, now):
-        self._answer()
+        self._answer("cancel_route")
         route = (kind, sender, receiver, name)
         return self._change(
             (row for row in self.rows.values() if row.status == PENDING and (row.kind, row.sender, row.receiver, row.name) == route),
@@ -169,13 +170,18 @@ class FakeQueue:
         )
 
     def forget(self, now):
-        self._answer()
+        self._answer("forget")
         self.forgotten.append(now)
 
     def _due(self, row, now):
         """Pending, its retry time passed, and not past its `max_wait`."""
         due_at = self.due_at.get(row.id)
         return row.status == PENDING and (due_at is None or due_at <= now) and not self._expired(row, now)
+
+    def _open(self, receiver, now):
+        """Enabled, and with fewer than `MOST_IN_FLIGHT` attempts in flight on a live lease."""
+        live = sum(row.receiver == receiver and row.status == DELIVERING and not self._lost(row, now) for row in self.rows.values())
+        return receiver not in self.disabled and live < MOST_IN_FLIGHT
 
     def _lost(self, row, now):
         """In flight on a lease that has run out."""
@@ -192,8 +198,8 @@ class FakeQueue:
             self.rows[row.id] = row
         return tuple(changed)
 
-    def _answer(self):
-        if self.down:
+    def _answer(self, what=None):
+        if self.down or what in self.failing:
             raise Unavailable()
 
 
@@ -236,13 +242,13 @@ class FakeClaiming:
         self.queue._answer()
         self.queue.due_at[id] = until
 
-    def take(self, ids):
+    def take(self, ids, now):
         self.queue._answer()
         taken = {}
         for row in self._mine():
-            if row.id in ids and row.status == PENDING:
+            if row.id in ids and row.status == PENDING and not self.queue._expired(row, now):
                 self.queue.rows[row.id] = replace(row, status=DELIVERING, attempts=row.attempts + 1)
-                self.queue.leases[row.id] = self.now + LEASE
+                self.queue.leases[row.id] = now + LEASE
                 taken[row.id] = row.attempts + 1
         return taken
 
@@ -251,13 +257,17 @@ class FakeClaiming:
 
 
 class FakeCallbackTokens:
-    """A token for each receiver, `token-for-<receiver>` unless `tokens` names one; none for those in `none_for`."""
+    """A token for each receiver, `token-for-<receiver>` unless `tokens` names one; none for those in `none_for`. With
+    `clock`, each call moves it on by `slow` seconds, as a slow Keycloak would."""
 
-    def __init__(self, tokens=None, none_for=()):
+    def __init__(self, tokens=None, none_for=(), clock=None, slow=0):
         self.tokens, self.none_for, self.asked = dict(tokens or {}), set(none_for), []
+        self.clock, self.slow = clock, slow
 
     def token_for(self, receiver):
         self.asked.append(receiver)
+        if self.clock is not None:
+            self.clock.advance(self.slow)
         return None if receiver in self.none_for else self.tokens.get(receiver, f"token-for-{receiver}")
 
 
