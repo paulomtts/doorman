@@ -10,7 +10,7 @@ user = await doorman.require(token, "note:read", note_id)
 
 from doorman_client.client import Doorman
 from doorman_client.credits import DAILY, DAY, HOUR, MINUTE, MONTHLY, WEEK, WEEKLY, Balance, Credits, Never, Reset, Steady, Take
-from doorman_client.definition import Branding, Definition, Registration, RegistrationToken
+from doorman_client.definition import Accept, Branding, Definition, Endpoint, Registration, RegistrationToken
 from doorman_client.definitions import Definitions
 from doorman_client.errors import DoormanError, NoAccess, NotAllowed, Unauthenticated
 from doorman_client.items import Grant, Items, Permissions
@@ -30,6 +30,7 @@ __all__ = [
     "MONTHLY",
     "WEEK",
     "WEEKLY",
+    "Accept",
     "Balance",
     "Branding",
     "Credits",
@@ -37,6 +38,7 @@ __all__ = [
     "Definitions",
     "Doorman",
     "DoormanError",
+    "Endpoint",
     "Grant",
     "Items",
     "JsonFormatter",

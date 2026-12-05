@@ -4,10 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from app.modules.apps.application.controller import AppsController
 from app.modules.apps.contract import (
+    Accept,
     Admitted,
     Branding,
     Definition,
     DefinitionRead,
+    Endpoint,
     InUse,
     Invalid,
     Missing,
@@ -35,11 +37,24 @@ async def known_fields_only(request: Request) -> None:
     if not isinstance(body, dict):
         return
     unknown = sorted(set(body) - {field.name for field in fields(Definition)})
-    branding = body.get("branding")
-    if isinstance(branding, dict):
-        unknown += sorted(f"branding.{name}" for name in set(branding) - {field.name for field in fields(Branding)})
+    unknown += _unknown_in("branding", body.get("branding"), Branding)
+    for part, kind in (("endpoints", Endpoint), ("accepts", Accept)):
+        each = body.get(part)
+        for name, value in sorted(each.items()) if isinstance(each, dict) else ():
+            unknown += _unknown_in(f"{part}.{name}", value, kind)
     if unknown:
-        raise HTTPException(422, f"Unknown fields: {', '.join(unknown)}.")
+        raise HTTPException(422, f"Unknown fields: {', '.join(_sendable(name) for name in unknown)}.")
+
+
+def _unknown_in(path: str, value: object, kind: type) -> list[str]:
+    if not isinstance(value, dict):
+        return []
+    return sorted(f"{path}.{name}" for name in set(value) - {field.name for field in fields(kind)})
+
+
+def _sendable(name: str) -> str:
+    """A field's name as an answer can carry it: a lone surrogate, which no UTF-8 text can hold, as its escape."""
+    return name.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 @router.post("/apps", status_code=201, dependencies=[Depends(entry_limit)])
@@ -97,6 +112,9 @@ def read(caller: Admitted = Depends(calling_app), apps: AppsController = Depends
                 "resource_types": {kind: list(actions) for kind, actions in definition.resource_types.items()},
                 "roles": {role: list(permissions) for role, permissions in definition.roles.items()},
                 "branding": asdict(definition.branding) if definition.branding else None,
+                "endpoints": {name: asdict(endpoint) for name, endpoint in definition.endpoints.items()},
+                "accepts": {job: asdict(accept) for job, accept in definition.accepts.items()},
+                "publishes": {event: list(apps) for event, apps in definition.publishes.items()},
             }
         case Missing():
             raise HTTPException(404, "The app does not exist.")

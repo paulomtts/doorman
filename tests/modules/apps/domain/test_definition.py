@@ -1,8 +1,8 @@
 import pytest
 
 from app.modules.apps.domain.errors import InvalidDefinition
-from app.modules.apps.domain.published import Branding, Definition
-from tests.modules.apps.builders import JPEG, PNG, WEBP, a_branding, a_definition, a_logo
+from app.modules.apps.domain.published import Accept, Branding, Definition, Endpoint
+from tests.modules.apps.builders import JPEG, PNG, WEBP, a_branding, a_definition, a_logo, a_relay
 
 
 @pytest.mark.parametrize(
@@ -46,6 +46,8 @@ def test_a_valid_definition_passes(changes, allow_local):
         pytest.param(dict(redirect_uris=("https://a.example.com@evil.example/cb",)), False, id="a user part that hides the host"),
         pytest.param(dict(redirect_uris=("https://a.example.com\\@evil.example/cb",)), False, id="a backslash that hides the host"),
         pytest.param(dict(redirect_uris=("https://a.example.com/cb#x",)), False, id="a fragment"),
+        pytest.param(dict(redirect_uris=("https://a.example.com/cb\x01",)), False, id="a control character in an address"),
+        pytest.param(dict(home_url="https://a.example.com/\ud800"), False, id="a lone surrogate in an address"),
         pytest.param(dict(home_url="javascript:alert(1)"), False, id="a script as home address"),
         pytest.param(dict(resource_types={"user": ("view",)}, roles={}), False, id="a reserved type name"),
         pytest.param(dict(resource_types={"invoice": ()}, roles={}), False, id="a type without actions"),
@@ -175,3 +177,85 @@ def test_a_new_name_may_not_be_another_apps_title(others, clashes):
 )
 def test_the_app_holding_a_name_as_its_title_is_found(others, holder):
     assert Definition.title_holder("billing", others) == holder
+
+
+JOBS = "https://shop.example/hooks/jobs"
+
+
+def an_endpoint(url=JOBS, pace=None):
+    return {"jobs": Endpoint(url, pace)}
+
+
+@pytest.mark.parametrize(
+    "changes, allow_local_callbacks",
+    [
+        pytest.param({}, False, id="an endpoint, an accepted job and a published event"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.example:8443/hooks/jobs?x=1")), False, id="a port and a query"),
+        pytest.param(dict(accepts={"print-label": Accept("jobs")}), False, id="an accept with no other app"),
+        pytest.param(dict(accepts={"refund": Accept("jobs", ("ghost-app",))}), False, id="from an app that does not exist"),
+        pytest.param(dict(endpoints=an_endpoint("http://notes:9100/hooks/jobs")), True, id="any plain HTTP host on a developer's machine"),
+        pytest.param(dict(endpoints=an_endpoint(pace="hooks:acme")), False, id="a pace naming a balance"),
+        pytest.param(dict(endpoints=an_endpoint(pace="p" * 200)), False, id="the longest pace"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.example/" + "a" * 234)), False, id="an address of 255 characters"),
+        pytest.param(dict(endpoints={"j" + "a" * 39: Endpoint(JOBS)}, accepts={}), False, id="an endpoint name of 40 characters"),
+        pytest.param(dict(endpoints={f"e{n}": Endpoint(JOBS) for n in range(10)}, accepts={}), False, id="ten endpoints"),
+        pytest.param(dict(publishes={"order-shipped": ()}), False, id="an event nobody may hear yet"),
+    ],
+)
+def test_valid_endpoints_accepts_and_publishes_pass(changes, allow_local_callbacks):
+    a_relay(**changes).check(False, allow_local_callbacks)
+
+
+@pytest.mark.parametrize(
+    "changes, allow_local_callbacks",
+    [
+        pytest.param(dict(endpoints={f"e{n}": Endpoint(JOBS) for n in range(11)}, accepts={}), False, id="eleven endpoints"),
+        pytest.param(dict(endpoints={"Jobs": Endpoint(JOBS)}, accepts={}), False, id="a capital in an endpoint's name"),
+        pytest.param(dict(endpoints={"1x": Endpoint(JOBS)}, accepts={}), False, id="an endpoint's name starting with a digit"),
+        pytest.param(dict(endpoints={"j" + "a" * 40: Endpoint(JOBS)}, accepts={}), False, id="an endpoint's name of 41 characters"),
+        pytest.param(dict(endpoints=an_endpoint("http://shop.example/h")), False, id="plain HTTP"),
+        pytest.param(dict(endpoints=an_endpoint("https://10.0.0.5/h")), False, id="an IP address"),
+        pytest.param(dict(endpoints=an_endpoint("https://[::1]/h")), False, id="an IPv6 address"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop/h")), False, id="a single-word host"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.internal/h")), False, id="a host inside the network"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.internal./h")), False, id="a host inside the network, with a final dot"),
+        pytest.param(dict(endpoints=an_endpoint("https://printer.LAN/h")), False, id="a host inside the network, in capitals"),
+        pytest.param(dict(endpoints=an_endpoint("https://box.home.arpa/h")), False, id="a home network host"),
+        pytest.param(dict(endpoints=an_endpoint("https://app.localhost/h")), False, id="a name under localhost"),
+        pytest.param(dict(endpoints=an_endpoint("https://nas.local/h")), False, id="a multicast DNS name"),
+        pytest.param(dict(endpoints=an_endpoint("https://0x7f.1/h")), False, id="an address written as numbers"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop..example/h")), False, id="an empty label in the host"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.example/h#x")), False, id="a fragment"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.example/" + "a" * 235)), False, id="an address of 256 characters"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.example/h\x01")), False, id="a control character in the address"),
+        pytest.param(dict(endpoints=an_endpoint("https://shop.example/h\ud800")), False, id="a lone surrogate in the address"),
+        pytest.param(dict(endpoints=an_endpoint("ftp://notes/h")), True, id="neither HTTP nor HTTPS on a developer's machine"),
+        pytest.param(dict(endpoints=an_endpoint(pace="p" * 201)), False, id="a pace of 201 characters"),
+        pytest.param(dict(endpoints=an_endpoint(pace="")), False, id="an empty pace"),
+        pytest.param(dict(endpoints=an_endpoint(pace="hooks\x00")), False, id="a control character in a pace"),
+        pytest.param(dict(endpoints=an_endpoint(pace="hooks\udfff")), False, id="a lone surrogate in a pace"),
+        pytest.param(dict(accepts={f"job-{n}": Accept("jobs") for n in range(51)}), False, id="51 job names"),
+        pytest.param(dict(accepts={"Print": Accept("jobs")}), False, id="a capital in a job's name"),
+        pytest.param(dict(accepts={"print-label": Accept("billing")}), False, id="an accept pointing at no declared endpoint"),
+        pytest.param(dict(accepts={"refund": Accept("jobs", tuple(f"app-{n}" for n in range(51)))}), False, id="51 apps to accept from"),
+        pytest.param(dict(accepts={"refund": Accept("jobs", ("Not A Name",))}), False, id="an app that cannot be named so"),
+        pytest.param(dict(publishes={f"event-{n}": () for n in range(51)}), False, id="51 events"),
+        pytest.param(dict(publishes={"order-shipped": tuple(f"app-{n}" for n in range(51))}), False, id="an event listing 51 apps"),
+        pytest.param(dict(publishes={"order_shipped": ()}), False, id="an underscore in an event's name"),
+        pytest.param(dict(publishes={"order-shipped": ("crm\ud800",)}), False, id="a lone surrogate in a listed app"),
+    ],
+)
+def test_invalid_endpoints_accepts_and_publishes_are_rejected(changes, allow_local_callbacks):
+    with pytest.raises(InvalidDefinition):
+        a_relay(**changes).check(False, allow_local_callbacks)
+
+
+def test_a_refusal_never_repeats_text_that_cannot_be_sent():
+    with pytest.raises(InvalidDefinition) as refused:
+        a_relay(endpoints={"jobs\ud800": Endpoint(JOBS)}, accepts={}).check(False)
+    str(refused.value).encode()
+
+
+def test_allowing_local_redirects_does_not_allow_local_endpoints():
+    with pytest.raises(InvalidDefinition):
+        a_relay(endpoints=an_endpoint("http://localhost:9100/hooks")).check(True)

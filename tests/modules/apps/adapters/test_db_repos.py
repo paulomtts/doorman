@@ -6,12 +6,12 @@ from app.modules.apps.adapters.db_app_repo import DbAppRepo
 from app.modules.apps.adapters.db_rate_limiter import DbRateLimiter
 from app.modules.apps.adapters.db_token_repo import DbTokenRepo
 from app.modules.apps.adapters.db_usage import DbUsage
-from app.modules.apps.contract import AppId
+from app.modules.apps.contract import Accept, AppId, Endpoint
 from app.modules.apps.domain.app import App
 from app.platform.sql import Session, open_engine
 from app.platform.sql.tables.apps import AppRow
 from app.platform.sql.tables.resources import GrantRow, ResourceRow
-from tests.modules.apps.builders import BILLING, LATER, NOW, a_branding, a_definition
+from tests.modules.apps.builders import BILLING, LATER, NOW, a_branding, a_definition, a_relay
 
 
 def an_engine():
@@ -42,6 +42,17 @@ def test_branding_is_read_back_exactly_as_sent():
     assert repo.get(BILLING).definition.branding == a_branding()
 
 
+def test_endpoints_accepts_and_publishes_are_read_back_exactly_as_sent():
+    repo = DbAppRepo(an_engine())
+    relay = a_relay(
+        endpoints={"jobs": Endpoint("https://billing.example.com/hooks/jobs"), "paced": Endpoint("https://billing.example.com/p", "hooks")},
+        accepts={"print-label": Accept("jobs"), "refund": Accept("paced", ("crm", "shop"))},
+        publishes={"order-shipped": ("crm", "billing"), "quiet": ()},
+    )
+    repo.save(App(BILLING, relay, "uuid", "account", "store", "model"))
+    assert repo.get(BILLING).definition == relay
+
+
 def test_a_definition_stored_before_branding_reads_as_unbranded():
     engine = an_engine()
     stored = {
@@ -54,7 +65,8 @@ def test_a_definition_stored_before_branding_reads_as_unbranded():
     with Session(engine) as session:
         session.add(AppRow(id="billing", definition=stored, client_uuid="uuid", service_account_id="a", store_id="s", model_id="m"))
         session.commit()
-    assert DbAppRepo(engine).get(BILLING).definition.branding is None
+    definition = DbAppRepo(engine).get(BILLING).definition
+    assert (definition.branding, definition.endpoints, definition.accepts, definition.publishes) == (None, {}, {}, {})
 
 
 def test_names_and_titles_lists_every_app():

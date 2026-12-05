@@ -16,6 +16,8 @@ class Settings:
     loki_url: str = "http://loki:3100"
     operator_client: str = "doorman-operator"
     allow_local_redirects: bool = False
+    allow_local_callbacks: bool = False
+    """An endpoint may be plain HTTP on any host, and the address it resolves to is not checked: a developer's machine only."""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Settings":
@@ -31,4 +33,5 @@ class Settings:
             loki_url=env.get("LOKI_URL", "http://loki:3100").rstrip("/"),
             operator_client=env.get("OPERATOR_CLIENT_ID", "doorman-operator"),
             allow_local_redirects=env.get("ALLOW_LOCAL_REDIRECTS", "false").lower() == "true",
+            allow_local_callbacks=env.get("ALLOW_LOCAL_CALLBACKS", "false").lower() == "true",
         )

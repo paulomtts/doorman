@@ -26,6 +26,16 @@ LOOK_ALIKES = ("CYRILLIC", "GREEK")
 """Scripts with letters that look like Latin ones: a title may not mix them with Latin letters."""
 HIDDEN = ("Cc", "Cf", "Zl", "Zp")
 """Control, format (such as direction overrides and zero-width spaces), line and paragraph separator characters."""
+UNSENDABLE = ("Cc", "Cs")
+"""Control characters, and lone surrogates, which no UTF-8 text can hold: neither the database nor an answer could."""
+RELAY_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+"""The name of an endpoint, a job or an event."""
+MOST_ENDPOINTS, MOST_JOBS, MOST_EVENTS, MOST_LISTED = 10, 50, 50, 50
+"""`MOST_LISTED` is the most apps any one list of `from_apps` or `publishes` names."""
+LONGEST_PACE = 200
+"""A pace names one of the receiver's balances, which is at most this long."""
+NETWORK_SUFFIXES = (".internal", ".local", ".localhost", ".lan", ".home.arpa")
+"""Names that only resolve inside a network, as doorman's own does."""
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,23 @@ class Branding:
 
 
 @dataclass(frozen=True)
+class Endpoint:
+    """Where doorman delivers the app's jobs and events: an address, and optionally the balance that paces delivery."""
+
+    url: str
+    pace: str | None = None
+
+
+@dataclass(frozen=True)
+class Accept:
+    """A job name the app takes, the endpoint it arrives at, and the other apps that may send it: an app always accepts
+    its own jobs."""
+
+    endpoint: str
+    from_apps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Definition:
     """What an app says about itself: where sign-in may return, what it protects and which roles it has."""
 
@@ -113,6 +140,10 @@ class Definition:
     roles: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     home_url: str | None = None
     branding: Branding | None = None
+    endpoints: Mapping[str, Endpoint] = field(default_factory=dict)
+    accepts: Mapping[str, Accept] = field(default_factory=dict)
+    publishes: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    """Each event the app publishes, with the apps that may listen to it."""
 
     def __post_init__(self) -> None:
         if self.branding is not None and self.branding.empty():
@@ -124,7 +155,9 @@ class Definition:
             reserved = ", ".join(RESERVED_NAMES)
             raise InvalidDefinition(f"The name must be 2 to 40 lowercase letters, digits or hyphens, and not start with: {reserved}.")
 
-    def check(self, allow_local: bool) -> None:
+    def check(self, allow_local: bool, allow_local_callbacks: bool = False) -> None:
+        """`allow_local` lets a redirect go to `http://localhost`; `allow_local_callbacks` lets an endpoint be plain
+        HTTP on any host, as a developer's machine needs and a server never does."""
         self.check_name(self.name)
         if not 1 <= len(self.redirect_uris) <= MOST_REDIRECTS:
             raise InvalidDefinition(f"Between 1 and {MOST_REDIRECTS} redirect URIs are needed.")
@@ -138,6 +171,9 @@ class Definition:
         self._check_roles()
         if self.branding is not None:
             self.branding.check()
+        self._check_endpoints(allow_local_callbacks)
+        self._check_accepts()
+        self._check_publishes()
 
     @property
     def title(self) -> str | None:
@@ -168,6 +204,8 @@ class Definition:
     def _check_uri(self, uri: str, allow_local: bool) -> None:
         address = ADDRESS.fullmatch(uri)
         scheme, host = address.groups() if address else ("", "")
+        if self._unsendable(uri):
+            raise InvalidDefinition("An address may not hold control characters or lone surrogates.")
         if len(uri) > LONGEST_URI or not (scheme == "https" or (allow_local and scheme == "http" and host in LOCAL_HOSTS)):
             raise InvalidDefinition(f"{uri} is not an allowed address: use HTTPS, without wildcards or fragments.")
 
@@ -186,3 +224,69 @@ class Definition:
                 kind, _, action = permission.partition(":")
                 if action not in self.resource_types.get(kind, ()):
                     raise InvalidDefinition(f"Role '{role}' names the unknown permission '{permission}'.")
+
+    def _check_endpoints(self, allow_local_callbacks: bool) -> None:
+        if len(self.endpoints) > MOST_ENDPOINTS:
+            raise InvalidDefinition(f"An app may declare {MOST_ENDPOINTS} endpoints at most.")
+        for name, endpoint in self.endpoints.items():
+            self._check_relay_name("An endpoint", name)
+            if not self._endpoint_address(endpoint.url, allow_local_callbacks):
+                plain = "HTTP or HTTPS" if allow_local_callbacks else "HTTPS on a public name"
+                raise InvalidDefinition(f"The endpoint '{name}' is not an allowed address: use {plain}, without wildcards or fragments.")
+            pace = endpoint.pace
+            if pace is not None and not (isinstance(pace, str) and 1 <= len(pace) <= LONGEST_PACE and not self._unsendable(pace)):
+                raise InvalidDefinition(
+                    f"The pace of endpoint '{name}' names a balance: 1 to {LONGEST_PACE} characters, with no control or lone surrogates."
+                )
+
+    def _check_accepts(self) -> None:
+        if len(self.accepts) > MOST_JOBS:
+            raise InvalidDefinition(f"An app may accept {MOST_JOBS} job names at most.")
+        for job, accept in self.accepts.items():
+            self._check_relay_name("A job", job)
+            if accept.endpoint not in self.endpoints:
+                endpoint = accept.endpoint if RELAY_NAME.fullmatch(accept.endpoint) else "(not a name)"
+                raise InvalidDefinition(f"The job '{job}' names the endpoint '{endpoint}', which is not declared.")
+            self._check_apps(f"The job '{job}'", accept.from_apps)
+
+    def _check_publishes(self) -> None:
+        if len(self.publishes) > MOST_EVENTS:
+            raise InvalidDefinition(f"An app may publish {MOST_EVENTS} events at most.")
+        for event, listeners in self.publishes.items():
+            self._check_relay_name("An event", event)
+            self._check_apps(f"The event '{event}'", listeners)
+
+    def _check_relay_name(self, what: str, name: str) -> None:
+        if not RELAY_NAME.fullmatch(name):
+            raise InvalidDefinition(f"{what}'s name must be a lowercase letter, then up to 39 lowercase letters, digits or hyphens.")
+
+    def _check_apps(self, what: str, apps: tuple[str, ...]) -> None:
+        """An app named need not be registered, but must be a name an app could have."""
+        if isinstance(apps, str) or len(apps) > MOST_LISTED:
+            raise InvalidDefinition(f"{what} may list {MOST_LISTED} apps at most.")
+        if not all(isinstance(app, str) and APP_NAME.fullmatch(app) for app in apps):
+            raise InvalidDefinition(f"{what} lists something that is not an app's name: 2 to 40 lowercase letters, digits or hyphens.")
+
+    def _endpoint_address(self, url: str, allow_local_callbacks: bool) -> bool:
+        """HTTPS to a public name, as a redirect address is written. With `allow_local_callbacks`, plain HTTP and any
+        host: the check of the resolved address at each delivery is skipped then too."""
+        address = ADDRESS.fullmatch(url) if isinstance(url, str) and not self._unsendable(url) else None
+        if address is None or len(url) > LONGEST_URI:
+            return False
+        scheme, host = address.groups()
+        if allow_local_callbacks:
+            return True
+        return scheme == "https" and self._public_host(host)
+
+    def _public_host(self, host: str) -> bool:
+        """Not an IP address (no top-level name is all digits, and `0x7f.1` is one written so), not a single word, and
+        not a name inside a network. One final dot is the same name."""
+        name = host.lower().removesuffix(".")
+        labels = name.split(".")
+        if len(labels) < 2 or "" in labels or labels[-1].isdigit() or labels[-1].startswith("0x"):
+            return False
+        return not name.endswith(NETWORK_SUFFIXES)
+
+    @staticmethod
+    def _unsendable(text: str) -> bool:
+        return any(unicodedata.category(character) in UNSENDABLE for character in text)

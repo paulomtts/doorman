@@ -238,6 +238,9 @@ def definition(name: str, roles: dict | None = None) -> dict:
         "resource_types": {"invoice": ["view", "edit"]},
         "roles": {"viewer": ["invoice:view"], "editor": ["invoice:view", "invoice:edit"]} if roles is None else roles,
         "branding": None,
+        "endpoints": {},
+        "accepts": {},
+        "publishes": {},
     }
 
 

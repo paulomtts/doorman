@@ -1,11 +1,13 @@
 import pytest
 
 from app.modules.apps.contract import (
+    Accept,
     Admitted,
     AppId,
     Branding,
     Definition,
     DefinitionRead,
+    Endpoint,
     InUse,
     Invalid,
     Missing,
@@ -91,6 +93,45 @@ def test_an_unknown_branding_field_is_reported(client):
     assert (page.status_code, "Unknown fields: branding.colour" in page.text) == (422, True)
 
 
+RELAY = {
+    "endpoints": {
+        "jobs": {"url": "https://billing.example.com/hooks", "pace": None},
+        "paced": {"url": "https://b.example/p", "pace": "hooks"},
+    },
+    "accepts": {"print-label": {"endpoint": "jobs", "from_apps": []}, "refund": {"endpoint": "paced", "from_apps": ["crm"]}},
+    "publishes": {"order-shipped": ["crm", "shop"]},
+}
+
+
+def test_endpoints_accepts_and_publishes_reach_the_command(client):
+    web = client(update=Updated())
+    web.put("/apps/self", json=BODY | RELAY)
+    definition = web.app.state.apps.update.call_args.args[0].definition
+    assert (definition.endpoints, definition.accepts, definition.publishes) == (
+        {"jobs": Endpoint("https://billing.example.com/hooks"), "paced": Endpoint("https://b.example/p", "hooks")},
+        {"print-label": Accept("jobs"), "refund": Accept("paced", ("crm",))},
+        {"order-shipped": ("crm", "shop")},
+    )
+
+
+@pytest.mark.parametrize(
+    "extra, named",
+    [
+        pytest.param({"endpoints": {"jobs": {"url": "https://b.example/h", "address": ""}}}, "endpoints.jobs.address", id="in an endpoint"),
+        pytest.param({"accepts": {"refund": {"endpoint": "jobs", "from": ["crm"]}}}, "accepts.refund.from", id="in an accept"),
+    ],
+)
+def test_an_unknown_field_in_an_endpoint_or_an_accept_is_reported(client, extra, named):
+    page = client(update=Updated()).put("/apps/self", json=BODY | extra)
+    assert (page.status_code, f"Unknown fields: {named}" in page.text) == (422, True)
+
+
+def test_an_unknown_field_that_cannot_be_sent_is_named_escaped(client):
+    body = '{"name": "billing", "redirect_uris": [], "endpoints": {"jobs\\ud800": {"url": "x", "\\udfff": 1}}}'
+    page = client(update=Updated()).put("/apps/self", content=body, headers={"Content-Type": "application/json"})
+    assert (page.status_code, page.json()["detail"]) == (422, "Unknown fields: endpoints.jobs\\ud800.\\udfff.")
+
+
 def test_a_caller_is_identified_before_its_body_is_judged(client):
     page = client(authenticate=Refused()).put("/apps/self", json=BODY | {"role": {}})
     assert "not a registered, enabled app" in page.text
@@ -111,15 +152,30 @@ STORED = Definition(
         pytest.param(
             DefinitionRead(STORED),
             '{"name":"billing","redirect_uris":["https://billing.example.com/cb"],"home_url":"https://billing.example.com/",'
-            '"resource_types":{"invoice":["view","edit"]},"roles":{"viewer":["invoice:view"]},"branding":null}',
+            '"resource_types":{"invoice":["view","edit"]},"roles":{"viewer":["invoice:view"]},"branding":null,'
+            '"endpoints":{},"accepts":{},"publishes":{}}',
             id="the definition, in the shape it is sent",
         ),
         pytest.param(
             DefinitionRead(
                 Definition("billing", ("https://billing.example.com/cb",), branding=Branding(title="Billing", accent="#000000"))
             ),
-            '"branding":{"title":"Billing","logo":null,"accent":"#000000","welcome":null}}',
+            '"branding":{"title":"Billing","logo":null,"accent":"#000000","welcome":null},',
             id="branding is read back as it was sent",
+        ),
+        pytest.param(
+            DefinitionRead(
+                Definition(
+                    "billing",
+                    ("https://billing.example.com/cb",),
+                    endpoints={"jobs": Endpoint("https://billing.example.com/hooks")},
+                    accepts={"print-label": Accept("jobs")},
+                    publishes={"order-shipped": ("crm",)},
+                )
+            ),
+            '"endpoints":{"jobs":{"url":"https://billing.example.com/hooks","pace":null}},'
+            '"accepts":{"print-label":{"endpoint":"jobs","from_apps":[]}},"publishes":{"order-shipped":["crm"]}}',
+            id="endpoints, accepts and publishes are read back as they were sent",
         ),
         pytest.param(Missing(), "does not exist", id="an unknown app"),
         pytest.param(Refused(), "not a registered, enabled app", id="an app disabled meanwhile"),

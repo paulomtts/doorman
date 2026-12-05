@@ -43,7 +43,7 @@ OUTSIDER = "00000000-0000-0000-0000-000000000001"
 
 failures: list[str] = []
 APP = """
-from doorman_client import Definition, Doorman
+from doorman_client import Accept, Definition, Doorman, Endpoint
 
 DEFINITION = Definition(
     name="{name}",
@@ -51,6 +51,9 @@ DEFINITION = Definition(
     home_url="http://localhost:9999/",
     resources={{"invoice": ["view", "edit"]}},
     roles={{"viewer": ["invoice:view"], "editor": ["invoice:view", "invoice:edit"]}},
+    endpoints={{"jobs": "http://localhost:9999/hooks/jobs", "paced": Endpoint("http://notes:9100/hooks", pace="hooks")}},
+    accepts={{"print-label": "jobs", "refund": Accept("paced", from_apps=["crm", "billing"])}},
+    publishes={{"order-shipped": ["crm", "billing"]}},
 )
 doorman = Doorman(DEFINITION, doorman_url="{doorman}", realm_url="{realm}")
 """
@@ -147,6 +150,25 @@ async def sdk_calls(
     async with doorman:
         expect("the definition reads back as registered", await doorman.definition.read(), definition)
         expect("and matches the code", await doorman.definition.matches(), True)
+        held = await doorman.definition.read()
+        expect(
+            "endpoints, accepts and publishes read back",
+            (held.endpoints, held.accepts, held.publishes),
+            (definition.endpoints, definition.accepts, definition.publishes),
+        )
+        more = {**definition.endpoints, "more": "http://localhost:9999/hooks/more"}
+        added = Definition(
+            name,
+            definition.redirect_uris,
+            definition.resources,
+            definition.roles,
+            definition.home_url,
+            endpoints=more,
+            accepts=definition.accepts,
+            publishes=definition.publishes,
+        )
+        async with Doorman(added, doorman_url=DOORMAN, realm_url=REALM, env_file=folder / ".env") as changed:
+            expect("an endpoint added in code only no longer matches", await changed.definition.matches(), False)
         wider = Definition(
             name, definition.redirect_uris, definition.resources, {**definition.roles, "auditor": ["invoice:view"]}, definition.home_url
         )

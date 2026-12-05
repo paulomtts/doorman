@@ -32,11 +32,12 @@ class RegistrationService:
         usage: Usage,
         clock: Clock,
         allow_local: bool,
+        allow_local_callbacks: bool,
         locks: Locks,
     ):
         self._apps, self._tokens, self._identity = apps, tokens, identity
         self._models, self._usage, self._clock = models, usage, clock
-        self._allow_local, self._locks = allow_local, locks
+        self._allow_local, self._allow_local_callbacks, self._locks = allow_local, allow_local_callbacks, locks
 
     def issue_token(self, name: str) -> tuple[str, datetime]:
         """A token registers one name, chosen by the operator: whoever gets hold of it cannot take another. None is issued
@@ -59,7 +60,7 @@ class RegistrationService:
         are taken, and it registers one app at most. A refusal or a failure after the claim undoes what was made and frees
         the token; a token for another name is refused and stays unused. The comparison is made before anything is made,
         and again under the shared lock as the app is saved."""
-        definition.check(self._allow_local)
+        definition.check(self._allow_local, self._allow_local_callbacks)
         digest = self._digest(token)
         if not self._tokens.claim(digest, definition.name, self._clock.now()):
             raise TokenRejected()
@@ -80,7 +81,7 @@ class RegistrationService:
         return app.definition
 
     def update(self, id: AppId, definition: Definition, issued_at: int) -> None:
-        definition.check(self._allow_local)
+        definition.check(self._allow_local, self._allow_local_callbacks)
         with self._locks.hold(id):
             self._apply(id, definition, issued_at)
 

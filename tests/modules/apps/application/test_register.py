@@ -5,11 +5,11 @@ import pytest
 from app.kernel.errors import Unavailable
 from app.modules.apps.application.services.registration_service import NAMES_AND_TITLES
 from app.modules.apps.contract import Invalid, IssueToken, Register, Registered, Taken, TokenInvalid, Unreachable
-from app.modules.apps.domain.published import Branding
+from app.modules.apps.domain.published import Branding, Endpoint
 from tests.fakes.apps import FakeAppRepo, FakeIdentity, FakePermissionModel
 from tests.fakes.locks import FakeLocks
 from tests.modules.apps.application.helpers import an_app, another_app, controller
-from tests.modules.apps.builders import BILLING, a_branding, a_definition
+from tests.modules.apps.builders import BILLING, a_branding, a_definition, a_relay
 
 OPEN_REDIRECT = a_definition(redirect_uris=("http://billing.example.com/callback",))
 
@@ -25,6 +25,13 @@ OPEN_REDIRECT = a_definition(redirect_uris=("http://billing.example.com/callback
             Register("good", OPEN_REDIRECT),
             Invalid("http://billing.example.com/callback is not an allowed address: use HTTPS, without wildcards or fragments."),
             id="a plain HTTP redirect is invalid",
+        ),
+        pytest.param({}, Register("good", a_relay()), Registered(BILLING, "secret"), id="endpoints, accepts and publishes register"),
+        pytest.param(
+            dict(allow_local_callbacks=True),
+            Register("good", a_relay(endpoints={"jobs": Endpoint("http://billing:9100/hooks")})),
+            Registered(BILLING, "secret"),
+            id="a plain HTTP endpoint on any host registers where local callbacks are allowed",
         ),
         pytest.param(dict(apps=[an_app()]), Register("good", a_definition()), Taken(), id="a registered name is taken"),
         pytest.param(

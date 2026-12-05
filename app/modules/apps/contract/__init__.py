@@ -40,10 +40,11 @@ from app.modules.apps.contract.results import (
     Updated,
     UpdateResult,
 )
-from app.modules.apps.domain.published import Branding, Definition
+from app.modules.apps.domain.published import Accept, Branding, Definition, Endpoint
 from app.modules.apps.domain.values import AppId
 
 __all__ = [
+    "Accept",
     "Admitted",
     "Allowed",
     "AppId",
@@ -54,6 +55,7 @@ __all__ = [
     "Branding",
     "Definition",
     "DefinitionRead",
+    "Endpoint",
     "GiveBack",
     "GiveBackResult",
     "GivenBack",

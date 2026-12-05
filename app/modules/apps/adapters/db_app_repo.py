@@ -3,7 +3,7 @@ from dataclasses import asdict
 from sqlmodel import col, or_, select, update
 
 from app.modules.apps.domain.app import App
-from app.modules.apps.domain.published import Branding, Definition
+from app.modules.apps.domain.published import Accept, Branding, Definition, Endpoint
 from app.modules.apps.domain.values import AppId
 from app.platform.sql import Engine, Session
 from app.platform.sql.tables.apps import AppRow
@@ -29,6 +29,9 @@ class DbAppRepo:
                 "roles": {role: list(permissions) for role, permissions in definition.roles.items()},
                 "home_url": definition.home_url,
                 "branding": asdict(definition.branding) if definition.branding else None,
+                "endpoints": {name: asdict(endpoint) for name, endpoint in definition.endpoints.items()},
+                "accepts": {job: asdict(accept) for job, accept in definition.accepts.items()},
+                "publishes": {event: list(apps) for event, apps in definition.publishes.items()},
             },
             client_uuid=app.client_uuid,
             service_account_id=app.service_account_id,
@@ -73,6 +76,9 @@ class DbAppRepo:
             roles={role: tuple(permissions) for role, permissions in stored["roles"].items()},
             home_url=stored["home_url"],
             branding=Branding(**stored["branding"]) if stored.get("branding") else None,
+            endpoints={name: Endpoint(**endpoint) for name, endpoint in stored.get("endpoints", {}).items()},
+            accepts={job: Accept(accept["endpoint"], tuple(accept["from_apps"])) for job, accept in stored.get("accepts", {}).items()},
+            publishes={event: tuple(apps) for event, apps in stored.get("publishes", {}).items()},
         )
         return App(
             AppId(row.id),

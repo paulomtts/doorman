@@ -51,7 +51,15 @@ def build(
     )
     apps, identity = DbAppRepo(engine), KeycloakIdentity(admin)
     registration = RegistrationService(
-        apps, DbTokenRepo(engine), identity, OpenFgaPermissionModel(fga), DbUsage(engine), clock, settings.allow_local_redirects, locks
+        apps,
+        DbTokenRepo(engine),
+        identity,
+        OpenFgaPermissionModel(fga),
+        DbUsage(engine),
+        clock,
+        settings.allow_local_redirects,
+        settings.allow_local_callbacks,
+        locks,
     )
     gate = GateService(apps, JwtTokenVerifier(decoder), DbRateLimiter(engine), clock, settings.operator_client)
     catalogs, records, relations = DbCatalogs(engine), DbRecords(engine), OpenFgaRelations(fga)

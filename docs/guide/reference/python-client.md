@@ -66,6 +66,10 @@ A request body over 256 KiB is refused with 413 (2 MiB for logs).
 
 ::: doorman_client.Branding
 
+::: doorman_client.Endpoint
+
+::: doorman_client.Accept
+
 ::: doorman_client.Sessions
 
 ::: doorman_client.Redirect

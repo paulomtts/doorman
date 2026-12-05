@@ -106,6 +106,8 @@ services:
       LOKI_URL: http://loki:3100
       # Plain HTTP callbacks on this machine; never set on a server.
       ALLOW_LOCAL_REDIRECTS: "true"
+      # Endpoints may be plain HTTP on any host, unchecked where they resolve; never set on a server.
+      ALLOW_LOCAL_CALLBACKS: "true"
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
