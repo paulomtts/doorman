@@ -17,6 +17,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -401,6 +402,307 @@ def inside_doorman(script: str) -> str:
     """Runs Python in the service's own container, for what only shows against the real database and settings."""
     command = ["docker", "compose", "exec", "-T", "doorman", "/srv/.venv/bin/python", "-c", script]
     return subprocess.run(command, capture_output=True, text=True, check=False, timeout=90).stdout.strip()
+
+
+RECEIVER = """
+import base64, json, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+ANSWERS = {"/ok": (0, 204), "/slow": (2, 204), "/hang": (30, 204), "/fail": (0, 500)}
+records, lock, state = [], threading.Lock(), {"open": 0}
+
+
+class Receiver(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        path = urlsplit(self.path).path
+        with lock:
+            state["open"] += 1
+            records.append({"at": time.time(), "path": path, "authorization": self.headers.get("Authorization"),
+                            "body": base64.b64encode(body).decode(), "open": state["open"]})
+        wait, status = ANSWERS.get(path, (0, 404))
+        try:
+            time.sleep(wait)
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        finally:
+            with lock:
+                state["open"] -= 1
+
+    def do_GET(self):
+        if self.path == "/quit":
+            threading.Thread(target=server.shutdown).start()
+        with lock:
+            report = json.dumps(records).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(report)))
+        self.end_headers()
+        self.wfile.write(report)
+
+
+server = ThreadingHTTPServer(("0.0.0.0", 9200), Receiver)
+server.daemon_threads = True
+ending = threading.Timer(900, server.shutdown)
+ending.daemon = True
+ending.start()
+try:
+    server.serve_forever()
+finally:
+    server.server_close()
+"""
+RECEIVED = "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9200{path}', timeout=10).read().decode())"
+
+
+class Receiver:
+    """A webhook receiver inside doorman's container, on port 9200, which the dispatchers reach as `doorman:9200`:
+    `/ok` answers 204, `/slow` the same after 2 seconds, `/hang` after 30, `/fail` 500. It records each request's
+    time, `Authorization`, body and how many were open at once; what it recorded is read through a second `exec`, and
+    never printed."""
+
+    def __enter__(self) -> "Receiver":
+        inside_doorman(RECEIVED.format(path="/quit"))
+        command = ["docker", "compose", "exec", "-T", "doorman", "/srv/.venv/bin/python", "-c", RECEIVER]
+        self.process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            time.sleep(0.25)
+            if inside_doorman(RECEIVED.format(path="/report")).startswith("["):
+                return self
+        raise RuntimeError("the receiver did not start")
+
+    def __exit__(self, *exc: object) -> None:
+        inside_doorman(RECEIVED.format(path="/quit"))
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+
+    def records(self) -> list[dict]:
+        """Each request received: `at`, `path`, `authorization`, `body` (bytes), `id`, `attempt` and `open`."""
+        found = json.loads(inside_doorman(RECEIVED.format(path="/report")) or "[]")
+        for record in found:
+            record["body"] = base64.b64decode(record["body"])
+            sent = json.loads(record["body"]) if record["body"] else {}
+            record["id"], record["attempt"] = sent.get("id"), sent.get("attempt")
+        return found
+
+    def of(self, id: str) -> list[dict]:
+        return [record for record in self.records() if record["id"] == id]
+
+    def wait_for(self, id: str, count: int = 1, seconds: float = 30, every: float = 0.5) -> list[dict]:
+        """The requests carrying the delivery `id`, once there are `count` of them or `seconds` have passed."""
+        deadline, found = time.monotonic() + seconds, []
+        while time.monotonic() < deadline:
+            found = self.of(id)
+            if len(found) >= count:
+                break
+            time.sleep(every)
+        return found
+
+
+CALLBACK_PROBE = """
+import json, socket
+from app.bootstrap.settings import DispatcherSettings
+from app.modules.relay.adapters.http_callbacks import HttpCallbacks
+from app.platform.callbacks import Webhooks, webhook_client
+
+posted = []
+
+class Recording(Webhooks):
+    def post(self, url, address, token, body):
+        posted.append(url)
+        return 204
+
+webhooks = Recording(webhook_client(), allow_local=False)
+callbacks = HttpCallbacks(webhooks)
+names = ("localhost", "127.0.0.1.nip.io", socket.gethostname(), "example.com")
+settings = DispatcherSettings.from_env({"DATABASE_URL": "x", "KEYCLOAK_URL": "x", "KEYCLOAK_CALLBACKS_SECRET": "x"})
+print(json.dumps({
+    "answers": [callbacks.post(f"https://{name}/x", "token", b"{}") for name in names],
+    "posted": posted,
+    "loopback": sorted(webhooks.resolve("127.0.0.1.nip.io", 443)),
+    "local": settings.allow_local_callbacks,
+}))
+"""
+
+
+def deliveries_of(app: App, ids: list[str], held: str) -> dict[str, dict]:
+    """The sender's view of its deliveries, by ID."""
+    read = app.call("POST", "/deliveries/read", held, json={"ids": ids}).json()["deliveries"]
+    return {delivery["id"]: delivery for delivery in read}
+
+
+def until(check: object, seconds: float, every: float = 0.5) -> object:
+    """Asks `check` until it answers something true, or `seconds` have passed; its last answer."""
+    deadline, answer = time.monotonic() + seconds, None
+    while time.monotonic() < deadline:
+        answer = check()
+        if answer:
+            return answer
+        time.sleep(every)
+    return answer
+
+
+def running_dispatchers() -> int:
+    listed = subprocess.run(
+        ["docker", "compose", "ps", "-q", "--status", "running", "dispatcher"], capture_output=True, text=True, check=True, timeout=60
+    )
+    return len(listed.stdout.split())
+
+
+async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> None:
+    """The dispatchers deliver, live: an app's job to itself arrives as sent and passes `deliveries.verify`; two
+    dispatchers never hold more than 4 of one receiver's deliveries at once and deliver each once; a failed job waits
+    for its retry and can be cancelled; one past its `max_wait` expires; a dispatcher killed mid-attempt leaves the
+    delivery to its lease, and it is tried again once the lease runs out. Nothing sent, and no token, is logged."""
+    marker = f"q-{run}"
+    before = app.call("GET", "/apps/self").json()
+    endpoints = {
+        "ok": {"url": f"http://doorman:9200/ok?marker={marker}"},
+        **{path: {"url": f"http://doorman:9200/{path}"} for path in ("slow", "hang", "fail")},
+    }
+    accepts = {name: {"endpoint": name} for name in endpoints}
+    expect(
+        "an app declares where its jobs arrive",
+        app.call("PUT", "/apps/self", json=before | {"endpoints": endpoints, "accepts": accepts}).status_code,
+        204,
+    )
+    kept = {"at": 0.0, "token": ""}
+
+    def held() -> str:
+        """The app's token, fetched again every two minutes: it lasts five."""
+        if time.monotonic() - kept["at"] > 120:
+            kept.update(at=time.monotonic(), token=app.token())
+        return kept["token"]
+
+    def send(name: str, payload: object = None, **more: object) -> str:
+        answer = app.call("POST", "/jobs", held(), json={"to": app.name, "name": name, "payload": payload, **more})
+        return answer.json()["ids"][app.name]
+
+    tokens: list[str] = []
+    payload = {"text": "ação ✓"}
+    with Receiver() as receiver:
+        expiring, expiring_sent, expiry = send("fail", None, max_wait=1), time.monotonic(), []
+
+        def watch_expiry() -> None:
+            while time.monotonic() < expiring_sent + 60 and not expiry:
+                if deliveries_of(app, [expiring], held())[expiring]["status"] == "expired":
+                    expiry.append(time.monotonic() - expiring_sent)
+                time.sleep(1)
+
+        watcher = threading.Thread(target=watch_expiry, daemon=True)
+        watcher.start()
+        first = send("ok", payload)
+        done = until(lambda: deliveries_of(app, [first], held())[first]["status"] == "delivered", 30)
+        seen = deliveries_of(app, [first], held())[first]
+        expect(
+            "an app's job to itself is delivered once, answered 204",
+            (done, seen["status"], seen["attempts"], seen["http_status"]),
+            (True, "delivered", 1, 204),
+        )
+        arrived = receiver.of(first)
+        expect("the receiver got it once", len(arrived), 1)
+        if arrived:
+            tokens.append(arrived[0]["authorization"].removeprefix("Bearer "))
+            delivery = await app.client().deliveries.verify({"Authorization": arrived[0]["authorization"]}, arrived[0]["body"])
+            expect(
+                "its headers and body pass deliveries.verify, the payload as sent",
+                (delivery.id, delivery.kind, delivery.sender, delivery.name, delivery.payload, delivery.attempt),
+                (first, "job", app.name, "ok", payload, 1),
+            )
+            expect("the payload's letters arrive unescaped", "ação ✓".encode() in arrived[0]["body"], True)
+
+        expect("two dispatchers are running", running_dispatchers(), 2)
+        slow = [send("slow", {"n": number}) for number in range(40)]
+        started_slow = time.monotonic()
+        finished = until(lambda: {d["status"] for d in deliveries_of(app, slow, held()).values()} == {"delivered"}, 120, 1)
+        took = time.monotonic() - started_slow
+        expect("40 jobs to a slow receiver are all delivered", bool(finished), True)
+        records = receiver.records()
+        received = [record["id"] for record in records if record["path"] == "/slow"]
+        expect("each was received exactly once", sorted(received), sorted(slow))
+        most = max((record["open"] for record in records if record["path"] == "/slow"), default=0)
+        expect("never more than 4 were open at once", most <= 4, True)
+        sys.stdout.write(f"     (40 slow jobs took {took:.1f} s; at most {most} open at once)\n")
+
+        failing = send("fail")
+        tried = until(
+            lambda: (lambda d: d["status"] == "pending" and d["attempts"] == 1)(deliveries_of(app, [failing], held())[failing]), 20, 0.25
+        )
+        seen = deliveries_of(app, [failing], held())[failing]
+        expect(
+            "a job answered 500 waits for its retry after 1 attempt",
+            (bool(tried), seen["status"], seen["attempts"], seen["http_status"]),
+            (True, "pending", 1, 500),
+        )
+        cancelled = app.call("POST", "/deliveries/cancel", held(), json={"ids": [failing]}).json()["cancelled"]
+        again = app.call("POST", "/deliveries/cancel", held(), json={"ids": [failing]}).json()["cancelled"]
+        expect("cancel returns its ID, and a second cancel nothing", (cancelled, again), ([failing], []))
+        time.sleep(15)
+        seen = deliveries_of(app, [failing], held())[failing]
+        expect("and it is not tried again", (seen["status"], seen["attempts"], len(receiver.of(failing))), ("cancelled", 1, 1))
+
+        watcher.join(max(0.0, expiring_sent + 61 - time.monotonic()))
+        expect("a failing job with max_wait=1 is expired within 45 seconds", bool(expiry) and expiry[0] <= 45, True)
+        sys.stdout.write(f"     (read expired {expiry[0] if expiry else -1:.1f} s after it was sent)\n")
+
+        large = app.call("POST", "/jobs", held(), json={"to": app.name, "name": "ok", "payload": "a" * 65_535})
+        expect("a payload of 65,537 bytes is refused", large.status_code, 413)
+        nobody = app.call("POST", "/jobs", held(), json={"to": f"nobody-{run}", "name": "ok"})
+        refused = app.call("POST", "/jobs", held(), json={"to": other.name, "name": "ok"})
+        expect(
+            "a send to no such app, and one to an app that does not accept the name, read the same 404",
+            ((nobody.status_code, nobody.json()), refused.status_code),
+            ((404, refused.json()), 404),
+        )
+
+        hanging = send("hang")
+        hung = receiver.wait_for(hanging, 1, 30, 0.25)
+        expect("a job to a receiver that hangs reaches it", len(hung), 1)
+        compose("kill", "dispatcher")
+        killed = time.time()
+        expect("both dispatchers are killed", until(lambda: running_dispatchers() == 0, 30), True)
+        compose("up", "-d", "dispatcher")
+        expect("the dispatchers are back", until(lambda: running_dispatchers() == 2, 30), True)
+        if hung:
+            leased: list[tuple[str, int]] = []
+            while time.time() < hung[0]["at"] + 57:
+                seen = deliveries_of(app, [hanging], held())[hanging]
+                leased.append((seen["status"], seen["attempts"]))
+                time.sleep(3)
+            expect("the killed attempt's delivery reads delivering until its lease runs out", set(leased), {("delivering", 1)})
+            second = receiver.wait_for(hanging, 2, max(0.0, killed + 75 - time.time()), 1)
+            gap = second[1]["at"] - second[0]["at"] if len(second) > 1 else None
+            expect("within 75 seconds of the kill it arrives again, as attempt 2", [record["attempt"] for record in second], [1, 2])
+            expect(
+                "and that is the lease running out, not a retry: 50 seconds or more after attempt 1", gap is not None and gap >= 50, True
+            )
+            arrival = second[1]["at"] - killed if len(second) > 1 else None
+            sys.stdout.write(f"     (attempt 2 came {gap or 0:.1f} s after attempt 1, {arrival or 0:.1f} s after the kill)\n")
+        tokens += [record["authorization"].removeprefix("Bearer ") for record in receiver.records() if record["authorization"]]
+    expect("the app's definition is put back", app.call("PUT", "/apps/self", json=before).status_code, 204)
+
+    probe = json.loads(inside_doorman(CALLBACK_PROBE) or "{}")
+    expect(
+        "without local callbacks, a callback to localhost, a name resolving to 127.0.0.1, or the container itself is refused unsent",
+        (probe.get("answers"), probe.get("posted")),
+        ([None, None, None, 204], ["https://example.com/x"]),
+    )
+    expect("that name does resolve to 127.0.0.1", probe.get("loopback"), ["127.0.0.1"])
+    expect("the dispatcher's settings leave local callbacks off unless asked for", probe.get("local"), False)
+
+    logged = subprocess.run(
+        ["docker", "compose", "logs", "dispatcher", "--no-log-prefix", "--since", started], capture_output=True, text=True, check=True
+    ).stdout
+    expect("every dispatcher log line is JSON", [line for line in logged.splitlines() if line and not is_json(line)][:3] == [], True)
+    expect("the dispatchers say they ran", "The dispatcher is running." in logged, True)
+    forms = ("ação", json.dumps("ação").strip('"'), marker, "9200")
+    expect("no payload, endpoint or query is in the dispatchers' logs", [form in logged for form in forms], [False] * len(forms))
+    expect("no callback token is in the dispatchers' logs", any(token in logged for token in tokens if token), False)
 
 
 def containers_reach_the_logs(run: str) -> None:
@@ -900,6 +1202,7 @@ async def main() -> None:
     httpx.put(account, json={"enabled": False}, headers=admin_headers()).raise_for_status()
     expect("the person's token is issued for the sending app", claims(person)["azp"], reports.name)
     pushed = apps_send_their_logs(run, reports, billing, switch, person)
+    await jobs_are_delivered(billing, reports, run, started)
     try:
         httpx.get("http://localhost:3100/ready", timeout=3)
         expect("Loki is not published", "reachable", "unreachable")
@@ -912,6 +1215,7 @@ async def main() -> None:
     expect("the run's requests are in the log", "/invitations" in service, True)
     expect("no pushed line is in doorman's logs", [line for line in pushed if line in service], [])
     expect("no invited address is in doorman's logs", any(form in service for form in (email, quote(email, safe=""))), False)
+    expect("no job payload is in doorman's logs", any(form in service for form in ("ação", json.dumps("ação").strip('"'))), False)
 
     sys.stdout.write(f"\n{len(failures)} failure(s)\n")
     sys.exit(1 if failures else 0)

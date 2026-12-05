@@ -123,6 +123,28 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Delivers what doorman queued: the same image, no port. Two run side by side; the queue's locks keep them apart.
+  # Only it holds the doorman-callbacks secret, which asks Keycloak for each receiver's callback token.
+  dispatcher:
+    build: .
+    command: ["/srv/.venv/bin/python", "-m", "app.bootstrap.dispatcher"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://doorman:${DOORMAN_DB_PASSWORD:?set it in .env}@postgres:5432/doorman
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_REALM: doorman
+      KEYCLOAK_CALLBACKS_SECRET: ${DOORMAN_CALLBACKS_SECRET:?set it in .env}
+      LOKI_URL: http://loki:3100
+      # Endpoints may be plain HTTP on any host, unchecked where they resolve; never set on a server.
+      ALLOW_LOCAL_CALLBACKS: "true"
+    deploy:
+      replicas: 2
+    depends_on:
+      doorman:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    restart: unless-stopped
+
   loki:
     image: grafana/loki:3.7.11
     command: ["-config.file=/etc/loki/config.yaml"]

@@ -82,14 +82,18 @@ def build(
     store = LokiLogStore(loki)
     logs = LogsController(IntakeService(LokiBatchReader(), store, clock, DbSenders(engine), AppsDataQuota(controller)))
     credits = CreditsController(BalanceService(DbBalances(engine), clock))
-    return controller, access, logs, credits, _relay(settings, engine, clock, http, loki)
+    tokens = CallbackTokenClient(http, settings.keycloak_url, settings.keycloak_realm, secret=None)
+    webhooks = Webhooks(webhook_client(), settings.allow_local_callbacks)
+    return controller, access, logs, credits, build_relay(engine, clock, http, tokens, webhooks, loki)
 
 
-def _relay(settings: Settings, engine: Engine, clock: Clock, http: httpx.Client, loki: Loki) -> RelayController:
-    """The API's relay: it sends, reads, lists and cancels. Its token client has no secret, so the API never holds the
-    `doorman-callbacks` secret and asks Keycloak for no callback token; delivering is the dispatcher's."""
+def build_relay(
+    engine: Engine, clock: Clock, http: httpx.Client, tokens: CallbackTokenClient, webhooks: Webhooks, loki: Loki
+) -> RelayController:
+    """The relay, for the API and for the dispatcher alike. The API gives a token client with no secret, so it never
+    holds the `doorman-callbacks` secret and asks Keycloak for no callback token: delivering is the dispatcher's.
+    `http` is the shared client the others were built on; the relay's own parts call out only through them."""
     peers, queue, outcomes = DbPeers(engine), DbQueue(engine), LokiOutcomes(loki)
-    tokens = KeycloakCallbackTokens(CallbackTokenClient(http, settings.keycloak_url, settings.keycloak_realm, None))
-    callbacks = HttpCallbacks(Webhooks(webhook_client(), settings.allow_local_callbacks))
     sending = SendingService(peers, queue, outcomes, clock)
-    return RelayController(sending, DispatchService(peers, queue, tokens, callbacks, outcomes, clock))
+    dispatch = DispatchService(peers, queue, KeycloakCallbackTokens(tokens), HttpCallbacks(webhooks), outcomes, clock)
+    return RelayController(sending, dispatch)
