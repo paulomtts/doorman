@@ -93,7 +93,10 @@ roles, and its own OpenFGA store with a model built from the types and roles. Th
 
 It returns the client ID and secret
 once. Redirect URIs must be HTTPS without wildcards; `http://localhost` is allowed in development only.
-If any step fails, what was created is removed and the one-time token stays usable.
+If any step fails, what was created is removed and the one-time token stays usable. Not when Keycloak made the
+client but its answer was lost, or a clean-up fails: a leftover client keeps the name taken until an administrator
+deletes it; nor when Postgres also fails to free the token: the operator issues a new one (README, "If a
+registration fails").
 
 **Update an app.** The app calls with its own credentials and the same body. Existing users, resources and grants are
 kept, and so is its login theme. Removing a role or resource type that is still in use is refused.
@@ -173,10 +176,12 @@ Apps print to stdout and Alloy ships the lines to Loki. Logs do not pass through
 works in any language and a noisy app cannot slow permission checks.
 
 - **Same machine, in Docker:** the app's container carries the label `doorman.logs=true`. Alloy collects containers with
-  that label, alongside this project's own, and labels the lines with the app's Compose project and service.
-- **Another machine:** that machine runs Alloy and pushes to Loki over HTTPS, through Caddy, with a separate username
-  and password per machine. Loki is never exposed without this. This round documents an example Alloy config; the
-  protected endpoint is built with the server deployment.
+  that label, alongside this project's own, and labels the lines with the app's Compose project, service and container.
+- **An app with its own stack, on this machine or another:** it runs its own Alloy and sends its lines to doorman,
+  signed in as the app (see **Log intake for apps with their own stack** below). Its containers carry
+  `doorman.push=<the app's client ID>`, not `doorman.logs=true`, so this machine's Alloy does not collect them too;
+  each app's Alloy collects only its own client ID, so apps sharing a machine do not send each other's lines. Loki itself is
+  never exposed; from another machine the push needs HTTPS, built with the server deployment.
 - Anyone who can use this Grafana can read every app's logs. Per-app access to logs is not provided.
 
 ## Running it
@@ -227,4 +232,132 @@ Found by the end-to-end run and the audits. Each is in the code; some are checke
 - Keycloak 26.8.2: `doorman-service` needs the `kc-admin-api` scope, and the realm allows client administrators
   exactly one mapper type, the audience mapper (instead of giving doorman realm administration).
 - `doorman-operator` and `grafana` no longer have "full scope allowed".
-- Database tables are created with a numbered script, not Alembic.
+- Database tables are created on first start by a numbered script (`m0001_initial`); Alembic is set up beside it with
+  no revisions yet (see **Migrations** below).
+
+## Closing gaps from the defensive review (owner-approved 2026-12-04)
+
+- **Cut-off.** Each app has a cut-off time (epoch seconds). A token issued at or before it is refused: at, not only
+  before, since a token fetched in the same second may belong to whoever held the credentials. A secret renewal sets
+  it before waiting for the app's lock and again once Keycloak has answered, or failed to (it may have renewed and
+  then timed out); enabling a disabled app sets it after Keycloak re-enables the client and before the app is marked
+  enabled, and enabling an app that is not disabled leaves it. It never moves back. Saving a definition never
+  changes it.
+- **Nothing lands after a disable returns.** Every change re-reads the disabled flag while holding the app's lock
+  (access changes through the app's catalog, definition updates in the apps module). Since the rule decisions below,
+  it also re-reads the cut-off, so a change already waiting at a secret renewal no longer finishes after it; the
+  procedure for a leaked secret is still disable, renew, enable. A change already holding the lock finishes; a
+  disable or renewal that cannot get the lock answers 503 with its flag or cut-off already written, possibly while
+  that change is still writing.
+- **Leftover grants.** Removing `member` deletes the person's grants even when Keycloak no longer shows them as a
+  member, or no longer has the account. Inviting someone who is not a member first deletes grants left from before.
+  A stranger's removal still tells the app nothing.
+- **Failed invitation.** If the setup mail cannot be sent, the roles this invitation added are taken back (not those
+  held before) and the answer is "unavailable".
+- **Cache.** A check that fetched a person's roles before a role change does not store that answer after it; a role
+  change that fails part-way drops the stored answer.
+- **Registration tokens name the app.** A token is issued for one valid, unreserved name and registers only that name;
+  a token sent with another name is refused and stays unused.
+- **Limits.** 200 invitations a day per app and 10 a day per app and inbox (case and `+tag` ignored, addresses kept
+  only as digests), besides 3 a minute. Permission checks have their own 600 a minute per app and their own
+  per-address counter; so do listings, at 10 a minute per app. The counts are cleared by window, found through an
+  index on it. Windows are stored by their start in epoch seconds and only rows over two days old are
+  cleared, so minute and day windows share one table. A 429 says in `Retry-After` when its window ends.
+- **Listings.** `GET /members` and `GET /grants`, read-only and not paged in the API, for finding what a leaked
+  credential left behind. Each is a snapshot. Grants are read from doorman's database at once. Members are read from
+  Keycloak role by role (`member` and the roles the app declared), page by page, so nobody is dropped past the page
+  size, but someone removed while it is read can shift a page and leave another person out of that listing; anyone
+  holding a role without `member` is listed too.
+- **Migrations.** Alembic is added without migration files: tables are still created on first start, and
+  until production a schema change means updating the local database. The first revision is generated when going to
+  production, and reconciled with the tables already created at start (`alembic stamp`). Alembic's `env.py` lives
+  in `app/bootstrap/migrations/` (the profile lets `bootstrap/` import `alembic`, owner-approved 2026-12-04): it
+  reads `DATABASE_URL`, takes its target metadata from `m0001_initial.TABLES`, and runs online or offline.
+- Addresses with an apostrophe stay refused.
+
+## Log intake for apps with their own stack (owner-approved 2026-12-04)
+
+Replaces "Another machine" under **Logs from apps**: an app with its own stack, on this machine or another, runs its
+own Alloy and sends its lines to doorman, signed in as the app. No username and password per machine.
+
+- **Wire.** Alloy v1.22.0's `loki.write` (checked live) sends Loki's push protocol only: protobuf, snappy block
+  compression, `Content-Encoding: snappy`, and gets its token with OAuth2 client credentials (client ID and secret
+  in HTTP Basic) from the token URL. doorman takes exactly that at `POST /logs`, reads it with the standard library
+  (`platform/snappy.py`, `platform/loki.py`, no new package) and writes Loki's JSON push to the unpublished Loki.
+- **Who.** The same check as every other app call (`apps` module's gate), with its own counters: 300 pushes a minute
+  per app and 600 a minute per address before the token is read, apart from checks and changes.
+- **Under whose name.** One stream per app, `{app="<client ID>"}`, set from the token. Every other label is dropped
+  but `service` and `container`, kept as structured metadata (plain names only), so a sender can neither pass for
+  another app nor grow Loki's index. Their values are the sender's word and can equal a local container's names:
+  only a stream selector (`{container=...}`, which pushed lines lack) or `{app=...}` tells this machine's lines
+  apart. Sender metadata and `X-Scope-OrgID` are ignored; Loki's `discover_service_name` is off, so no label is made
+  up from what a sender claims.
+- **Bounds.** 2 MiB a body as sent and 2 MiB unpacked, the unpacked size refused from the block's header before
+  anything is unpacked; a line at most 256,000 bytes and dated within the last hour or the next five minutes (Loki
+  refuses lines an hour older than a stream's newest anyway); a stream's labels at most 4 KiB, refused before they
+  are parsed; at most 1,000 streams and 50,000 lines a batch, counted as they are read (Alloy's 1 MiB of lines
+  reaches 50,000 only with lines under 21 bytes on average). Each line is checked as it is read, so a bad batch stops
+  at its first bad line. Any of these refuses the whole batch. Loki's tenant ingestion limit is raised to 16 MB/s;
+  pushed logs share that one tenant with this machine's own. Each app may store 60 MiB a minute since the rule
+  decisions below; sixteen apps at their full rate can still crowd this machine's own logs out (README, "Not done
+  yet").
+- **Places.** A push takes a place before its body is read and holds it until Loki answers: eight in all, two per
+  app (503 beyond), so pushes cannot hold every worker thread and one app cannot hold every place. Reading a body
+  may take 10 seconds in all (408 beyond); the call to Loki times out after 10 seconds without progress (to
+  connect, to send, or between parts of its answer). Checking the token and the counters before a place is taken is
+  not bounded here.
+- **Loki's answers.** Down, failing or over its limits (429): 503, and Alloy retries. Any other 4xx refuses the lines
+  for good (for example a line over an hour older than the newest already stored for the app): 400, and Alloy drops
+  them rather than retrying without end.
+- Neither tokens nor lines are logged; Loki's answers are not logged either, since Loki repeats lines in them.
+- `doorman-service` no longer has "full scope allowed": its tokens carry the six `realm-management` roles it holds,
+  by explicit scope mappings, which Keycloak's admin API requires (checked: without them every admin call is 403).
+
+
+## Rule decisions (owner-approved 2026-12-04)
+
+Answers to the questions in `docs/rules/invariants.md`; that file and `docs/rules/decision-matrices.md` describe the
+code as it now is.
+
+- **Disable always wins.** Each app counts the disables asked for, in the same statement that marks it disabled. An
+  enable remembers the count when it begins and marks the app enabled only if the count is unchanged (one
+  conditional statement); otherwise it turns the Keycloak client off again if it had turned it on, and answers
+  `{"enabled": false}`. A disable writes its flag again once Keycloak has answered.
+- **Nothing admitted on an old token changes anything after a cut-off.** The gate hands the token's issue time on
+  with the app. Every access change and a definition update check, holding the app's lock, that the app is enabled
+  and the token is newer than the cut-off; a log push checks the same just before its lines go to Loki (a window as
+  long as Loki's answer remains, accepted). This replaces the accepted case of a change waiting during a renewal.
+- **An invitation to a non-member** removes every role of the app they still hold, as it removes item grants. If its
+  mail fails, the roles it added are taken back, so a former non-member is left with none.
+- **Daily invitation caps count only invitations that succeed**: counted before the invitation runs, given back if
+  it fails or is refused by a cap. The three-a-minute cap still counts every attempt.
+- **Log data**: 60 MiB a minute per app, counted as Loki counts (line and kept labels), on top of the request limit;
+  beyond it 429 with `Retry-After`. Alloy retries a 429 on its own backoff and ignores `Retry-After` (checked live).
+- **Several copies of doorman** may run later: no behaviour changes now; the README lists what is per process.
+- **Role edits** stay as they are: an update may take a permission from a role people hold.
+- **Assumed, not asked**: doorman's and Keycloak's clocks agree to the second; an invitation returns the user ID for
+  any address.
+
+## Item list, definition read-back, taken names (built 2026-12-04, not yet approved)
+
+- **Item list.** `POST /check/list` with a person, a permission and a type answers the IDs of the app's registered
+  items of that type on which `POST /check` would answer yes at that moment, a page at a time. It reaches the old
+  anti-goal "Listing everything Ana can see" for one app, one type and one permission. It decides as check does, step
+  by step: the app is known and enabled, the type and permission declared, the person read from the same 30-second
+  answers, `member` held and the account enabled; otherwise an empty page, the same whether the account exists or not.
+  Candidates come from doorman's record (which never shows less than OpenFGA holds): every registered item of the type
+  for a person holding an app-wide role that includes the permission, otherwise the registered items they hold a grant
+  of such a role on. Each candidate is then asked of OpenFGA exactly as a check asks it, by batch check (50 a call,
+  OpenFGA's default), so a grant on record without effect is left out, and any item OpenFGA leaves unanswered fails the
+  page (503) rather than shortening it. OpenFGA's ListObjects is not used: it is not paged, and stops silently at its
+  result and time limits.
+- **Pages.** Keyset pages in order of item ID (the database's own order, along the primary key or the new index
+  `ix_grants_holder` on `(app_id, user_id, type, resource_id)`): `after` and `limit` (1 to 100, default 100), answered
+  with `next`, null on the last page. A page reads at most `limit + 1` IDs and asks OpenFGA about at most `limit`
+  items, so a call's cost is bounded; it is counted as one check (600 a minute per app, with checks).
+- **Definition read-back.** `GET /apps/self`, with the app's own token, answers the definition as last registered or
+  updated successfully, in the shape it is sent; refused (401) to a disabled app or a token from before the cut-off,
+  like an update. Counted with the app's other requests. It takes no lock.
+- **Taken names.** No registration token is issued for a name doorman already has as an app (409, "That app name is
+  already taken."). Registration still refuses a taken name by itself, for a name taken after its token was issued or
+  held only by a leftover Keycloak client, which issuing does not look for.

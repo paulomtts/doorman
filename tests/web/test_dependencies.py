@@ -1,8 +1,9 @@
 from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
 
-from app.modules.access.contract import Invited
+from app.modules.access.contract import Denied, Done
 from app.modules.apps.contract import Limited, Passed, Refused, Unreachable
 
 
@@ -11,7 +12,7 @@ from app.modules.apps.contract import Limited, Passed, Refused, Unreachable
     [
         pytest.param(dict(authenticate=Refused()), "put", "/resources/invoice/1", "not a registered, enabled app", id="a refused app"),
         pytest.param(dict(authenticate=Unreachable()), "put", "/resources/invoice/1", "unavailable", id="unreachable keys for an app"),
-        pytest.param(dict(throttle=Limited()), "put", "/resources/invoice/1", "Too many requests", id="too many requests"),
+        pytest.param(dict(throttle=Limited(60)), "put", "/resources/invoice/1", "Too many requests", id="too many requests"),
         pytest.param(
             dict(authenticate_operator=Refused()),
             "post",
@@ -36,15 +37,16 @@ def test_a_caller_that_may_not_pass_is_told_why(client, answers, method, path, s
     [
         pytest.param("/registration-tokens", id="an operator route"),
         pytest.param("/invitations", id="an app route"),
+        pytest.param("/apps", id="registration, after its address is counted"),
     ],
 )
 def test_a_request_without_a_token_is_turned_away(client, path):
-    page = client().post(path, headers={"Authorization": ""}, json={"email": "a@example.com"})
+    page = client().post(path, headers={"Authorization": ""}, json={"email": "a@example.com", "name": "billing"})
     assert "A bearer token is required" in page.text
 
 
 def limits_only(prefix):
-    return lambda command: Limited() if command.key.startswith(prefix) else Passed()
+    return lambda command: Limited(60) if command.key.startswith(prefix) else Passed()
 
 
 @pytest.mark.parametrize(
@@ -54,7 +56,12 @@ def limits_only(prefix):
         pytest.param("app:billing", 600, "put", "/resources/invoice/1", True, id="one app"),
         pytest.param("operator:", 600, "post", "/registration-tokens", False, id="operator requests from an address"),
         pytest.param("register:", 10, "post", "/apps", False, id="registrations from an address"),
-        pytest.param("invite:billing:", 3, "post", "/invitations", True, id="invitations to one address"),
+        pytest.param("check-ip:", 1200, "post", "/check", False, id="checks from an address, before the token is read"),
+        pytest.param("check-app:billing", 600, "post", "/check", True, id="checks by one app"),
+        pytest.param("list-ip:", 1200, "get", "/members", False, id="listings from an address, before the token is read"),
+        pytest.param("list-app:billing", 10, "get", "/grants", True, id="listings by one app"),
+        pytest.param("logs-ip:", 600, "post", "/logs", False, id="log pushes from an address, before the token is read"),
+        pytest.param("logs-app:billing", 300, "post", "/logs", True, id="log pushes by one app"),
     ],
 )
 def test_each_kind_of_caller_has_its_own_limit(client, prefix, allowed, method, path, authenticates):
@@ -62,18 +69,71 @@ def test_each_kind_of_caller_has_its_own_limit(client, prefix, allowed, method, 
     web = client(access=access)
     apps = web.app.state.apps
     apps.throttle.return_value, apps.throttle.side_effect = None, limits_only(prefix)
-    body = {"name": "billing", "redirect_uris": [], "email": "Ana@Example.com"} if method == "post" else None
-    page = web.request(method.upper(), path, json=body if path != "/invitations" else {"email": "Ana@Example.com"})
+    page = web.request(method.upper(), path, json=BODIES.get(path))
     assert "Too many requests" in page.text
     assert [call.args[0].limit for call in apps.throttle.call_args_list if call.args[0].key.startswith(prefix)] == [allowed]
     assert apps.authenticate.called is authenticates
     assert access.mock_calls == []
 
 
-def test_an_invitation_is_counted_per_app_and_address_without_keeping_the_address(client):
-    web = client(access=Mock(invite=Mock(return_value=Invited("user"))))
-    for email in ("Ana@Example.com", "ana@example.com", "bo@example.com", "a\x00@example.com"):
-        web.post("/invitations", json={"email": email})
-    keys = [call.args[0].key for call in web.app.state.apps.throttle.call_args_list if call.args[0].key.startswith("invite:")]
-    assert all(key.startswith("invite:billing:") and "@" not in key and "\x00" not in key for key in keys)
-    assert keys[0] == keys[1] and len(set(keys)) == 3
+BODIES = {
+    "/registration-tokens": {"name": "billing"},
+    "/apps": {"name": "billing", "redirect_uris": []},
+    "/invitations": {"email": "Ana@Example.com"},
+    "/check": {
+        "user_id": "00000000-0000-0000-0000-00000000000a",
+        "permission": "invoice:view",
+        "resource_type": "invoice",
+        "resource_id": "1",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [pytest.param("/check", id="a permission check"), pytest.param("/resources/invoice/1", id="a change")],
+)
+def test_checks_and_changes_are_counted_apart(client, path):
+    web = client(access=Mock(check=Mock(return_value=Denied()), register_resource=Mock(return_value=Done())))
+    web.request("POST" if path == "/check" else "PUT", path, json=BODIES.get(path))
+    keys = {call.args[0].key.split(":")[0] for call in web.app.state.apps.throttle.call_args_list}
+    assert keys == ({"check-ip", "check-app"} if path == "/check" else {"ip", "app"})
+
+
+def test_a_limited_caller_is_told_when_to_come_back(client):
+    page = client(throttle=Limited(86390)).post("/invitations", json={"email": "a@example.com"})
+    assert page.headers["Retry-After"] == "86390"
+
+
+def test_a_registration_without_a_token_is_counted_before_it_is_turned_away(client):
+    web = client()
+    page = web.post("/apps", headers={"Authorization": ""}, json=BODIES["/apps"])
+    keys = [call.args[0].key.split(":")[0] for call in web.app.state.apps.throttle.call_args_list]
+    assert ("A bearer token is required" in page.text, keys) == (True, ["register"])
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [pytest.param("throttle", id="counting"), pytest.param("authenticate", id="reading the app")],
+)
+def test_a_failure_no_controller_reports_is_an_error_and_nothing_runs(client, failing):
+    access = Mock()
+    web = client(access=access)
+    getattr(web.app.state.apps, failing).side_effect = RuntimeError("the database is down")
+    page = TestClient(web.app, raise_server_exceptions=False, headers=web.headers).put("/resources/invoice/1")
+    assert (page.text, access.mock_calls) == ("Internal Server Error", [])
+
+
+@pytest.mark.parametrize(
+    "path, shown",
+    [
+        pytest.param("/docs", "swagger", id="the interactive description"),
+        pytest.param("/redoc", "redoc", id="the reference"),
+        pytest.param("/openapi.json", '"openapi"', id="the machine-readable description"),
+    ],
+)
+def test_the_api_description_is_open_and_counted_nowhere(client, path, shown):
+    web = client()
+    page = web.get(path, headers={"Authorization": ""})
+    assert shown in page.text.lower()
+    assert (web.app.state.apps.throttle.called, web.app.state.apps.authenticate.called) == (False, False)

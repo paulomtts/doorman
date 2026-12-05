@@ -169,7 +169,7 @@ parts:
       belongs in `adapters/`.
     imports:
       may: everything
-      libraries: [sqlmodel, sqlalchemy, fastapi, uvicorn, httpx]
+      libraries: [sqlmodel, sqlalchemy, fastapi, uvicorn, httpx, alembic]
     untested: "it wires the app and holds no rule; it has no test of its own"
     migrations/: "the schema and its history; the only place migrations live"
   kernel/:

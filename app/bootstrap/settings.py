@@ -13,6 +13,7 @@ class Settings:
     keycloak_client_secret: str
     openfga_url: str
     openfga_key: str
+    loki_url: str = "http://loki:3100"
     operator_client: str = "doorman-operator"
     allow_local_redirects: bool = False
 
@@ -27,6 +28,7 @@ class Settings:
             keycloak_client_secret=env["KEYCLOAK_CLIENT_SECRET"],
             openfga_url=env["OPENFGA_URL"].rstrip("/"),
             openfga_key=env["OPENFGA_KEY"],
+            loki_url=env.get("LOKI_URL", "http://loki:3100").rstrip("/"),
             operator_client=env.get("OPERATOR_CLIENT_ID", "doorman-operator"),
             allow_local_redirects=env.get("ALLOW_LOCAL_REDIRECTS", "false").lower() == "true",
         )

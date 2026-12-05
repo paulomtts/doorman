@@ -1,6 +1,49 @@
-"""What an app needs from doorman: verify its users' tokens and ask what they may do."""
+"""doorman's Python SDK: everything an app or an operator does with doorman, as plain async calls.
 
-from doorman_client.client import Doorman, NoAccess, Principal, Unauthenticated
-from doorman_client.logs import JsonFormatter
+```python
+from doorman_client import Definition, Doorman
 
-__all__ = ["Doorman", "JsonFormatter", "NoAccess", "Principal", "Unauthenticated"]
+doorman = Doorman(Definition(name="notes", redirect_uris=[...], resources={...}, roles={...}))
+user = await doorman.require(token, "note:read", note_id)
+```
+"""
+
+from doorman_client.client import Doorman
+from doorman_client.definition import Branding, Definition, Registration, RegistrationToken
+from doorman_client.definitions import Definitions
+from doorman_client.errors import DoormanError, NoAccess, NotAllowed, Unauthenticated
+from doorman_client.items import Grant, Items, Permissions
+from doorman_client.logs import JsonFormatter, LogLine
+from doorman_client.members import Member, Members
+from doorman_client.operator import Operator
+from doorman_client.principal import Principal
+from doorman_client.sending import Logs
+from doorman_client.sessions import Redirect, Sessions
+from doorman_client.stores import MemoryStore, Store
+
+__all__ = [
+    "Branding",
+    "Definition",
+    "Definitions",
+    "Doorman",
+    "DoormanError",
+    "Grant",
+    "Items",
+    "JsonFormatter",
+    "LogLine",
+    "Logs",
+    "Member",
+    "MemoryStore",
+    "Members",
+    "NoAccess",
+    "NotAllowed",
+    "Operator",
+    "Permissions",
+    "Principal",
+    "Redirect",
+    "Registration",
+    "RegistrationToken",
+    "Sessions",
+    "Store",
+    "Unauthenticated",
+]

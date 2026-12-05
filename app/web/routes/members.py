@@ -1,52 +1,148 @@
-from hashlib import sha256
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.modules.access.application.controller import AccessController
-from app.modules.access.contract import AddRoles, Invite, Invited, RemoveRoles, UserId
+from app.modules.access.contract import (
+    MOST_CHANGES,
+    AddRoles,
+    Invite,
+    Invited,
+    InvitedEach,
+    InviteEach,
+    ListMembers,
+    MembersListed,
+    RemoveMembers,
+    RemoveRoles,
+    UserId,
+)
 from app.modules.apps.application.controller import AppsController
-from app.web.dependencies import PER_INVITED_ADDRESS, access_controller, apps_controller, calling_app, limit
+from app.modules.apps.contract import Admitted
+from app.web.dependencies import (
+    access_controller,
+    apps_controller,
+    calling_app,
+    listing_app,
+    per_change,
+)
 from app.web.responses import done, refuse
 
 router = APIRouter()
 
+Address = Annotated[str, Field(max_length=254)]
+Role = Annotated[str, Field(max_length=255)]
+
 
 class InvitationBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    email: str = Field(max_length=254)
-    roles: list[str] = Field(default_factory=list, max_length=30)
+    email: Address | Annotated[list[Address], Field(max_length=MOST_CHANGES)]
+    roles: list[Role] = Field(default_factory=list, max_length=30)
 
 
-def invitation_key(app: str, email: str) -> str:
-    """The address is stored only as a digest, and any text a request can carry makes a valid key."""
-    return f"invite:{app}:{sha256(email.lower().encode(errors='surrogatepass')).hexdigest()[:32]}"
+class RolesBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    roles: list[Role] = Field(max_length=MOST_CHANGES)
+
+
+class PeopleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_ids: list[UUID] = Field(max_length=MOST_CHANGES)
 
 
 @router.post("/invitations")
 def invite(
     body: InvitationBody,
-    app: str = Depends(calling_app),
+    request: Request,
+    caller: Admitted = Depends(calling_app),
     access: AccessController = Depends(access_controller),
     apps: AppsController = Depends(apps_controller),
-) -> dict[str, str]:
-    """Limited per address too, so one app cannot flood a mailbox. Each app has its own count: none can block another."""
-    limit(apps, invitation_key(app, body.email), PER_INVITED_ADDRESS)
-    match access.invite(Invite(app, body.email, tuple(body.roles))):
+) -> dict[str, str | dict[str, str]]:
+    """Limited per address and per day too, as the access module counts them, so one app cannot flood a mailbox.
+
+    `email` is one address, answered `{"user_id": ...}`, or a list of up to 100, answered `{"user_ids": {email: ...}}`,
+    each invited as alone, with the same limits counted for each address, and each address given counted as one change."""
+    if isinstance(body.email, list):
+        per_change(request, apps, caller.app, len(dict.fromkeys(body.email)))
+        match access.invite_each(InviteEach(caller.app, tuple(body.email), tuple(body.roles), caller.issued_at)):
+            case InvitedEach(users):
+                return {"user_ids": dict(users)}
+            case failure:
+                refuse(failure)
+    match access.invite(Invite(caller.app, body.email, tuple(body.roles), caller.issued_at)):
         case Invited(user):
             return {"user_id": user}
         case failure:
             refuse(failure)
 
 
+@router.post("/users/{user_id}/roles/add", status_code=204)
+def add_roles(
+    user_id: UUID,
+    body: RolesBody,
+    request: Request,
+    caller: Admitted = Depends(calling_app),
+    access: AccessController = Depends(access_controller),
+    apps: AppsController = Depends(apps_controller),
+) -> Response:
+    """Up to 100 roles at once, given to one member as the single route gives each, in one change: all or none."""
+    roles = tuple(dict.fromkeys(body.roles))
+    per_change(request, apps, caller.app, len(roles))
+    return done(access.add_roles(AddRoles(caller.app, UserId(str(user_id)), roles, caller.issued_at)))
+
+
+@router.post("/users/{user_id}/roles/remove", status_code=204)
+def remove_roles(
+    user_id: UUID,
+    body: RolesBody,
+    request: Request,
+    caller: Admitted = Depends(calling_app),
+    access: AccessController = Depends(access_controller),
+    apps: AppsController = Depends(apps_controller),
+) -> Response:
+    """Up to 100 roles at once, taken from one person as the single route takes each; `member` among them removes the
+    person from the app."""
+    roles = tuple(dict.fromkeys(body.roles))
+    per_change(request, apps, caller.app, len(roles))
+    return done(access.remove_roles(RemoveRoles(caller.app, UserId(str(user_id)), roles, caller.issued_at)))
+
+
+@router.post("/members/remove", status_code=204)
+def remove_members(
+    body: PeopleBody,
+    request: Request,
+    caller: Admitted = Depends(calling_app),
+    access: AccessController = Depends(access_controller),
+    apps: AppsController = Depends(apps_controller),
+) -> Response:
+    """Up to 100 people at once, each removed from the app as removing their `member` role removes them."""
+    users = tuple(dict.fromkeys(UserId(str(user)) for user in body.user_ids))
+    per_change(request, apps, caller.app, len(users))
+    return done(access.remove_members(RemoveMembers(caller.app, users, caller.issued_at)))
+
+
 @router.put("/users/{user_id}/roles/{role}", status_code=204)
-def add_role(user_id: UUID, role: str, app: str = Depends(calling_app), access: AccessController = Depends(access_controller)) -> Response:
-    return done(access.add_roles(AddRoles(app, UserId(str(user_id)), (role,))))
+def add_role(
+    user_id: UUID, role: str, caller: Admitted = Depends(calling_app), access: AccessController = Depends(access_controller)
+) -> Response:
+    return done(access.add_roles(AddRoles(caller.app, UserId(str(user_id)), (role,), caller.issued_at)))
 
 
 @router.delete("/users/{user_id}/roles/{role}", status_code=204)
 def remove_role(
-    user_id: UUID, role: str, app: str = Depends(calling_app), access: AccessController = Depends(access_controller)
+    user_id: UUID, role: str, caller: Admitted = Depends(calling_app), access: AccessController = Depends(access_controller)
 ) -> Response:
-    return done(access.remove_roles(RemoveRoles(app, UserId(str(user_id)), (role,))))
+    return done(access.remove_roles(RemoveRoles(caller.app, UserId(str(user_id)), (role,), caller.issued_at)))
+
+
+@router.get("/members")
+def list_members(app: str = Depends(listing_app), access: AccessController = Depends(access_controller)) -> dict[str, list[dict]]:
+    """Everyone holding one of the app's roles, whether or not they hold `member`, in one unpaginated answer. It is a
+    snapshot read in pages from the identity system: a person removed while it is read can shift a page, so another
+    person may be left out of that listing."""
+    match access.list_members(ListMembers(app)):
+        case MembersListed(members):
+            return {"members": [{"user_id": m.user_id, "email": m.email, "roles": list(m.roles)} for m in members]}
+        case failure:
+            refuse(failure)

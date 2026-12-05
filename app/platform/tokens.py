@@ -24,7 +24,7 @@ class TokenDecoder:
                 algorithms=["RS256"],
                 issuer=self._issuer,
                 audience=self._audience,
-                options={"require": ["exp", "iss", "aud", "sub"]},
+                options={"require": ["exp", "iat", "iss", "aud", "sub"]},
             )
         except jwt.PyJWKClientConnectionError as error:
             logger.warning("The signing keys could not be fetched: %s", error)

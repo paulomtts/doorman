@@ -1,14 +1,18 @@
-from dataclasses import fields
+from dataclasses import asdict, fields
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from app.modules.apps.application.controller import AppsController
 from app.modules.apps.contract import (
-    AppId,
+    Admitted,
+    Branding,
     Definition,
+    DefinitionRead,
     InUse,
     Invalid,
     Missing,
+    ReadDefinition,
+    Refused,
     Register,
     Registered,
     Taken,
@@ -28,7 +32,12 @@ async def known_fields_only(request: Request) -> None:
         body = await request.json()
     except ValueError:
         return
-    unknown = sorted(set(body) - {field.name for field in fields(Definition)}) if isinstance(body, dict) else []
+    if not isinstance(body, dict):
+        return
+    unknown = sorted(set(body) - {field.name for field in fields(Definition)})
+    branding = body.get("branding")
+    if isinstance(branding, dict):
+        unknown += sorted(f"branding.{name}" for name in set(branding) - {field.name for field in fields(Branding)})
     if unknown:
         raise HTTPException(422, f"Unknown fields: {', '.join(unknown)}.")
 
@@ -45,11 +54,11 @@ def register(
         case Registered(app, secret):
             return {"client_id": app, "client_secret": secret}
         case TokenInvalid():
-            raise HTTPException(401, "The registration token is not valid.")
+            raise HTTPException(401, "The registration token is invalid, used, expired, or issued for another name.")
         case Invalid(reason):
             raise HTTPException(422, reason)
-        case Taken():
-            raise HTTPException(409, "That app name is already taken.")
+        case Taken(reason):
+            raise HTTPException(409, reason)
         case Unreachable():
             raise HTTPException(503, "A dependency is unavailable.")
 
@@ -57,11 +66,11 @@ def register(
 @router.put("/apps/self", status_code=204)
 def update(
     body: Definition,
-    app: AppId = Depends(calling_app),
+    caller: Admitted = Depends(calling_app),
     known: None = Depends(known_fields_only),
     apps: AppsController = Depends(apps_controller),
 ) -> Response:
-    match apps.update(Update(app, body)):
+    match apps.update(Update(caller.app, body, caller.issued_at)):
         case Updated():
             return Response(status_code=204)
         case Missing():
@@ -70,5 +79,26 @@ def update(
             raise HTTPException(422, reason)
         case InUse(reason):
             raise HTTPException(409, reason)
+        case Refused():
+            raise HTTPException(401, "The caller is not a registered, enabled app.")
         case Unreachable():
             raise HTTPException(503, "A dependency is unavailable.")
+
+
+@router.get("/apps/self")
+def read(caller: Admitted = Depends(calling_app), apps: AppsController = Depends(apps_controller)) -> dict[str, object]:
+    """What the app last registered or updated successfully, in the shape it is sent."""
+    match apps.read_definition(ReadDefinition(caller.app, caller.issued_at)):
+        case DefinitionRead(definition):
+            return {
+                "name": definition.name,
+                "redirect_uris": list(definition.redirect_uris),
+                "home_url": definition.home_url,
+                "resource_types": {kind: list(actions) for kind, actions in definition.resource_types.items()},
+                "roles": {role: list(permissions) for role, permissions in definition.roles.items()},
+                "branding": asdict(definition.branding) if definition.branding else None,
+            }
+        case Missing():
+            raise HTTPException(404, "The app does not exist.")
+        case Refused():
+            raise HTTPException(401, "The caller is not a registered, enabled app.")

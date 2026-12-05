@@ -21,4 +21,6 @@ class DbCatalogs:
                 declared["home_url"],
                 {kind: tuple(actions) for kind, actions in declared["resource_types"].items()},
                 {role: tuple(permissions) for role, permissions in declared["roles"].items()},
+                row.disabled,
+                row.cut_off,
             )

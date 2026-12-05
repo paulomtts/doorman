@@ -13,17 +13,17 @@ from tests.modules.apps.builders import a_definition
     [
         pytest.param(None, None, id="a rejected token has no caller"),
         pytest.param({"sub": "s"}, None, id="a token naming no client has no caller"),
-        pytest.param({"sub": "s", "azp": "billing"}, ("s", "billing", frozenset()), id="a token without realm roles"),
+        pytest.param({"sub": "s", "azp": "billing", "iat": 7}, ("s", "billing", frozenset(), 7), id="a token without realm roles"),
         pytest.param(
-            {"sub": "s", "azp": "op", "realm_access": {"roles": ["doorman-admin"]}},
-            ("s", "op", frozenset({"doorman-admin"})),
-            id="realm roles are carried",
+            {"sub": "s", "azp": "op", "iat": 8.5, "realm_access": {"roles": ["doorman-admin"]}},
+            ("s", "op", frozenset({"doorman-admin"}), 8),
+            id="realm roles and the second it was issued are carried",
         ),
     ],
 )
 def test_claims_become_a_caller(claims, caller):
     result = JwtTokenVerifier(Mock(decode=Mock(return_value=claims))).verify("token")
-    assert (result and (result.subject, result.client_id, result.realm_roles)) == caller
+    assert (result and (result.subject, result.client_id, result.realm_roles, result.issued_at)) == caller
 
 
 def test_a_definition_becomes_a_model_where_app_wide_roles_reach_every_item():

@@ -1,18 +1,42 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.modules.apps.application.controller import AppsController
-from app.modules.apps.contract import AppId, IssueToken, Missing, Renewed, RenewSecret, SetEnabled, Switched, Unreachable
+from app.modules.apps.contract import (
+    AppId,
+    Invalid,
+    Issued,
+    IssueToken,
+    Missing,
+    Renewed,
+    RenewSecret,
+    SetEnabled,
+    Switched,
+    Taken,
+    Unreachable,
+)
 from app.web.dependencies import apps_controller, operator
 
 router = APIRouter(dependencies=[Depends(operator)])
 
 
+class TokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(max_length=40)
+
+
 @router.post("/registration-tokens", status_code=201)
-def issue_token(apps: AppsController = Depends(apps_controller)) -> dict[str, str | datetime]:
-    issued = apps.issue_token(IssueToken())
-    return {"token": issued.token, "expires_at": issued.expires_at}
+def issue_token(body: TokenBody, apps: AppsController = Depends(apps_controller)) -> dict[str, str | datetime]:
+    """The token registers only the app name given here."""
+    match apps.issue_token(IssueToken(body.name)):
+        case Issued(token, expires_at):
+            return {"token": token, "expires_at": expires_at}
+        case Invalid(reason):
+            raise HTTPException(422, reason)
+        case Taken(reason):
+            raise HTTPException(409, reason)
 
 
 @router.post("/apps/{app_id}/disable")

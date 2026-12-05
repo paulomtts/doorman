@@ -70,6 +70,18 @@ EDIT = Check("billing", ANA, "invoice:edit", INVOICE)
             Rejected("The resource is not registered."),
             id="another app's item is unknown",
         ),
+        pytest.param(
+            dict(catalogs=[a_catalog(disabled=True)], people=[a_person(roles=("member", "editor"))], resources=[INVOICE]),
+            EDIT,
+            Rejected("The app is disabled."),
+            id="a disabled app gets no answer",
+        ),
+        pytest.param(
+            dict(people=[a_person(activated=False, roles=("member", "editor"))], resources=[INVOICE]),
+            EDIT,
+            Allowed(),
+            id="a member who never set a password counts as any member",
+        ),
     ],
 )
 def test_check(given, when, then):

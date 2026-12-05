@@ -2,10 +2,11 @@
 
 import pytest
 
+from app.kernel.errors import Unavailable
 from app.modules.access.contract import Done, Rejected, RemoveRoles, Resource, Unreachable, UserId
 from tests.fakes.access import FakeDirectory, FakeRecords, FakeRelations
 from tests.modules.access.application.helpers import controller
-from tests.modules.access.builders import ANA, INVOICE, a_grant, a_person
+from tests.modules.access.builders import ANA, INVOICE, a_catalog, a_grant, a_person
 
 
 @pytest.mark.parametrize(
@@ -32,6 +33,18 @@ from tests.modules.access.builders import ANA, INVOICE, a_grant, a_person
             RemoveRoles("billing", ANA, ("member",)),
             Unreachable(),
             id="an identity system that is down is reported",
+        ),
+        pytest.param(
+            dict(people=[a_person()], catalogs=[a_catalog(disabled=True)]),
+            RemoveRoles("billing", ANA, ()),
+            Rejected("The app is disabled."),
+            id="an empty list for a disabled app",
+        ),
+        pytest.param(
+            dict(people=[a_person()], catalogs=[a_catalog(cut_off=1_000)]),
+            RemoveRoles("billing", ANA, (), issued_at=1_000),
+            Rejected("The caller's token was issued before the app's last cut-off: fetch a new token."),
+            id="an empty list with a token from before the cut-off",
         ),
     ],
 )
@@ -77,3 +90,47 @@ def test_a_leftover_role_without_membership_can_still_be_removed():
     directory = FakeDirectory([a_person(roles=("editor",))])
     controller(directory=directory).remove_roles(RemoveRoles("billing", ANA, ("editor",)))
     assert (directory.people[ANA].roles, directory.asked_fresh) == (frozenset(), [True])
+
+
+@pytest.mark.parametrize(
+    "people",
+    [
+        pytest.param([a_person(roles=())], id="membership removed by hand in the identity system"),
+        pytest.param([], id="the account deleted"),
+    ],
+)
+def test_removing_member_deletes_leftover_grants_whatever_the_identity_system_says(people):
+    records, relations = FakeRecords([INVOICE], [a_grant(), SOMEONE_ELSES]), FakeRelations([a_grant(), SOMEONE_ELSES])
+    apps = controller(people=people, records=records, relations=relations)
+    assert apps.remove_roles(RemoveRoles("billing", ANA, ("member",))) == Done()
+    assert (records.grants, relations.tuples) == ({("billing", SOMEONE_ELSES)}, {SOMEONE_ELSES})
+
+
+class RecordsDown(FakeRecords):
+    """Postgres fails once the first record is to be removed."""
+
+    def remove_grant(self, app, grant):
+        raise RuntimeError("the database is down")
+
+
+class RolesStay(FakeDirectory):
+    def remove_roles(self, catalog, user, roles):
+        raise Unavailable()
+
+
+def test_a_removal_the_identity_system_fails_leaves_a_member_without_item_grants():
+    directory, records, relations = (
+        RolesStay([a_person(roles=("member", "editor"))]),
+        FakeRecords([INVOICE], [a_grant()]),
+        FakeRelations([a_grant()]),
+    )
+    apps = controller(directory=directory, records=records, relations=relations)
+    assert apps.remove_roles(RemoveRoles("billing", ANA, ("member",))) == Unreachable()
+    assert (directory.people[ANA].roles, records.grants, relations.tuples) == ({"member", "editor"}, set(), set())
+
+
+def test_a_removal_postgres_fails_part_way_keeps_the_record_and_the_member():
+    directory, records, relations = FakeDirectory([a_person()]), RecordsDown([INVOICE], [a_grant()]), FakeRelations([a_grant()])
+    with pytest.raises(RuntimeError):
+        controller(directory=directory, records=records, relations=relations).remove_roles(RemoveRoles("billing", ANA, ("member",)))
+    assert (relations.tuples, records.grants, directory.people[ANA].roles) == (set(), {("billing", a_grant())}, {"member"})

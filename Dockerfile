@@ -6,6 +6,7 @@ WORKDIR /srv
 COPY pyproject.toml uv.lock ./
 RUN UV_PYTHON_DOWNLOADS=never uv sync --frozen --no-dev --no-cache
 
+COPY alembic.ini ./
 COPY app ./app
 
 RUN useradd --system --no-create-home doorman

@@ -3,6 +3,7 @@ import httpx
 from app.bootstrap.settings import Settings
 from app.kernel.locks import Locks
 from app.kernel.time import Clock
+from app.modules.access.adapters.apps_quotas import AppsQuotas
 from app.modules.access.adapters.db_catalogs import DbCatalogs
 from app.modules.access.adapters.db_records import DbRecords
 from app.modules.access.adapters.keycloak_directory import KeycloakDirectory
@@ -21,13 +22,22 @@ from app.modules.apps.application.controller import AppsController
 from app.modules.apps.application.services.gate_service import GateService
 from app.modules.apps.application.services.operations_service import OperationsService
 from app.modules.apps.application.services.registration_service import RegistrationService
+from app.modules.logs.adapters.apps_data_quota import AppsDataQuota
+from app.modules.logs.adapters.db_senders import DbSenders
+from app.modules.logs.adapters.loki_batch_reader import LokiBatchReader
+from app.modules.logs.adapters.loki_log_store import LokiLogStore
+from app.modules.logs.application.controller import LogsController
+from app.modules.logs.application.services.intake_service import IntakeService
 from app.platform.keycloak import KeycloakAdmin
+from app.platform.loki import Loki
 from app.platform.openfga import OpenFga
 from app.platform.sql import Engine
 from app.platform.tokens import TokenDecoder
 
 
-def build(settings: Settings, engine: Engine, clock: Clock, http: httpx.Client, locks: Locks) -> tuple[AppsController, AccessController]:
+def build(
+    settings: Settings, engine: Engine, clock: Clock, http: httpx.Client, locks: Locks
+) -> tuple[AppsController, AccessController, LogsController]:
     admin = KeycloakAdmin(
         http, settings.keycloak_url, settings.keycloak_realm, settings.keycloak_client_id, settings.keycloak_client_secret
     )
@@ -43,7 +53,11 @@ def build(settings: Settings, engine: Engine, clock: Clock, http: httpx.Client, 
     gate = GateService(apps, JwtTokenVerifier(decoder), DbRateLimiter(engine), clock, settings.operator_client)
     catalogs, records, relations = DbCatalogs(engine), DbRecords(engine), OpenFgaRelations(fga)
     directory = KeycloakDirectory(admin, clock)
+    controller = AppsController(registration, OperationsService(apps, identity, locks, clock), gate)
     access = AccessController(
-        MembershipService(catalogs, directory, records, relations, locks), GrantsService(catalogs, directory, records, relations, locks)
+        MembershipService(catalogs, directory, records, relations, locks, AppsQuotas(controller)),
+        GrantsService(catalogs, directory, records, relations, locks),
     )
-    return AppsController(registration, OperationsService(apps, identity, locks), gate), access
+    store = LokiLogStore(Loki(http, settings.loki_url))
+    logs = LogsController(IntakeService(LokiBatchReader(), store, clock, DbSenders(engine), AppsDataQuota(controller)))
+    return controller, access, logs

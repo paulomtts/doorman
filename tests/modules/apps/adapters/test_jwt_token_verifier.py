@@ -18,7 +18,7 @@ JWK = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key())) | {"kid":
 
 
 def a_token(key=KEY, **changes):
-    claims = {"sub": "s", "azp": "billing", "iss": ISSUER, "aud": [AUDIENCE], "exp": time.time() + 60} | changes
+    claims = {"sub": "s", "azp": "billing", "iss": ISSUER, "aud": [AUDIENCE], "exp": time.time() + 60, "iat": time.time()} | changes
     return jwt.encode({k: v for k, v in claims.items() if v is not None}, key, algorithm="RS256", headers={"kid": "k1"})
 
 
@@ -40,6 +40,7 @@ def test_our_token_names_its_caller(verifier):
         pytest.param(a_token(iss="https://evil.example.com"), id="from another issuer"),
         pytest.param(a_token(exp=time.time() - 1), id="expired"),
         pytest.param(a_token(exp=None), id="without an expiry"),
+        pytest.param(a_token(iat=None), id="without the time it was issued"),
         pytest.param(a_token(key=OTHER_KEY), id="signed with another key"),
         pytest.param("junk", id="not a token"),
     ],

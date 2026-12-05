@@ -1,7 +1,8 @@
 import pytest
 
 from app.modules.apps.domain.errors import InvalidDefinition
-from tests.modules.apps.builders import a_definition
+from app.modules.apps.domain.published import Branding, Definition
+from tests.modules.apps.builders import JPEG, PNG, WEBP, a_branding, a_definition, a_logo
 
 
 @pytest.mark.parametrize(
@@ -59,3 +60,118 @@ def test_a_valid_definition_passes(changes, allow_local):
 def test_an_invalid_definition_is_rejected(changes, allow_local):
     with pytest.raises(InvalidDefinition):
         a_definition(**changes).check(allow_local)
+
+
+@pytest.mark.parametrize(
+    "branding",
+    [
+        pytest.param(a_branding(), id="every part"),
+        pytest.param(Branding(title="Notes"), id="a title alone"),
+        pytest.param(Branding(accent="#000000"), id="black"),
+        pytest.param(Branding(accent="#767676"), id="the lightest grey that reads on white"),
+        pytest.param(Branding(title="Café Ñandú 会計"), id="letters beyond ASCII"),
+        pytest.param(Branding(title="x" * 60, welcome="y" * 200), id="the longest title and welcome"),
+        pytest.param(Branding(title="𝔅" * 60), id="lengths count characters, not UTF-16 units"),
+        pytest.param(Branding(logo=a_logo("jpeg", JPEG)), id="a JPEG logo"),
+        pytest.param(Branding(logo=a_logo("webp", WEBP)), id="a WebP logo"),
+        pytest.param(Branding(logo=a_logo(data=PNG + bytes(36_000))), id="a logo just under the size cap"),
+        pytest.param(Branding(title="Billing"), id="a title like the app's own name"),
+        pytest.param(Branding(title="Заметки"), id="a title wholly in Cyrillic"),
+        pytest.param(Branding(title="Σημειώσεις 2"), id="a title wholly in Greek"),
+        pytest.param(Branding(title="Notes 会計"), id="Latin letters beside letters of a script that holds no look-alikes"),
+    ],
+)
+def test_valid_branding_passes(branding):
+    a_definition(branding=branding).check(False)
+
+
+@pytest.mark.parametrize(
+    "branding",
+    [
+        pytest.param(Branding(title=""), id="an empty title"),
+        pytest.param(Branding(title="x" * 61), id="a title too long"),
+        pytest.param(Branding(title=" Notes"), id="a leading space"),
+        pytest.param(Branding(title="Notes "), id="a trailing space"),
+        pytest.param(Branding(title="Notes\nSign in"), id="a line break"),
+        pytest.param(Branding(title="Notes\u2028x"), id="a line separator"),
+        pytest.param(Branding(title="Notes\u202eevil"), id="a direction override"),
+        pytest.param(Branding(title="No\u200btes"), id="a zero-width space"),
+        pytest.param(Branding(title="Notes\x00"), id="a control character"),
+        pytest.param(Branding(welcome="y" * 201), id="a welcome too long"),
+        pytest.param(Branding(welcome=""), id="an empty welcome"),
+        pytest.param(Branding(title="Doorman"), id="this service's name"),
+        pytest.param(Branding(title="Graf ana"), id="a reserved name with a space"),
+        pytest.param(Branding(title="ADMIN-CLI"), id="a reserved client in capitals"),
+        pytest.param(Branding(title="ｄｏｏｒｍａｎ"), id="a reserved name in full-width letters"),
+        pytest.param(Branding(title="d\u043e\u043erman"), id="a reserved name with Cyrillic look-alikes"),
+        pytest.param(Branding(title="N\u03bftes"), id="Latin letters mixed with a Greek one"),
+        pytest.param(Branding(accent="#fff"), id="a short colour"),
+        pytest.param(Branding(accent="red"), id="a colour name"),
+        pytest.param(Branding(accent="#7e57c2; }"), id="something after the colour"),
+        pytest.param(Branding(accent="#ffff00"), id="a colour too light to read on white"),
+        pytest.param(Branding(accent="#777777"), id="a grey just too light"),
+        pytest.param(Branding(logo="https://example.com/logo.png"), id="an address as logo"),
+        pytest.param(Branding(logo="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="), id="an SVG logo"),
+        pytest.param(Branding(logo=a_logo("png", JPEG)), id="a JPEG said to be a PNG"),
+        pytest.param(Branding(logo=a_logo("webp", b"RIFF\x00\x00\x00\x00WAVEfmt " + bytes(9))), id="a RIFF file that is not WebP"),
+        pytest.param(Branding(logo="data:image/png;base64,iVBORw0KGgo!"), id="a logo that is not base64"),
+        pytest.param(Branding(logo="data:image/png;base64, iVBORw0KGgoAAAA"), id="a space in the base64"),
+        pytest.param(Branding(logo=a_logo(data=PNG + bytes(37_000))), id="a logo over 48 KB once base64"),
+        pytest.param(Branding(logo="data:image/png;base64,"), id="an empty logo"),
+    ],
+)
+def test_invalid_branding_is_rejected(branding):
+    with pytest.raises(InvalidDefinition):
+        a_definition(branding=branding).check(False)
+
+
+def test_branding_with_nothing_set_is_no_branding():
+    assert a_definition(branding=Branding()).branding is None
+
+
+@pytest.mark.parametrize(
+    "title, others, clashes",
+    [
+        pytest.param("Billing", [("reports", None), ("wiki", "Team wiki")], False, id="a title nobody else has"),
+        pytest.param("Reports", [("reports", None)], True, id="another app's name"),
+        pytest.param("team  WIKI", [("wiki", "Team wiki")], True, id="another app's title, ignoring case and spaces"),
+        pytest.param("Billing", [("billing", "Billing")], False, id="the app's own earlier title"),
+        pytest.param("ｔｅａｍ ｗｉｋｉ", [("wiki", "Team wiki")], True, id="another app's title in full-width letters"),
+        pytest.param("ﬁles", [("files", None)], True, id="another app's name written with a ligature"),
+    ],
+)
+def test_a_title_may_not_be_another_apps(title, others, clashes):
+    definition = a_definition(branding=Branding(title=title))
+    if clashes:
+        with pytest.raises(InvalidDefinition):
+            definition.require_own_title(others)
+    else:
+        definition.require_own_title(others)
+
+
+@pytest.mark.parametrize(
+    "others, clashes",
+    [
+        pytest.param([("reports", "Monthly reports")], False, id="a name nobody holds as a title"),
+        pytest.param([("reports", "BILLING")], True, id="another app's title"),
+        pytest.param([("reports", "ｂｉｌｌｉｎｇ")], True, id="another app's title in full-width letters"),
+    ],
+)
+def test_a_new_name_may_not_be_another_apps_title(others, clashes):
+    definition = a_definition()
+    if clashes:
+        with pytest.raises(InvalidDefinition):
+            definition.require_own_name(others)
+    else:
+        definition.require_own_name(others)
+
+
+@pytest.mark.parametrize(
+    "others, holder",
+    [
+        pytest.param([("reports", "Monthly reports"), ("billing", "Billing")], None, id="nobody but the app of that name"),
+        pytest.param([("wiki", None), ("reports", "BILLING")], "reports", id="the app whose title it is"),
+    ],
+)
+def test_the_app_holding_a_name_as_its_title_is_found(others, holder):
+    assert Definition.title_holder("billing", others) == holder

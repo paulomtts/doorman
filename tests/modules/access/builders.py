@@ -7,10 +7,11 @@ from app.modules.access.domain.person import Person
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 ANA = UserId("00000000-0000-0000-0000-00000000000a")
+BO = UserId("00000000-0000-0000-0000-00000000000b")
 INVOICE = Resource("invoice", "123")
 
 
-def a_catalog(app="billing", home_url="https://billing.example.com/"):
+def a_catalog(app="billing", home_url="https://billing.example.com/", disabled=False, cut_off=None):
     return Catalog(
         app,
         "uuid",
@@ -19,6 +20,8 @@ def a_catalog(app="billing", home_url="https://billing.example.com/"):
         home_url,
         {"invoice": ("view", "edit", "void"), "report": ("view",)},
         {"viewer": ("invoice:view",), "editor": ("invoice:view", "invoice:edit")},
+        disabled,
+        cut_off,
     )
 
 

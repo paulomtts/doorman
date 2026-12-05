@@ -9,6 +9,10 @@ from app.modules.apps.contract import (
     AuthenticateOperator,
     AuthenticateOperatorResult,
     AuthenticateResult,
+    DefinitionRead,
+    GiveBack,
+    GiveBackResult,
+    GivenBack,
     InUse,
     Invalid,
     Issued,
@@ -17,6 +21,8 @@ from app.modules.apps.contract import (
     Limited,
     Missing,
     Passed,
+    ReadDefinition,
+    ReadDefinitionResult,
     Refused,
     Register,
     Registered,
@@ -52,7 +58,12 @@ class AppsController:
         self._registration, self._operations, self._gate = registration, operations, gate
 
     def issue_token(self, command: IssueToken) -> IssueTokenResult:
-        token, expires_at = self._registration.issue_token()
+        try:
+            token, expires_at = self._registration.issue_token(command.name)
+        except InvalidDefinition as error:
+            return Invalid(error.reason)
+        except NameTaken as error:
+            return Taken(error.reason)
         return Issued(token, expires_at)
 
     def register(self, command: Register) -> RegisterResult:
@@ -70,16 +81,27 @@ class AppsController:
 
     def update(self, command: Update) -> UpdateResult:
         try:
-            self._registration.update(command.app, command.definition)
+            self._registration.update(command.app, command.definition, command.issued_at)
         except InvalidDefinition as error:
             return Invalid(error.reason)
         except AppMissing:
             return Missing()
         except StillInUse as error:
             return InUse(error.reason)
+        except CallerRefused:
+            return Refused()
         except Unavailable:
             return Unreachable()
         return Updated()
+
+    def read_definition(self, command: ReadDefinition) -> ReadDefinitionResult:
+        try:
+            definition = self._registration.definition(command.app, command.issued_at)
+        except AppMissing:
+            return Missing()
+        except CallerRefused:
+            return Refused()
+        return DefinitionRead(definition)
 
     def set_enabled(self, command: SetEnabled) -> SetEnabledResult:
         try:
@@ -101,12 +123,12 @@ class AppsController:
 
     def authenticate(self, command: Authenticate) -> AuthenticateResult:
         try:
-            app = self._gate.authenticate(command.token)
+            app, issued_at = self._gate.authenticate(command.token)
         except CallerRefused:
             return Refused()
         except Unavailable:
             return Unreachable()
-        return Admitted(app)
+        return Admitted(app, issued_at)
 
     def authenticate_operator(self, command: AuthenticateOperator) -> AuthenticateOperatorResult:
         try:
@@ -119,7 +141,11 @@ class AppsController:
 
     def throttle(self, command: Throttle) -> ThrottleResult:
         try:
-            self._gate.throttle(command.key, command.limit)
-        except TooManyRequests:
-            return Limited()
-        return Passed()
+            window = self._gate.throttle(command.key, command.limit, command.seconds, command.amount, command.counts_refused)
+        except TooManyRequests as error:
+            return Limited(error.retry_after)
+        return Passed(window)
+
+    def give_back(self, command: GiveBack) -> GiveBackResult:
+        self._gate.give_back(command.key, command.window)
+        return GivenBack()

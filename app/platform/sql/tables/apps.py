@@ -1,4 +1,4 @@
-from sqlmodel import JSON, Column, Field, SQLModel
+from sqlmodel import JSON, BigInteger, Column, Field, SQLModel
 
 
 class AppRow(SQLModel, table=True):
@@ -10,3 +10,5 @@ class AppRow(SQLModel, table=True):
     store_id: str
     model_id: str
     disabled: bool = False
+    cut_off: int | None = Field(default=None, sa_type=BigInteger)
+    disables: int = Field(default=0, sa_type=BigInteger)

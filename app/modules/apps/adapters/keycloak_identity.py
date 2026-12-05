@@ -4,11 +4,15 @@ from app.kernel.errors import Unavailable
 from app.kernel.logic.roles import MEMBER
 from app.modules.apps.application.ports.identity import Credentials
 from app.modules.apps.domain.errors import NameTaken
-from app.modules.apps.domain.published import Definition
+from app.modules.apps.domain.published import Branding, Definition
 from app.platform.keycloak import KeycloakAdmin
 
 API_AUDIENCE = "doorman-api"
 ACCESS_TOKEN_SECONDS = "300"
+SAME_AS_REDIRECTS = "+"
+"""Keycloak's word for "the redirect URIs": sign-out may return only to an address sign-in may, the home URL among them."""
+BRAND = "doorman.brand."
+"""The client attributes doorman's login theme reads; only doorman writes them."""
 
 
 class KeycloakIdentity:
@@ -16,10 +20,12 @@ class KeycloakIdentity:
         self._admin = admin
 
     def create(self, definition: Definition) -> Credentials:
+        """The client is made disabled and enabled once its `member` role exists: Keycloak's members-only policy picks
+        apps by that role, so until then it would let anyone sign in."""
         body = {
             "clientId": definition.name,
             "name": definition.name,
-            "enabled": True,
+            "enabled": False,
             "protocol": "openid-connect",
             "publicClient": False,
             "standardFlowEnabled": True,
@@ -28,7 +34,12 @@ class KeycloakIdentity:
             "serviceAccountsEnabled": True,
             "fullScopeAllowed": False,
             "redirectUris": self._redirects(definition),
-            "attributes": {"pkce.code.challenge.method": "S256", "access.token.lifespan": ACCESS_TOKEN_SECONDS},
+            "attributes": {
+                "pkce.code.challenge.method": "S256",
+                "access.token.lifespan": ACCESS_TOKEN_SECONDS,
+                "post.logout.redirect.uris": SAME_AS_REDIRECTS,
+                **self._brand(definition),
+            },
             "protocolMappers": [
                 self._audience("own-audience", "included.client.audience", definition.name),
                 self._audience("api-audience", "included.custom.audience", API_AUDIENCE),
@@ -43,19 +54,26 @@ class KeycloakIdentity:
                 self._admin.request("POST", f"/clients/{client}/roles", json={"name": role}, accept=(409,))
             account = self._admin.request("GET", f"/clients/{client}/service-account-user").json()["id"]
             secret = self._admin.request("GET", f"/clients/{client}/client-secret").json()["value"]
+            self._change(client, enabled=True)
         except Unavailable:
             self.delete(client)
             raise
         return Credentials(client, account, secret)
 
     def update(self, client_uuid: str, definition: Definition) -> None:
-        """Changes only the redirect URIs and roles, so settings an administrator made, such as the login theme, stay."""
+        """Changes only the redirect URIs, roles and branding, so settings an administrator made stay. Sign-out is let
+        return to the redirect URIs too, for a client made before registration set it. Every brand attribute is sent,
+        empty when unset: Keycloak keeps an attribute it is not sent, and removes one sent empty. Every other attribute
+        is sent back as it was."""
         for role in definition.roles:
             self._admin.request("POST", f"/clients/{client_uuid}/roles", json={"name": role}, accept=(409,))
         existing = self._admin.request("GET", f"/clients/{client_uuid}/roles").json()
         for role in {item["name"] for item in existing} - {MEMBER, *definition.roles}:
             self._admin.request("DELETE", f"/clients/{client_uuid}/roles/{role}", accept=(404,))
-        self._change(client_uuid, redirectUris=self._redirects(definition))
+        client = self._admin.request("GET", f"/clients/{client_uuid}").json()
+        attributes = {**(client.get("attributes") or {}), "post.logout.redirect.uris": SAME_AS_REDIRECTS, **self._brand(definition)}
+        changed = {**client, "redirectUris": self._redirects(definition), "attributes": attributes}
+        self._admin.request("PUT", f"/clients/{client_uuid}", json=changed)
 
     def delete(self, client_uuid: str) -> None:
         self._admin.request("DELETE", f"/clients/{client_uuid}", accept=(404,))
@@ -77,6 +95,11 @@ class KeycloakIdentity:
     def _change(self, client_uuid: str, **changes: object) -> None:
         client = self._admin.request("GET", f"/clients/{client_uuid}").json()
         self._admin.request("PUT", f"/clients/{client_uuid}", json={**client, **changes})
+
+    def _brand(self, definition: Definition) -> dict[str, str]:
+        branding = definition.branding or Branding()
+        parts = {"title": branding.title, "logo": branding.logo, "accent": branding.accent, "welcome": branding.welcome}
+        return {BRAND + part: value or "" for part, value in parts.items()}
 
     def _redirects(self, definition: Definition) -> list[str]:
         """The home URL is listed too: Keycloak only returns an invited person to a registered address."""

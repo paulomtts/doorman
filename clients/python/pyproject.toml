@@ -1,16 +1,16 @@
 [project]
 name = "doorman-client"
 version = "0.1.0"
-description = "Token verification and permission checks for apps that use doorman."
+description = "doorman's Python SDK: registration, items, members, checks, logs and operator actions, as plain async calls."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["httpx>=0.28", "pyjwt[crypto]>=2.10"]
 
-[project.optional-dependencies]
-fastapi = ["fastapi>=0.115"]
+[project.scripts]
+doorman = "doorman_client.cli:run"
 
 [dependency-groups]
-dev = ["pytest>=9", "pytest-asyncio>=1.0", "fastapi>=0.115", "ruff>=0.17"]
+dev = ["pytest>=9", "pytest-asyncio>=1.0", "ruff>=0.17"]
 
 [build-system]
 requires = ["hatchling"]

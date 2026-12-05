@@ -18,22 +18,37 @@ class FakeAppRepo:
         stored = self.apps.get(app.id)
         self.apps[app.id] = copy.copy(app)
         if stored:
-            self.apps[app.id].disabled = stored.disabled
+            self.apps[app.id].disabled, self.apps[app.id].cut_off = stored.disabled, stored.cut_off
+            self.apps[app.id].disables = stored.disables
 
-    def set_disabled(self, id, disabled):
-        self.apps[id].disabled = disabled
+    def names_and_titles(self):
+        return [(id, app.definition.branding.title if app.definition.branding else None) for id, app in self.apps.items()]
+
+    def disable(self, id):
+        self.apps[id].disabled, self.apps[id].disables = True, self.apps[id].disables + 1
+
+    def enable(self, id, disables):
+        if self.apps[id].disables != disables:
+            return False
+        self.apps[id].disabled = False
+        return True
+
+    def set_cut_off(self, id, at):
+        self.apps[id].cut_off = max(at, self.apps[id].cut_off or at)
 
 
 class FakeTokenRepo:
+    """`tokens` maps a digest to the name it registers and when it expires."""
+
     def __init__(self, tokens=None):
         self.tokens = dict(tokens or {})
         self.used = set()
 
-    def add(self, digest, expires_at):
-        self.tokens[digest] = expires_at
+    def add(self, digest, name, expires_at):
+        self.tokens[digest] = (name, expires_at)
 
-    def claim(self, digest, now):
-        if digest in self.used or digest not in self.tokens or self.tokens[digest] <= now:
+    def claim(self, digest, name, now):
+        if digest in self.used or self.tokens.get(digest, ("", now))[0] != name or self.tokens[digest][1] <= now:
             return False
         self.used.add(digest)
         return True
@@ -50,7 +65,7 @@ class FakeIdentity:
 
     def create(self, definition):
         self._up()
-        if definition.name in self.taken:
+        if definition.name in self.taken or f"uuid-{definition.name}" in self.clients:
             raise NameTaken()
         self.clients[f"uuid-{definition.name}"] = True
         return Credentials(f"uuid-{definition.name}", f"service-{definition.name}", "secret")
@@ -128,6 +143,6 @@ class FakeRateLimiter:
     def __init__(self, hits=0):
         self.before, self.counts = hits, {}
 
-    def hit(self, key, window):
-        self.counts[key, window] = self.counts.get((key, window), self.before) + 1
+    def hit(self, key, window, amount=1):
+        self.counts[key, window] = self.counts.get((key, window), self.before) + amount
         return self.counts[key, window]

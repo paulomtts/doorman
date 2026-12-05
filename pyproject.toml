@@ -5,6 +5,7 @@ description = "Sign-in and access control for our apps, so no app builds them ag
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
+    "alembic>=1.20.1",
     "fastapi>=0.165.1",
     "httpx>=0.29.0",
     "psycopg[binary]>=3.3.9",
@@ -24,6 +25,12 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "xarch",
+]
+docs = [
+    "mkdocs>=1.6,<2",
+    "mkdocs-material==9.8.1",
+    "mkdocstrings[python]==1.0.8",
+    "pymdown-extensions==13.1",
 ]
 
 [tool.pytest.ini_options]

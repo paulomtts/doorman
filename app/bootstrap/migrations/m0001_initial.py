@@ -6,7 +6,10 @@ from app.platform.sql.tables.rate_limits import HitRow
 from app.platform.sql.tables.registration_tokens import RegistrationTokenRow
 from app.platform.sql.tables.resources import GrantRow, ResourceRow
 
+TABLES = tuple(row.__table__ for row in (AppRow, RegistrationTokenRow, ResourceRow, GrantRow, HitRow))
+
 
 def upgrade(engine: Engine) -> None:
-    tables = [row.__table__ for row in (AppRow, RegistrationTokenRow, ResourceRow, GrantRow, HitRow)]
-    SQLModel.metadata.create_all(engine, tables=tables)
+    """Creates the tables that are missing and changes none that exist. Until the project is in production this is the
+    whole schema: Alembic is set up with no revisions, and the first is generated then."""
+    SQLModel.metadata.create_all(engine, tables=list(TABLES))

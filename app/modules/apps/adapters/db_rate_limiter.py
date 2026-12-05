@@ -6,5 +6,5 @@ class DbRateLimiter:
     def __init__(self, engine: Engine):
         self._engine = engine
 
-    def hit(self, key: str, window: int) -> int:
-        return increment(self._engine, key[:200], window)
+    def hit(self, key: str, window: int, amount: int = 1) -> int:
+        return increment(self._engine, key[:200], window, amount)

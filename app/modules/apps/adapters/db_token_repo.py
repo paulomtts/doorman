@@ -12,16 +12,17 @@ class DbTokenRepo:
     def __init__(self, engine: Engine):
         self._engine = engine
 
-    def add(self, digest: str, expires_at: datetime) -> None:
+    def add(self, digest: str, name: str, expires_at: datetime) -> None:
         with Session(self._engine) as session:
-            session.add(RegistrationTokenRow(digest=digest, expires_at=expires_at.astimezone(UTC)))
+            session.add(RegistrationTokenRow(digest=digest, name=name, expires_at=expires_at.astimezone(UTC)))
             session.commit()
 
-    def claim(self, digest: str, now: datetime) -> bool:
+    def claim(self, digest: str, name: str, now: datetime) -> bool:
         statement = (
             update(RegistrationTokenRow)
             .where(
                 col(RegistrationTokenRow.digest) == digest,
+                col(RegistrationTokenRow.name) == name,
                 col(RegistrationTokenRow.used).is_(False),
                 col(RegistrationTokenRow.expires_at) > now.astimezone(UTC),
             )

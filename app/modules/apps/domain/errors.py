@@ -10,7 +10,7 @@ class NameTaken(DomainError):
 
 
 class TokenRejected(DomainError):
-    reason = "The registration token is not valid."
+    reason = "The registration token is invalid, used, expired, or issued for another name."
 
 
 class AppMissing(DomainError):
@@ -27,3 +27,7 @@ class CallerRefused(DomainError):
 
 class TooManyRequests(DomainError):
     reason = "Too many requests."
+
+    def __init__(self, retry_after: int):
+        super().__init__()
+        self.retry_after = retry_after

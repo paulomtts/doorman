@@ -1,23 +1,29 @@
-// Example for an app on ANOTHER machine: run Alloy there, next to the app, with this file.
-// Not usable yet: the HTTPS endpoint it pushes to comes with the server deployment (Caddy in front of Loki,
-// one user and password per machine). Set LOKI_PUSH_URL, LOKI_USER and LOKI_PASSWORD in Alloy's environment.
+// For an app with its own stack, on this machine or another: run Alloy next to the app with this file. It collects
+// only the containers labelled doorman.push=<the app's client ID> and sends their lines to doorman, signed in as the
+// app with its client ID and secret, so several apps, each with its own Alloy, can share one Docker host. doorman
+// stores them in Loki under the app's name ({app="<client ID>"}), whatever the lines claim, and keeps only each line's
+// service and container beside it. The label is not doorman.logs=true, which this machine's own Alloy collects: on
+// the same machine as doorman, that label would store every line twice.
+//
+// Set in Alloy's environment:
+//   DOORMAN_LOGS_URL       doorman's /logs, e.g. https://doorman.example.com/logs (HTTPS on any other machine)
+//   DOORMAN_TOKEN_URL      the realm's token endpoint, e.g. https://id.example.com/realms/doorman/protocol/openid-connect/token
+//   DOORMAN_CLIENT_ID      the app's client ID (its name)
+//   DOORMAN_CLIENT_SECRET  the app's client secret
+// After the secret is renewed, or the app re-enabled, restart Alloy with the new secret: doorman refuses tokens issued
+// before either.
 
 discovery.docker "apps" {
   host = "unix:///var/run/docker.sock"
 
   filter {
     name   = "label"
-    values = ["doorman.logs=true"]
+    values = ["doorman.push=" + sys.env("DOORMAN_CLIENT_ID")]
   }
 }
 
 discovery.relabel "apps" {
   targets = discovery.docker.apps.targets
-
-  rule {
-    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    target_label  = "project"
-  }
 
   rule {
     source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
@@ -34,16 +40,20 @@ discovery.relabel "apps" {
 loki.source.docker "apps" {
   host       = "unix:///var/run/docker.sock"
   targets    = discovery.relabel.apps.output
-  forward_to = [loki.write.central.receiver]
+  forward_to = [loki.write.doorman.receiver]
 }
 
-loki.write "central" {
+loki.write "doorman" {
   endpoint {
-    url = sys.env("LOKI_PUSH_URL")
+    url = sys.env("DOORMAN_LOGS_URL")
 
-    basic_auth {
-      username = sys.env("LOKI_USER")
-      password = sys.env("LOKI_PASSWORD")
+    // doorman refuses a batch that is over 2 MiB, compressed or not; Alloy's own limit is 1 MiB of lines.
+    batch_size = "1MiB"
+
+    oauth2 {
+      client_id     = sys.env("DOORMAN_CLIENT_ID")
+      client_secret = sys.env("DOORMAN_CLIENT_SECRET")
+      token_url     = sys.env("DOORMAN_TOKEN_URL")
     }
   }
 }

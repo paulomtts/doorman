@@ -11,10 +11,12 @@ import base64
 import hashlib
 import html
 import json
+import os
 import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -52,7 +54,12 @@ def claims(access_token: str) -> dict:
 
 
 def sign_in(client_id: str, secret: str, email: str, password: str, callback: str = CALLBACK) -> str:
-    """Authorization code with PKCE, filling in Keycloak's login form as a browser would."""
+    return sign_in_tokens(client_id, secret, email, password, callback)["access_token"]
+
+
+def sign_in_tokens(client_id: str, secret: str, email: str, password: str, callback: str = CALLBACK) -> dict:
+    """Authorization code with PKCE, filling in Keycloak's login form as a browser would. Keycloak refuses a person who is
+    not a member of the app with a page (403), and no code."""
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     params = {
@@ -72,16 +79,17 @@ def sign_in(client_id: str, secret: str, email: str, password: str, callback: st
     if not location.startswith(callback):
         raise RuntimeError(f"sign-in did not return to the app: {answer.status_code}")
     code = parse_qs(urlsplit(location).query)["code"][0]
-    return token(
-        {
-            "grant_type": "authorization_code",
-            "client_id": client_id,
-            "client_secret": secret,
-            "code": code,
-            "redirect_uri": callback,
-            "code_verifier": verifier,
-        }
-    )
+    form = {
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "client_secret": secret,
+        "code": code,
+        "redirect_uri": callback,
+        "code_verifier": verifier,
+    }
+    response = httpx.post(f"{REALM}/protocol/openid-connect/token", data=form)
+    response.raise_for_status()
+    return response.json()
 
 
 def admin_headers() -> dict:
@@ -93,6 +101,20 @@ def admin_headers() -> dict:
 def client_enabled(name: str) -> bool:
     clients = httpx.get(f"{KEYCLOAK}/admin/realms/doorman/clients", params={"clientId": name}, headers=admin_headers())
     return clients.json()[0]["enabled"]
+
+
+def remove_by_hand(app: "App", user: str, role: str) -> None:
+    """What an administrator might do in Keycloak's console, behind doorman's back."""
+    headers, base = admin_headers(), f"{KEYCLOAK}/admin/realms/doorman"
+    client = httpx.get(f"{base}/clients", params={"clientId": app.name}, headers=headers).json()[0]["id"]
+    found = httpx.get(f"{base}/clients/{client}/roles/{role}", headers=headers).json()
+    mapping = [{"id": found["id"], "name": role}]
+    httpx.request("DELETE", f"{base}/users/{user}/role-mappings/clients/{client}", json=mapping, headers=headers).raise_for_status()
+
+
+def past_the_cut_off() -> None:
+    """Tokens issued in the same second as a cut-off are refused, so wait for the next second."""
+    time.sleep(1.1)
 
 
 def can_sign_in(app: "App", secret: str) -> bool:
@@ -115,7 +137,27 @@ class App:
         return httpx.request(method, DOORMAN + path, headers=headers, timeout=60, **options)
 
     def client(self) -> Doorman:
-        return Doorman(REALM, DOORMAN, self.name, self.secret)
+        return Doorman(client_id=self.name, client_secret=self.secret, doorman_url=DOORMAN, realm_url=REALM, env_file=None)
+
+
+def allowed_page(app: App, user: str, permission: str, service: str = "", **page: object) -> httpx.Response:
+    body = {"user_id": user, "permission": permission, "resource_type": "invoice", **page}
+    return app.call("POST", "/check/list", service, json=body)
+
+
+def every_listed(app: App, user: str, permission: str, limit: int) -> list[str]:
+    """Every page, from the first until one names no next, on one token."""
+    service, found, after = app.token(), [], None
+    while True:
+        page = allowed_page(app, user, permission, service, after=after, limit=limit).json()
+        found += page["resource_ids"]
+        after = page["next"]
+        if after is None:
+            return found
+
+
+async def checked(client: Doorman, user: str, permission: str, items: list[str]) -> list[str]:
+    return [item for item in items if await client.items.can(user, permission, item)]
 
 
 def definition(name: str, roles: dict | None = None) -> dict:
@@ -125,7 +167,14 @@ def definition(name: str, roles: dict | None = None) -> dict:
         "home_url": "http://localhost:9999/",
         "resource_types": {"invoice": ["view", "edit"]},
         "roles": {"viewer": ["invoice:view"], "editor": ["invoice:view", "invoice:edit"]} if roles is None else roles,
+        "branding": None,
     }
+
+
+def brand_attributes(app: "App") -> dict:
+    """What doorman's login theme reads from the app's client."""
+    found = httpx.get(f"{KEYCLOAK}/admin/realms/doorman/clients", params={"clientId": app.name}, headers=admin_headers()).json()[0]
+    return {key: value for key, value in found.get("attributes", {}).items() if key.startswith("doorman.brand.")}
 
 
 def is_json(line: str) -> bool:
@@ -212,20 +261,181 @@ def containers_reach_the_logs(run: str) -> None:
         subprocess.run(["docker", "rm", "-f", *names], check=False, capture_output=True)
 
 
+ALLOY_IMAGE = "grafana/alloy:v1.22.0"
+SNAPPY = {"Content-Type": "application/x-protobuf", "Content-Encoding": "snappy"}
+CLAIMS = """
+// Beside the example, for the end-to-end run only: lines that claim to be another app's, by label and by metadata.
+local.file_match "claims" {
+  path_targets = [{"__path__" = "/claims/*.log", "app" = sys.env("OTHER_APP"), "service_name" = "keycloak", "job" = "keycloak"}]
+}
+
+loki.source.file "claims" {
+  targets    = local.file_match.claims.targets
+  forward_to = [loki.process.claims.receiver]
+}
+
+loki.process "claims" {
+  forward_to = [loki.write.doorman.receiver]
+
+  stage.logfmt {
+    mapping = { "app" = "" }
+  }
+
+  stage.structured_metadata {
+    values = { "app" = "" }
+  }
+}
+"""
+
+
+def varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes(out + bytes([value]))
+
+
+def field(number: int, payload: bytes) -> bytes:
+    return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+
+def one_line(line: str, at: float) -> bytes:
+    """Loki's push protocol for one line dated `at` (epoch seconds), snappy-compressed as all literal."""
+    timestamp = b"\x08" + varint(int(at)) + b"\x10" + varint(0)
+    request = field(1, field(1, b'{service="probe"}') + field(2, field(1, timestamp) + field(2, line.encode())))
+    return varint(len(request)) + bytes([63 << 2]) + (len(request) - 1).to_bytes(4, "little") + request
+
+
+def in_loki(query: str) -> list[dict]:
+    """Loki is not published: ask it from inside doorman's container."""
+    script = (
+        "import json,time,urllib.request,urllib.parse\n"
+        f"q=urllib.parse.urlencode({{'query':{query!r},'start':str(int((time.time()-600)*1e9))}})\n"
+        "print(json.dumps(json.load(urllib.request.urlopen('http://loki:3100/loki/api/v1/query_range?'+q))['data']['result']))\n"
+    )
+    return json.loads(inside_doorman(script) or "[]")
+
+
+def apps_send_their_logs(run: str, sender: "App", other: "App", switch, person: str) -> list[str]:
+    """An app's own Alloy, with the example configuration, sends its containers' lines to doorman."""
+    marker, claim = f"remote-line-{run}", f"claimed-line-{run}"
+    emitter, alloy = f"logs-remote-{run}", f"logs-alloy-{run}"
+    folder = Path(tempfile.mkdtemp(prefix="doorman-e2e-"))
+    (folder / "config").mkdir()
+    (folder / "claims").mkdir()
+    (folder / "config" / "remote-example.alloy").write_text((Path(__file__).parent / "alloy" / "remote-example.alloy").read_text())
+    (folder / "config" / "claims.alloy").write_text(CLAIMS)
+    (folder / "claims" / "claims.log").write_text(f"{claim} app={other.name}\n{claim} app={other.name} again\n")
+    folder.chmod(0o755)
+    for path in folder.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    environment = {
+        "DOORMAN_LOGS_URL": "http://doorman:8000/logs",
+        "DOORMAN_TOKEN_URL": "http://keycloak:8080/realms/doorman/protocol/openid-connect/token",
+        "DOORMAN_CLIENT_ID": sender.name,
+        "DOORMAN_CLIENT_SECRET": sender.secret,
+        "OTHER_APP": other.name,
+    }
+    try:
+        script = f"while true; do echo {marker}; sleep 2; done"
+        start = ["docker", "run", "-d", "--rm"]
+        subprocess.run(
+            [*start, "--name", emitter, "--label", f"doorman.push={sender.name}", "alpine", "sh", "-c", script],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                *start,
+                "--name",
+                alloy,
+                "--network",
+                "doorman_default",
+                *(part for name in environment for part in ("-e", name)),
+                "-v",
+                "/var/run/docker.sock:/var/run/docker.sock:ro",
+                "-v",
+                f"{folder / 'config'}:/etc/alloy:ro",
+                "-v",
+                f"{folder / 'claims'}:/claims:ro",
+                ALLOY_IMAGE,
+                "run",
+                "--storage.path=/tmp/alloy",
+                "/etc/alloy",
+            ],
+            check=True,
+            capture_output=True,
+            env=os.environ | environment,
+        )
+        mine, claimed = [], []
+        for _ in range(30):
+            time.sleep(3)
+            mine = in_loki(f'{{app="{sender.name}"}} |= "{marker}"')
+            claimed = in_loki(f'{{app="{sender.name}"}} |= "{claim}"')
+            if mine and claimed:
+                break
+        expect("an app's own Alloy sends its container's lines, stored under the app's name", bool(mine), True)
+        expect(
+            "they keep their service and container beside them",
+            {stream["stream"].get("container") for stream in mine},
+            {emitter},
+        )
+        expect("this machine's Alloy leaves a container labelled for the app's own Alloy alone", in_loki(f'{{container="{emitter}"}}'), [])
+        expect("lines claiming to be another app's land under the sender's name", bool(claimed), True)
+        kept = {name for stream in claimed for name in stream["stream"]}
+        expect("the claimed app, service name and job are dropped", kept <= {"app", "service", "container", "detected_level"}, True)
+        expect("the claimed lines carry the sender's name", {stream["stream"]["app"] for stream in claimed}, {sender.name})
+        expect("nothing lands under the other app's name", in_loki(f'{{app="{other.name}"}}'), [])
+        expect("nothing passes for a local container", in_loki(f'{{service_name=~".+"}} |= "{run}"'), [])
+    finally:
+        subprocess.run(["docker", "rm", "-f", emitter, alloy], check=False, capture_output=True)
+        subprocess.run(["rm", "-rf", str(folder)], check=False)
+
+    def push(body: bytes, token: str = "", headers: dict | None = None) -> int:
+        sent = {"Authorization": f"Bearer {token or sender.token()}", **(SNAPPY if headers is None else headers)}
+        return httpx.post(f"{DOORMAN}/logs", content=body, headers=sent, timeout=30).status_code
+
+    expect("a batch that says it unpacks to four gigabytes is refused unread", push(b"\x80\x80\x80\x80\x10"), 413)
+    expect("a body over two megabytes is refused", push(b"\x00" * (2 * 1024 * 1024 + 1)), 413)
+    expect("a body that is not the push protocol is refused", push(b"\x05\x10ab"), 400)
+    expect("a body that is not what Alloy sends is refused", push(b"{}", headers={"Content-Type": "application/json"}), 415)
+    expect("a person's token cannot push logs", push(b"", person), 401)
+    expect("a line four minutes ahead is stored", push(one_line(f"ahead-{run}", time.time() + 240)), 204)
+    expect(
+        "a line Loki will never take, over an hour behind the newest, is refused for good",
+        push(one_line(f"behind-{run}", time.time() - 58 * 60)),
+        400,
+    )
+    held = sender.token()
+    expect("disable the sender", switch(sender, "disable").status_code, 200)
+    expect("a disabled app's logs are refused", push(b"", held), 401)
+    expect("enable the sender again", switch(sender, "enable").status_code, 200)
+    past_the_cut_off()
+    expect("a token from before the disable cannot push logs", push(b"", held), 401)
+    return [marker, claim]
+
+
 async def main() -> None:
     run = secrets.token_hex(3)
     started = datetime.now(UTC).isoformat()
     operator = token({"grant_type": "password", "client_id": "doorman-operator", "username": "demo", "password": ENV["DEMO_USER_PASSWORD"]})
     as_operator = {"Authorization": f"Bearer {operator}"}
 
+    def issue(name: str) -> httpx.Response:
+        return httpx.post(f"{DOORMAN}/registration-tokens", json={"name": name}, headers=as_operator)
+
+    expect("no token is issued for a reserved name", issue("doorman-extra").status_code, 422)
     apps = []
     for kind in ("billing", "reports"):
-        issued = httpx.post(f"{DOORMAN}/registration-tokens", headers=as_operator).json()["token"]
+        issued = issue(f"{kind}-{run}").json()["token"]
         headers = {"Authorization": f"Bearer {issued}"}
+        elsewhere = httpx.post(f"{DOORMAN}/apps", json=definition(f"other-{run}"), headers=headers, timeout=30)
+        expect("a registration token registers no other name", elsewhere.status_code, 401)
         response = httpx.post(f"{DOORMAN}/apps", json=definition(f"{kind}-{run}"), headers=headers, timeout=30)
-        expect(f"register {kind}", response.status_code, 201)
+        expect(f"register {kind}, with the token the other name did not use up", response.status_code, 201)
         apps.append(App(response.json()["client_id"], response.json()["client_secret"]))
-        again = httpx.post(f"{DOORMAN}/apps", json=definition(f"other-{run}"), headers=headers, timeout=30)
+        again = httpx.post(f"{DOORMAN}/apps", json=definition(f"{kind}-{run}"), headers=headers, timeout=30)
         expect("a registration token works once", again.status_code, 401)
     billing, reports = apps
 
@@ -267,22 +477,47 @@ async def main() -> None:
     for item in ("123", "456"):
         expect(f"register invoice {item}", billing.call("PUT", f"/resources/invoice/{item}").status_code, 204)
     client = billing.client()
-    expect("no permission before a grant", await client.can(ana, "invoice:edit", "invoice", "123"), False)
+    expect("no permission before a grant", await client.items.can(ana, "invoice:edit", "123"), False)
     grant = f"/resources/invoice/123/grants/{ana}/editor"
     expect("grant on one item", billing.call("PUT", grant).status_code, 204)
     expect("granting twice is harmless", billing.call("PUT", grant).status_code, 204)
-    expect("allowed on the granted item", await client.can(ana, "invoice:edit", "invoice", "123"), True)
-    expect("not on another item", await client.can(ana, "invoice:edit", "invoice", "456"), False)
+    expect("allowed on the granted item", await client.items.can(ana, "invoice:edit", "123"), True)
+    expect("not on another item", await client.items.can(ana, "invoice:edit", "456"), False)
     expect("add an app-wide role", billing.call("PUT", f"/users/{ana}/roles/viewer").status_code, 204)
-    expect("the app-wide role counts on every item", await client.can(ana, "invoice:view", "invoice", "456"), True)
+    expect("the app-wide role counts on every item", await client.items.can(ana, "invoice:view", "456"), True)
 
-    expect("the other app sees none of these resources", await reports.client().can(ana, "invoice:edit", "invoice", "123"), False)
+    expect("an app reads back the definition it registered", billing.call("GET", "/apps/self").json(), definition(billing.name))
+    expect(
+        "the item list holds the granted item", allowed_page(billing, ana, "invoice:edit").json(), {"resource_ids": ["123"], "next": None}
+    )
+    expect("and every item for an app-wide role", allowed_page(billing, ana, "invoice:view").json()["resource_ids"], ["123", "456"])
+    held = billing.token()
+    for number in range(120):
+        billing.call("PUT", f"/resources/invoice/bulk-{number:03}", held)
+    items = ["123", "456", *(f"bulk-{number:03}" for number in range(120))]
+    expect("past what one batch of checks holds, the list is whole", every_listed(billing, ana, "invoice:view", 100), sorted(items))
+    expect(
+        "the list agrees with check on every item",
+        every_listed(billing, ana, "invoice:view", 7),
+        await checked(client, ana, "invoice:view", items),
+    )
+    first = allowed_page(billing, ana, "invoice:view", limit=2).json()
+    expect("a long list comes in pages", (first["resource_ids"], first["next"]), (["123", "456"], "456"))
+    stranger = "00000000-0000-4000-8000-000000000000"
+    expect("an unknown person lists nothing", allowed_page(billing, stranger, "invoice:view").json(), {"resource_ids": [], "next": None})
+    expect("an undeclared type is refused", allowed_page(billing, ana, "report:view").status_code, 422)
+    expect("a page over a hundred is refused", allowed_page(billing, ana, "invoice:view", limit=101).status_code, 422)
+
+    expect("the other app sees none of these resources", await reports.client().items.can(ana, "invoice:edit", "123"), False)
     expect("the other app cannot grant on them", reports.call("PUT", grant).status_code, 422)
     expect("the other app registers the same ID", reports.call("PUT", "/resources/invoice/123").status_code, 204)
-    expect("same ID in the other app stays separate", await reports.client().can(ana, "invoice:edit", "invoice", "123"), False)
-    expect("the other app gets its own yes", await reports.client().can(ana, "invoice:view", "invoice", "123"), True)
+    expect("same ID in the other app stays separate", await reports.client().items.can(ana, "invoice:edit", "123"), False)
+    expect("the other app gets its own yes", await reports.client().items.can(ana, "invoice:view", "123"), True)
     expect("it registers an item of its own", reports.call("PUT", "/resources/invoice/only-reports").status_code, 204)
-    expect("the first app cannot see it", await client.can(ana, "invoice:view", "invoice", "only-reports"), False)
+    expect("the first app cannot see it", await client.items.can(ana, "invoice:view", "only-reports"), False)
+    expect("nor list it", "only-reports" in every_listed(billing, ana, "invoice:view", 100), False)
+    expect("the other app lists its own items only", every_listed(reports, ana, "invoice:view", 100), ["123", "only-reports"])
+    expect("each app reads back only its own definition", reports.call("GET", "/apps/self").json()["name"], reports.name)
     own = f"/resources/invoice/only-reports/grants/{ana}/editor"
     expect("nor grant on it", billing.call("PUT", own).status_code, 422)
     with ThreadPoolExecutor(8) as pool:
@@ -291,29 +526,103 @@ async def main() -> None:
 
     smaller = definition(billing.name, {"viewer": ["invoice:view"]})
     expect("a role in use cannot be removed", billing.call("PUT", "/apps/self", json=smaller).status_code, 409)
+    expect("a refused update leaves the definition read back as it was", billing.call("GET", "/apps/self").json(), definition(billing.name))
 
     expect("revoke", billing.call("DELETE", grant).status_code, 204)
     expect("revoking twice is harmless", billing.call("DELETE", grant).status_code, 204)
-    expect("denied after revoking", await client.can(ana, "invoice:edit", "invoice", "123"), False)
+    expect("denied after revoking", await client.items.can(ana, "invoice:edit", "123"), False)
     expect("an unused role can now be removed", billing.call("PUT", "/apps/self", json=smaller).status_code, 204)
-    expect("checks still work on the new model", await client.can(ana, "invoice:view", "invoice", "456"), True)
+    expect("the update is read back", billing.call("GET", "/apps/self").json(), smaller)
+    logo = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(16)).decode()
+    branded = smaller | {"branding": {"title": f"Billing {run}", "logo": logo, "accent": "#7e57c2", "welcome": "Pay invoices."}}
+    expect("an app adds branding", billing.call("PUT", "/apps/self", json=branded).status_code, 204)
+    expect("branding is read back as sent", billing.call("GET", "/apps/self").json(), branded)
+    expect(
+        "the sign-in pages' theme receives it",
+        brand_attributes(billing),
+        {f"doorman.brand.{part}": value for part, value in branded["branding"].items()},
+    )
+    clash = definition(reports.name) | {"branding": {"title": billing.name.upper()}}
+    expect("another app cannot take its name as a title", reports.call("PUT", "/apps/self", json=clash).status_code, 422)
+    probe = definition(f"probe-{run}") | {"branding": {"title": billing.name}}
+    unknown = httpx.post(f"{DOORMAN}/apps", json=probe, headers={"Authorization": "Bearer x"}, timeout=30)
+    expect("without a registration token nobody learns which names and titles exist", unknown.status_code, 401)
+    ledger = definition(reports.name) | {"branding": {"title": f"ledger-{run}"}}
+    expect("an app takes as its title a name nobody registered", reports.call("PUT", "/apps/self", json=ledger).status_code, 204)
+    blocked = issue(f"ledger-{run}")
+    expect(
+        "no token is issued for a name another app has as its title, and the answer names that app",
+        (blocked.status_code, reports.name in blocked.json()["detail"]),
+        (409, True),
+    )
+    expect("it gives the title up", reports.call("PUT", "/apps/self", json=definition(reports.name)).status_code, 204)
+    script = branded | {"branding": {"title": "<script>x</script>", "accent": "#ffff00"}}
+    expect("a colour unreadable on white is refused", billing.call("PUT", "/apps/self", json=script).status_code, 422)
+    expect("an app drops its branding", billing.call("PUT", "/apps/self", json=smaller).status_code, 204)
+    expect("every brand attribute is gone: Keycloak removes one sent empty", brand_attributes(billing), {})
+    expect("after a revoke the list is empty", every_listed(billing, ana, "invoice:edit", 100), [])
+    expect("checks still work on the new model", await client.items.can(ana, "invoice:view", "456"), True)
     bo = billing.call("POST", "/invitations", json={"email": f"bo-{run}@example.com"}).json()["user_id"]
     expect("grant to a second person", billing.call("PUT", f"/resources/invoice/123/grants/{bo}/viewer").status_code, 204)
-    expect("who may then view it", await client.can(bo, "invoice:view", "invoice", "123"), True)
+    expect("who may then view it", await client.items.can(bo, "invoice:view", "123"), True)
     expect("delete a resource with grants", billing.call("DELETE", "/resources/invoice/123").status_code, 204)
     billing.call("PUT", "/resources/invoice/123")
-    expect("its grants did not survive it", await client.can(bo, "invoice:view", "invoice", "123"), False)
+    expect("its grants did not survive it", await client.items.can(bo, "invoice:view", "123"), False)
 
+    cy_email = f"cy-{run}@example.com"
+    cy = billing.call("POST", "/invitations", json={"email": cy_email}).json()["user_id"]
+    billing.call("PUT", "/resources/invoice/left")
+    expect("grant to a third person", billing.call("PUT", f"/resources/invoice/left/grants/{cy}/viewer").status_code, 204)
+    billing.call("PUT", f"/users/{cy}/roles/viewer")
+    remove_by_hand(billing, cy, "member")
+    members = {m["user_id"]: m for m in billing.call("GET", "/members").json()["members"]}
+    expect(
+        "the listing shows each person's address and roles", (members[ana]["email"], members[ana]["roles"]), (email, ["member", "viewer"])
+    )
+    expect("the listing shows a role held without membership", members[cy]["roles"], ["viewer"])
+    listed = billing.call("GET", "/grants").json()["grants"]
+    expect(
+        "the grant listing shows the grant",
+        {"resource_type": "invoice", "resource_id": "left", "user_id": cy, "role": "viewer"} in listed,
+        True,
+    )
+    expect("removing someone no longer a member", billing.call("DELETE", f"/users/{cy}/roles/member").status_code, 204)
+    expect("still deletes their grants", [g for g in billing.call("GET", "/grants").json()["grants"] if g["user_id"] == cy], [])
+    expect("and their other roles", cy in {m["user_id"] for m in billing.call("GET", "/members").json()["members"]}, False)
+    billing.call("POST", "/invitations", json={"email": cy_email})
+    billing.call("PUT", f"/resources/invoice/left/grants/{cy}/viewer")
+    billing.call("PUT", f"/users/{cy}/roles/viewer")
+    remove_by_hand(billing, cy, "member")
+    expect("invite after a removal by hand", billing.call("POST", "/invitations", json={"email": cy_email}).status_code, 200)
+    expect("leftover grants are gone on re-invite", [g for g in billing.call("GET", "/grants").json()["grants"] if g["user_id"] == cy], [])
+    expect("and give nothing", await client.items.can(cy, "invoice:view", "left"), False)
+    roles = {m["user_id"]: m["roles"] for m in billing.call("GET", "/members").json()["members"]}
+    expect("a role left by hand without membership is gone on re-invite", roles.get(cy), ["member"])
+
+    before = sign_in_tokens(reports.name, reports.secret, email, password)
     expect("remove the person from reports", reports.call("DELETE", f"/users/{ana}/roles/member").status_code, 204)
-    reports_token = sign_in(reports.name, reports.secret, email, password)
     try:
-        await reports.client().verify(reports_token)
-        expect("a person with no role is refused", "accepted", "refused")
+        sign_in(reports.name, reports.secret, email, password)
+        expect("a removed person cannot sign in to the app", "signed in", "refused")
+    except RuntimeError as refusal:
+        expect("a removed person cannot sign in to the app", str(refusal).endswith("403"), True)
+    renewed = token(
+        {
+            "grant_type": "refresh_token",
+            "client_id": reports.name,
+            "client_secret": reports.secret,
+            "refresh_token": before["refresh_token"],
+        }
+    )
+    try:
+        await reports.client().verify(renewed)
+        expect("a token renewed after removal carries no role and is refused", "accepted", "refused")
     except NoAccess:
-        expect("a person with no role is refused", "refused", "refused")
-    expect("removed from one app, still in the other", await client.can(ana, "invoice:view", "invoice", "456"), True)
+        expect("a token renewed after removal carries no role and is refused", "refused", "refused")
+    expect("removed from one app, still in the other", await client.items.can(ana, "invoice:view", "456"), True)
+    expect("a removed person lists nothing", allowed_page(reports, ana, "invoice:view").json(), {"resource_ids": [], "next": None})
     expect("invite again", reports.call("POST", "/invitations", json={"email": email}).status_code, 200)
-    expect("old item grants stay gone", await reports.client().can(ana, "invoice:edit", "invoice", "123"), False)
+    expect("old item grants stay gone", await reports.client().items.can(ana, "invoice:edit", "123"), False)
 
     operator_style = token({"grant_type": "password", "client_id": "doorman-operator", "username": email, "password": password})
     expect("the operator client's tokens carry no app roles", claims(operator_style).get("resource_access"), None)
@@ -343,7 +652,8 @@ async def main() -> None:
 
     httpx.put(f"{KEYCLOAK}/admin/realms/doorman/users/{ana}", json={"enabled": False}, headers=admin_headers()).raise_for_status()
     time.sleep(31)
-    expect("a disabled account is denied within 30 seconds", await client.can(ana, "invoice:view", "invoice", "456"), False)
+    expect("a disabled account is denied within 30 seconds", await client.items.can(ana, "invoice:view", "456"), False)
+    expect("and lists nothing", allowed_page(billing, ana, "invoice:view").json(), {"resource_ids": [], "next": None})
 
     def switch(app: App, what: str) -> httpx.Response:
         return httpx.post(f"{DOORMAN}/apps/{app.name}/{what}", headers=as_operator, timeout=60)
@@ -351,15 +661,24 @@ async def main() -> None:
     held = reports.token()
     expect("disable an app", switch(reports, "disable").status_code, 200)
     expect("a token it already holds is refused", reports.call("PUT", "/resources/invoice/9", held).status_code, 401)
+    expect(
+        "nor can it list or read its definition",
+        (allowed_page(reports, ana, "invoice:view", held).status_code, reports.call("GET", "/apps/self", held).status_code),
+        (401, 401),
+    )
     try:
         reports.token()
         expect("a disabled app gets no new token", "issued", "refused")
     except httpx.HTTPStatusError:
         expect("a disabled app gets no new token", "refused", "refused")
     expect("enable it again", switch(reports, "enable").status_code, 200)
+    past_the_cut_off()
+    expect("a token from before the disable stays refused", reports.call("PUT", "/resources/invoice/9", held).status_code, 401)
     expect("an enabled app works again", reports.call("PUT", "/resources/invoice/9").status_code, 204)
-    old = reports.secret
+    old, before_renewal = reports.secret, reports.token()
     reports.secret = switch(reports, "secret").json()["client_secret"]
+    past_the_cut_off()
+    expect("a token from before the renewal is refused", reports.call("PUT", "/resources/invoice/10", before_renewal).status_code, 401)
     expect("a renewed secret works", reports.call("PUT", "/resources/invoice/10").status_code, 204)
     try:
         App(reports.name, old).token()
@@ -386,25 +705,39 @@ async def main() -> None:
             (True, False),
         )
 
-    spare = httpx.post(f"{DOORMAN}/registration-tokens", headers=as_operator).json()["token"]
+    spare = issue(f"awkward-{run}").json()["token"]
     awkward = definition(f"awkward-{run}") | {"resource_types": {"self": ["view"]}, "roles": {}}
     response = httpx.post(f"{DOORMAN}/apps", json=awkward, headers={"Authorization": f"Bearer {spare}"}, timeout=60)
     expect("a type name the permission store reserves is explained", response.status_code, 422)
 
-    taken = httpx.post(f"{DOORMAN}/registration-tokens", headers=as_operator).json()["token"]
-    duplicate = httpx.post(f"{DOORMAN}/apps", json=definition(billing.name), headers={"Authorization": f"Bearer {taken}"}, timeout=30)
-    expect("a taken name is refused", duplicate.status_code, 409)
+    expect("no token is issued for a name already registered", issue(billing.name).status_code, 409)
+    twins = [issue(f"twin-{run}").json()["token"] for _ in range(2)]
+    for number, (issued, wanted) in enumerate(zip(twins, (201, 409), strict=True)):
+        answer = httpx.post(f"{DOORMAN}/apps", json=definition(f"twin-{run}"), headers={"Authorization": f"Bearer {issued}"}, timeout=30)
+        expect(f"a name taken after its token was issued is refused at registration ({number + 1})", answer.status_code, wanted)
 
     garbled = httpx.post(f"{DOORMAN}/apps", content=b"\xff\xfe", headers={"Content-Type": "text/plain", **as_operator})
     expect("a body that is not text is explained", garbled.status_code, 422)
     expect("the real lock holds", inside_doorman(LOCK_PROBE), "waited=True other=False refused=True again=True")
     expect("local redirect addresses are off unless asked for", inside_doorman(SETTINGS_PROBE), "False")
     containers_reach_the_logs(run)
+    account = f"{KEYCLOAK}/admin/realms/doorman/users/{ana}"
+    httpx.put(account, json={"enabled": True}, headers=admin_headers()).raise_for_status()
+    person = sign_in(reports.name, reports.secret, email, password)
+    httpx.put(account, json={"enabled": False}, headers=admin_headers()).raise_for_status()
+    expect("the person's token is issued for the sending app", claims(person)["azp"], reports.name)
+    pushed = apps_send_their_logs(run, reports, billing, switch, person)
+    try:
+        httpx.get("http://localhost:3100/ready", timeout=3)
+        expect("Loki is not published", "reachable", "unreachable")
+    except httpx.TransportError:
+        expect("Loki is not published", "unreachable", "unreachable")
     service = subprocess.run(
         ["docker", "compose", "logs", "doorman", "--no-log-prefix", "--since", started], capture_output=True, text=True, check=True
     ).stdout
     expect("every doorman log line is JSON", [line for line in service.splitlines() if not is_json(line)][:3], [])
     expect("the run's requests are in the log", "/invitations" in service, True)
+    expect("no pushed line is in doorman's logs", [line for line in pushed if line in service], [])
     expect("no invited address is in doorman's logs", any(form in service for form in (email, quote(email, safe=""))), False)
 
     sys.stdout.write(f"\n{len(failures)} failure(s)\n")

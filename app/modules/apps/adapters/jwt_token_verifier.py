@@ -11,4 +11,4 @@ class JwtTokenVerifier:
         if claims is None or "azp" not in claims:
             return None
         roles = claims.get("realm_access", {}).get("roles", [])
-        return Caller(claims["sub"], claims["azp"], frozenset(roles))
+        return Caller(claims["sub"], claims["azp"], frozenset(roles), int(claims.get("iat", 0)))

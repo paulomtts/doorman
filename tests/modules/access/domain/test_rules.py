@@ -61,6 +61,18 @@ def test_equal_grants_are_one_grant():
     assert len({a_grant(), a_grant()}) == 1
 
 
+@pytest.mark.parametrize(
+    "permission, roles",
+    [
+        pytest.param("invoice:view", {"viewer", "editor"}, id="every role that includes it"),
+        pytest.param("invoice:edit", {"editor"}, id="only the roles that include it"),
+        pytest.param("invoice:void", set(), id="none for an action no role includes"),
+    ],
+)
+def test_the_roles_granting_a_permission(permission, roles):
+    assert a_catalog().roles_granting(permission) == roles
+
+
 def test_only_declared_roles_take_part_in_a_check():
     assert a_catalog().declared({"member", "editor", "made_by_hand"}) == {"member", "editor"}
 

@@ -1,7 +1,8 @@
 from collections.abc import Iterable, Mapping
 
+from app.kernel.logic.cut_off import issued_after_cut_off
 from app.kernel.logic.roles import MEMBER, permits_on
-from app.modules.access.domain.errors import UnknownPermission, UnknownRole
+from app.modules.access.domain.errors import TokenCutOff, UnknownPermission, UnknownRole
 
 
 class Catalog:
@@ -16,11 +17,19 @@ class Catalog:
         home_url: str | None,
         resource_types: Mapping[str, tuple[str, ...]],
         roles: Mapping[str, tuple[str, ...]],
+        disabled: bool = False,
+        cut_off: int | None = None,
     ):
         self.app, self.client_uuid = app, client_uuid
         self.store_id, self.model_id = store_id, model_id
         self.home_url = home_url
         self.resource_types, self.roles = resource_types, roles
+        self.disabled, self.cut_off = disabled, cut_off
+
+    def require_current(self, issued_at: int) -> None:
+        """A change is made only on a token issued after the app's last cut-off (epoch seconds)."""
+        if not issued_after_cut_off(issued_at, self.cut_off):
+            raise TokenCutOff()
 
     def require_type(self, kind: str) -> None:
         if kind not in self.resource_types:
@@ -48,4 +57,9 @@ class Catalog:
         return action
 
     def is_granted_by_some_role(self, permission: str) -> bool:
-        return any(permission in permissions for permissions in self.roles.values())
+        return bool(self.roles_granting(permission))
+
+    def roles_granting(self, permission: str) -> frozenset[str]:
+        """The declared roles that include the permission: the only ones, app-wide or on an item, through which a check
+        can allow it."""
+        return frozenset(role for role, permissions in self.roles.items() if permission in permissions)

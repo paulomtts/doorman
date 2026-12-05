@@ -1,0 +1,41 @@
+name: doorman-example-notes
+
+services:
+  notes:
+    build:
+      context: .
+      additional_contexts:
+        client: ../../clients/python
+    env_file: .env
+    environment:
+      DOORMAN_URL: http://doorman:8000
+      DOORMAN_REALM_URL: http://keycloak:8080/realms/doorman
+    ports:
+      - "127.0.0.1:9100:9100"
+    labels:
+      doorman.push: notes
+    networks: [doorman]
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.22.0
+    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    environment:
+      DOORMAN_LOGS_URL: http://doorman:8000/logs
+      DOORMAN_TOKEN_URL: http://keycloak:8080/realms/doorman/protocol/openid-connect/token
+      DOORMAN_CLIENT_ID: notes
+      DOORMAN_CLIENT_SECRET: ${DOORMAN_CLIENT_SECRET}
+    volumes:
+      - ../../deploy/alloy/remote-example.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    networks: [doorman]
+    restart: unless-stopped
+
+networks:
+  doorman:
+    name: doorman_default
+    external: true
+
+volumes:
+  alloy-data:

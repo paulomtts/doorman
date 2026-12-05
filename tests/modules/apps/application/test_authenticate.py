@@ -6,11 +6,11 @@ from app.modules.apps.application.ports.token_verifier import Caller
 from app.modules.apps.contract import Admitted, Authenticate, Refused, Unreachable
 from tests.fakes.apps import FakeTokenVerifier
 from tests.modules.apps.application.helpers import an_app, controller
-from tests.modules.apps.builders import BILLING
+from tests.modules.apps.builders import BILLING, SECOND
 
 VERIFIER = FakeTokenVerifier(
     {
-        "service": Caller("service-billing", "billing"),
+        "service": Caller("service-billing", "billing", issued_at=SECOND),
         "person": Caller("ana", "billing"),
         "stranger": Caller("service-grafana", "grafana"),
     }
@@ -21,7 +21,10 @@ VERIFIER = FakeTokenVerifier(
     "given, when, then",
     [
         pytest.param(
-            dict(apps=[an_app()], verifier=VERIFIER), Authenticate("service"), Admitted(BILLING), id="the app's service account is admitted"
+            dict(apps=[an_app()], verifier=VERIFIER),
+            Authenticate("service"),
+            Admitted(BILLING, SECOND),
+            id="the app's service account is admitted",
         ),
         pytest.param(
             dict(apps=[an_app()], verifier=VERIFIER),

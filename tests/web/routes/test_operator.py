@@ -2,12 +2,30 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.modules.apps.contract import Issued, Missing, Renewed, Switched, Unreachable
+from app.modules.apps.contract import AppId, Invalid, Issued, IssueToken, Missing, Renewed, Switched, Taken, Unreachable
 
 
-def test_an_issued_token_is_shown_with_its_expiry(client):
-    page = client(issue_token=Issued("tok", datetime(2026, 1, 2, tzinfo=UTC))).post("/registration-tokens")
-    assert page.json() == {"token": "tok", "expires_at": "2026-01-02T00:00:00Z"}
+@pytest.mark.parametrize(
+    "result, shown",
+    [
+        pytest.param(Issued("tok", datetime(2026, 1, 2, tzinfo=UTC)), '"expires_at":"2026-01-02T00:00:00Z"', id="a token and its expiry"),
+        pytest.param(Invalid("Bad name."), "Bad name.", id="a name that gets no token"),
+        pytest.param(Taken(), "That app name is already taken.", id="a name already registered gets no token"),
+        pytest.param(
+            Taken("The name is the title of the app 'reports'."), "the title of the app 'reports'", id="the reason a name is taken"
+        ),
+    ],
+)
+def test_issuing_a_token(client, result, shown):
+    assert shown in client(issue_token=result).post("/registration-tokens", json={"name": "billing"}).text
+
+
+def test_a_token_is_asked_for_one_name(client):
+    web = client(issue_token=Issued("tok", datetime(2026, 1, 2, tzinfo=UTC)))
+    web.post("/registration-tokens", json={"name": "billing"})
+    unnamed = web.post("/registration-tokens", json={})
+    web.app.state.apps.issue_token.assert_called_once_with(IssueToken(AppId("billing")))
+    assert "name" in unnamed.text
 
 
 @pytest.mark.parametrize(

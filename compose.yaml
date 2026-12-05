@@ -20,8 +20,10 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Keycloak with doorman's login theme and the require-app-member step. A realm made before them needs
+  # deploy/keycloak/members_only.py run once: the realm file is read only when the realm is first created.
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2
+    build: ./deploy/keycloak
     command: ["start-dev", "--import-realm"]
     environment:
       KC_DB: postgres
@@ -44,7 +46,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./deploy/keycloak:/opt/keycloak/data/import:ro
+      - ./deploy/keycloak/doorman-realm.json:/opt/keycloak/data/import/doorman-realm.json:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -100,6 +102,8 @@ services:
       KEYCLOAK_CLIENT_SECRET: ${DOORMAN_SERVICE_SECRET:?set it in .env}
       OPENFGA_URL: http://openfga:8080
       OPENFGA_KEY: ${OPENFGA_KEY:?set it in .env}
+      # Apps' own Alloy pushes to doorman's /logs; doorman writes to Loki, which stays unpublished.
+      LOKI_URL: http://loki:3100
       # Plain HTTP callbacks on this machine; never set on a server.
       ALLOW_LOCAL_REDIRECTS: "true"
     ports:

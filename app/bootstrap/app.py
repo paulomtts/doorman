@@ -8,8 +8,9 @@ from app.bootstrap.wiring import build
 from app.platform.clock import SystemClock
 from app.platform.sql import open_engine
 from app.platform.sql.locks import DbLocks
+from app.web.body_limit import BodyLimit
 from app.web.responses import invalid_request
-from app.web.routes import health, members, operator, registration, resources
+from app.web.routes import health, logs, members, operator, registration, resources
 
 
 def build_app(settings: Settings) -> FastAPI:
@@ -17,7 +18,10 @@ def build_app(settings: Settings) -> FastAPI:
     m0001_initial.upgrade(engine)
     web = FastAPI(title="doorman")
     web.add_exception_handler(RequestValidationError, invalid_request)
-    web.state.apps, web.state.access = build(settings, engine, SystemClock(), httpx.Client(timeout=10), DbLocks(settings.database_url))
-    for routes in (health, operator, registration, members, resources):
+    web.add_middleware(BodyLimit)
+    web.state.apps, web.state.access, web.state.logs = build(
+        settings, engine, SystemClock(), httpx.Client(timeout=10), DbLocks(settings.database_url)
+    )
+    for routes in (health, operator, registration, members, resources, logs):
         web.include_router(routes.router)
     return web

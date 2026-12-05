@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Protocol
 
 from app.modules.access.domain.catalog import Catalog
@@ -14,4 +14,18 @@ class Relations(Protocol):
     def delete(self, catalog: Catalog, grants: Iterable[Grant]) -> None: ...
     def allows(self, catalog: Catalog, user: UserId, held: Iterable[str], action: str, resource: Resource) -> bool:
         """`held` are the person's app-wide roles, which count on every item."""
+        ...
+
+    def allowed_among(
+        self, catalog: Catalog, user: UserId, held: Iterable[str], action: str, resources: Sequence[Resource]
+    ) -> frozenset[Resource]:
+        """Those of `resources` on which `allows` would say yes, asked the same way; fails whole if any one cannot be
+        answered."""
+        ...
+
+    def allowed_actions(
+        self, catalog: Catalog, user: UserId, held: Iterable[str], actions: Sequence[str], resource: Resource
+    ) -> frozenset[str]:
+        """Those of `actions` on `resource` for which `allows` would say yes, asked the same way; fails whole if any one
+        cannot be answered."""
         ...
