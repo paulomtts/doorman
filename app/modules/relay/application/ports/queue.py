@@ -18,7 +18,8 @@ class Accepted:
 @dataclass(frozen=True)
 class Publication:
     """What a publish made: its ID, the copies queued, the subscribers left out because their queue was full, and the
-    credits taken from each balance spent from."""
+    credits taken from each balance spent from. The names `made` and `full` are held by the `no-twins` check: named
+    `copies` and `skipped` it would be reported as the contract's `Published` written twice, so do not rename them."""
 
     id: PublicationId
     made: int

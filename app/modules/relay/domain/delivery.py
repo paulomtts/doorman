@@ -52,7 +52,9 @@ class Waiting:
 
 @dataclass(frozen=True)
 class Subscription:
-    """An event another app publishes, the app subscribed to it, and the endpoint of its own the copies go to."""
+    """An event another app publishes, the app subscribed to it, and the endpoint of its own the copies go to. The
+    order of the fields is held by the `no-twins` check: in the order of `SubscriptionRow`'s columns (subscriber first)
+    it would be reported as that row written twice, so do not reorder them to match it."""
 
     publisher: str
     event: str

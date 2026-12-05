@@ -61,8 +61,9 @@ class SendingService:
         issued_at: int,
     ) -> Publication:
         """One copy of the event for each app subscribed to it that the publisher still lets hear it, at an endpoint it
-        still declares; a subscriber whose queue is full is left out, and each one left out is said once, in the logs
-        of both apps. A key the publisher used in the last 24 hours gets that publish's answer before anything else is
+        still declares; a subscriber the publisher no longer lists is passed over before its app is read. A subscriber
+        whose queue is full is left out, and those left out are said once, in one call, in the logs of the publisher
+        and of each. A key the publisher used in the last 24 hours gets that publish's answer before anything else is
         read, and says nothing again. The publisher must be current and its definition must publish the event."""
         wait = DeliveryRules.check_publish(event, payload, max_wait, key)
         DeliveryRules.check_spend(spend)
@@ -78,13 +79,13 @@ class SendingService:
         copies = tuple(
             Waiting(DeliveryId(uuid.uuid4().hex), EVENT, app, held.subscriber, event, payload, now + wait)
             for held in self._subscriptions.to(app, event)
-            if DeliveryRules.endpoint(EVENT, event, publisher, self._peers.get(held.subscriber), held) is not None
+            if publisher.lets_hear(event, held.subscriber)
+            and DeliveryRules.endpoint(EVENT, event, publisher, self._peers.get(held.subscriber), held) is not None
         )
         id = PublicationId(uuid.uuid4().hex)
         publication = self._queue.publish(id, app, event, copies, key, dict(spend), now)
-        if publication.id == id:
-            for subscriber in publication.full:
-                self._outcomes.skipped(id, app, subscriber, event)
+        if publication.id == id and publication.full:
+            self._outcomes.skipped(id, app, publication.full, event)
         return publication
 
     def read(self, app: str, ids: Sequence[str]) -> tuple[DeliveryView, ...]:

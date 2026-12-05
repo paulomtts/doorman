@@ -201,19 +201,16 @@ def test_one_subscriber_s_queue_full_skips_only_it_and_says_so_once():
     published = controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH).publish(shipped())
     assert published == Published(AN_ID, 1, 1, {})
     assert [row.receiver for row in queue.rows.values() if row.sender == "shop"] == ["crm"] * 1000 + ["billing"]
-    outcomes.skipped.assert_called_once_with(published.id, "shop", "crm", "order-shipped")
+    outcomes.skipped.assert_called_once_with(published.id, "shop", ("crm",), "order-shipped")
     outcomes.record.assert_not_called()
 
 
-def test_every_subscriber_s_queue_full_queues_nothing_and_says_so_for_each():
+def test_every_subscriber_s_queue_full_queues_nothing_and_says_so_for_all_at_once():
     full = [*records(1000, sender="shop", receiver="crm"), *records(10_000, receiver="billing", start=2000)]
     queue, outcomes = FakeQueue(full), Mock(spec=Outcomes)
     published = controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH).publish(shipped())
     assert (published, len(queue.rows), queue.jobs) == (Published(AN_ID, 0, 2, {}), 11_000, {})
-    assert outcomes.skipped.call_args_list == [
-        call(published.id, "shop", "billing", "order-shipped"),
-        call(published.id, "shop", "crm", "order-shipped"),
-    ]
+    assert outcomes.skipped.call_args_list == [call(published.id, "shop", ("billing", "crm"), "order-shipped")]
 
 
 def test_the_same_key_again_after_a_skip_answers_the_first_and_says_nothing_more():
@@ -233,6 +230,19 @@ def test_a_key_another_request_published_under_first_says_nothing():
         "first", 1, 1, {}
     )
     outcomes.skipped.assert_not_called()
+
+
+def test_a_publish_with_no_skip_says_nothing():
+    outcomes = Mock(spec=Outcomes)
+    controller(peers=PEERS, outcomes=outcomes, subscribed=BOTH).publish(shipped())
+    outcomes.skipped.assert_not_called()
+
+
+def test_a_subscriber_no_longer_listed_costs_no_read_of_its_app():
+    """Only a subscriber the publisher still lets hear the event is read."""
+    publisher = a_peer(publishes={"order-shipped": ("billing",)})
+    relay = controller(peers=(publisher, BILLING), unreadable={"crm"}, subscribed=BOTH)
+    assert relay.publish(shipped()) == Published(AN_ID, 1, 0, {})
 
 
 def test_a_publish_s_repr_never_shows_its_payload():

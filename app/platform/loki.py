@@ -175,10 +175,12 @@ class Loki:
     def __init__(self, http: httpx.Client, base_url: str):
         self._http, self._url = http, f"{base_url}/loki/api/v1/push"
 
-    def push(self, streams: list[dict]) -> None:
-        """Streams in Loki's JSON form. Neither the lines nor Loki's answer is logged: Loki repeats lines in its errors."""
+    def push(self, streams: list[dict], timeout: float | None = None) -> None:
+        """Streams in Loki's JSON form, waiting at most `timeout` seconds at each step when given, else as the client
+        does. Neither the lines nor Loki's answer is logged: Loki repeats lines in its errors."""
+        wait = httpx.USE_CLIENT_DEFAULT if timeout is None else httpx.Timeout(timeout)
         try:
-            response = self._http.post(self._url, json={"streams": streams})
+            response = self._http.post(self._url, json={"streams": streams}, timeout=wait)
         except httpx.HTTPError as error:
             logger.warning("Loki did not answer a push: %s", type(error).__name__)
             raise Unavailable("Loki did not answer.") from None

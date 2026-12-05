@@ -10,7 +10,8 @@ class Outcomes(Protocol):
         payload. A line that cannot be written is lost, and the delivery is not affected."""
         ...
 
-    def skipped(self, publication: PublicationId, publisher: str, subscriber: str, event: str) -> None:
-        """Writes one line for a subscriber left out of a publish because its queue was full, for the publisher and for
-        the subscriber; never the payload. A line that cannot be written is lost, and the publish is not affected."""
+    def skipped(self, publication: PublicationId, publisher: str, subscribers: tuple[str, ...], event: str) -> None:
+        """Writes, in one short call, one line for each subscriber left out of a publish because its queue was full,
+        each for the publisher and for that subscriber; never the payload. Lines that cannot be written are lost, and
+        the publish is not affected."""
         ...

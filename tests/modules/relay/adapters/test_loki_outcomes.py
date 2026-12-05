@@ -1,6 +1,7 @@
 import json
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from app.kernel.errors import Unavailable
@@ -69,29 +70,67 @@ def test_a_line_loki_does_not_take_is_lost_and_nothing_raises(error):
     loki.push.assert_called_once()
 
 
-def test_a_skip_is_one_line_for_the_publisher_and_one_for_the_subscriber(monkeypatch):
-    loki = Mock(spec=Loki)
-    monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
-    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", "crm", "order-shipped")
-    (streams,) = loki.push.call_args.args
-    line = {
+def skip_line(subscriber, publisher="shop"):
+    return {
         "publication": "p1",
         "event": "order-shipped",
-        "publisher": "shop",
-        "subscriber": "crm",
+        "publisher": publisher,
+        "subscriber": subscriber,
         "status": "skipped",
         "reason": "queue full",
     }
+
+
+def test_skips_are_one_push_of_each_line_to_the_publisher_and_to_its_subscriber(monkeypatch):
+    loki = Mock(spec=Loki)
+    monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
+    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm", "billing"), "order-shipped")
+    loki.push.assert_called_once()
+    (streams,) = loki.push.call_args.args
+    assert loki.push.call_args.kwargs == {"timeout": 2.0}
     assert [(stream["stream"], [(at, json.loads(text)) for at, text in stream["values"]]) for stream in streams] == [
-        ({"app": "shop"}, [(str(AT), line)]),
-        ({"app": "crm"}, [(str(AT), line)]),
+        ({"app": "shop"}, [(str(AT), skip_line("crm")), (str(AT), skip_line("billing"))]),
+        ({"app": "crm"}, [(str(AT), skip_line("crm"))]),
+        ({"app": "billing"}, [(str(AT), skip_line("billing"))]),
     ]
     assert list(json.loads(streams[0]["values"][0][1])) == ["publication", "event", "publisher", "subscriber", "status", "reason"]
+
+
+def test_a_publisher_that_skipped_itself_gets_its_line_once(monkeypatch):
+    loki = Mock(spec=Loki)
+    monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
+    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("shop",), "order-shipped")
+    (streams,) = loki.push.call_args.args
+    assert [(stream["stream"], len(stream["values"])) for stream in streams] == [({"app": "shop"}, 1)]
+
+
+def test_the_skips_push_waits_at_most_2_seconds():
+    waited = []
+
+    def handle(request):
+        waited.append(request.extensions["timeout"])
+        return httpx.Response(204)
+
+    loki = Loki(httpx.Client(transport=httpx.MockTransport(handle), timeout=10), "http://loki:3100")
+    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm",), "order-shipped")
+    assert waited == [{"connect": 2, "read": 2, "write": 2, "pool": 2}]
+
+
+def test_a_final_status_s_push_keeps_the_client_s_timeout():
+    waited = []
+
+    def handle(request):
+        waited.append(request.extensions["timeout"])
+        return httpx.Response(204)
+
+    loki = Loki(httpx.Client(transport=httpx.MockTransport(handle), timeout=10), "http://loki:3100")
+    LokiOutcomes(loki).record(Record("d1", JOB, "billing", "shop", "refund", DELIVERED, 1, 204, None))
+    assert waited == [{"connect": 10, "read": 10, "write": 10, "pool": 10}]
 
 
 @pytest.mark.parametrize("error", [Unavailable("Loki did not answer."), LokiRefused("Loki answered 400.")])
 def test_a_skip_s_line_loki_does_not_take_is_lost_and_nothing_raises(error):
     loki = Mock(spec=Loki)
     loki.push.side_effect = error
-    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", "crm", "order-shipped")
+    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm",), "order-shipped")
     loki.push.assert_called_once()
