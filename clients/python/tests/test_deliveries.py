@@ -5,7 +5,7 @@ import httpx
 import pytest
 from conftest import OTHER_KEY, a_token
 
-from doorman_client import Deliveries, Delivery, Unauthenticated
+from doorman_client import Deliveries, Delivery, DeliveryStatus, DoormanError, Unauthenticated
 
 PAYLOAD = {"order": "o-17", "lines": [1, 2, 3], "secret-ish": "card ending 4242"}
 BODY = {"id": "d-1", "kind": "job", "sender": "shop", "name": "refund", "payload": PAYLOAD, "attempt": 2}
@@ -166,3 +166,96 @@ async def test_no_token_or_payload_shows_in_the_error_or_the_repr(doorman, token
     assert (token in shown, "4242" in shown, token.split(".")[1] in shown) == (False, False, False)
     delivery = await doorman.deliveries.verify(*delivered())
     assert ("4242" in repr(delivery), "4242" in str(delivery), "d-1" in repr(delivery)) == (False, False, True)
+
+
+def status_row(id: str, status: str = "pending", **changes) -> dict:
+    row = {"id": id, "kind": "job", "to": "shop", "name": "refund", "status": status, "attempts": 0, "http_status": None}
+    return row | {"publication": None} | changes
+
+
+async def test_list_walks_every_page(doorman, server):
+    server.on(
+        "GET",
+        "/deliveries",
+        [
+            httpx.Response(200, json={"deliveries": [status_row("d1"), status_row("d2")], "next": "d2"}),
+            httpx.Response(200, json={"deliveries": [], "next": "d3"}),
+            httpx.Response(200, json={"deliveries": [status_row("d4", "failed", attempts=6, http_status=500)], "next": None}),
+        ],
+    )
+    found = [delivery async for delivery in doorman.deliveries.list(status="failed", publication="p1")]
+    assert found == [
+        DeliveryStatus("d1", "job", "shop", "refund", "pending", 0, None, None),
+        DeliveryStatus("d2", "job", "shop", "refund", "pending", 0, None, None),
+        DeliveryStatus("d4", "job", "shop", "refund", "failed", 6, 500, None),
+    ]
+    assert [request.query for request in server.to_doorman()] == [
+        "status=failed&publication=p1",
+        "status=failed&publication=p1&after=d2",
+        "status=failed&publication=p1&after=d3",
+    ]
+
+
+async def test_a_listing_that_gives_the_same_page_twice_stops(doorman, server):
+    server.on("GET", "/deliveries", httpx.Response(200, json={"deliveries": [status_row("d1")], "next": "d1"}))
+    with pytest.raises(DoormanError):
+        [delivery async for delivery in doorman.deliveries.list()]
+    assert len(server.to_doorman()) == 2
+
+
+async def test_one_id_answers_one_delivery_and_a_list_answers_each_in_order(doorman, server):
+    event = status_row("d2", "delivered", kind="event", attempts=1, http_status=204, publication="p1")
+    server.on("GET", "/deliveries/d1", httpx.Response(200, json=status_row("d1")))
+    server.on("POST", "/deliveries/read", httpx.Response(200, json={"deliveries": [event, status_row("d1")]}))
+    assert await doorman.deliveries.get("d1") == DeliveryStatus("d1", "job", "shop", "refund", "pending", 0, None, None)
+    assert await doorman.deliveries.get(("d2", "d1", "d2")) == [
+        DeliveryStatus("d2", "event", "shop", "refund", "delivered", 1, 204, "p1"),
+        DeliveryStatus("d1", "job", "shop", "refund", "pending", 0, None, None),
+    ]
+    assert server.to_doorman()[-1].json == {"ids": ["d2", "d1"]}
+
+
+async def test_a_delivery_that_is_not_the_apps_is_a_404(doorman, server):
+    server.on("GET", "/deliveries/d9", httpx.Response(404, json={"detail": "No such delivery."}))
+    with pytest.raises(DoormanError) as missing:
+        await doorman.deliveries.get("d9")
+    assert (missing.value.status, missing.value.detail) == (404, "No such delivery.")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"deliveries": [status_row("d2")]}, id="another delivery"),
+        pytest.param({"deliveries": []}, id="none"),
+        pytest.param({"deliveries": [status_row("d1", attempts="1")]}, id="a count that is not a number"),
+        pytest.param({"deliveries": [{"id": "d1"}]}, id="fields missing"),
+        pytest.param({"deliveries": "d1"}, id="not a list"),
+    ],
+)
+async def test_an_answer_that_is_not_the_deliveries_named_is_an_error(doorman, server, answer):
+    server.on("POST", "/deliveries/read", httpx.Response(200, json=answer))
+    with pytest.raises(DoormanError):
+        await doorman.deliveries.get(["d1"])
+
+
+async def test_cancel_answers_the_ids_cancelled(doorman, server):
+    server.on("POST", "/deliveries/cancel", [httpx.Response(200, json={"cancelled": ["d1"]}), httpx.Response(200, json={"cancelled": []})])
+    assert await doorman.deliveries.cancel("d1") == ["d1"]
+    assert await doorman.deliveries.cancel(["d1", "d2"]) == []
+    assert [request.json for request in server.to_doorman()] == [{"ids": ["d1"]}, {"ids": ["d1", "d2"]}]
+
+
+@pytest.mark.parametrize(
+    "call, words",
+    [
+        pytest.param(lambda d: d.deliveries.get("a/b"), "one path segment", id="an ID with a slash"),
+        pytest.param(lambda d: d.deliveries.get([]), "Name 1 to 100", id="no IDs"),
+        pytest.param(lambda d: d.deliveries.get([f"d{i}" for i in range(101)]), "Name 1 to 100", id="more than a hundred"),
+        pytest.param(lambda d: d.deliveries.cancel(["d1", 7]), "ID as text", id="an ID that is not text"),
+        pytest.param(lambda d: d.deliveries.cancel(b"d1"), "ID as text", id="IDs as bytes"),
+    ],
+)
+async def test_ids_doorman_would_refuse_are_not_sent(doorman, server, call, words):
+    with pytest.raises(ValueError, match=words):
+        await call(doorman)
+    assert server.to_doorman() == []

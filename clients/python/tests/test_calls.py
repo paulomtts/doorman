@@ -8,10 +8,34 @@ import pytest
 from conftest import DEFINITION, DOORMAN, OTHER_USER, REALM, USER, a_token
 
 import doorman_client
-from doorman_client import MINUTE, Balance, Definition, Doorman, Grant, Member, Principal, RegistrationToken, Steady, Take
+from doorman_client import (
+    MINUTE,
+    Balance,
+    Definition,
+    DeliveryStatus,
+    Doorman,
+    Grant,
+    Member,
+    Principal,
+    RegistrationToken,
+    Sent,
+    Steady,
+    Take,
+)
 from doorman_client.routes import ROUTES
 
 PRINCIPAL = Principal(USER, frozenset({"member"}), {})
+DELIVERY = {
+    "id": "d1",
+    "kind": "job",
+    "to": "shop",
+    "name": "print-label",
+    "status": "delivered",
+    "attempts": 1,
+    "http_status": 204,
+    "publication": None,
+}
+STATUS = DeliveryStatus("d1", "job", "shop", "print-label", "delivered", 1, 204, None)
 BALANCE = {"name": "api", "amount": 44, "capacity": 100, "refill": {"mode": "steady", "amount": 10, "per": 60}}
 DEFINED = {
     "name": "billing",
@@ -287,6 +311,51 @@ APP_CALLS = [
         httpx.Response(204),
         None,
         id="delete balances",
+    ),
+    pytest.param(
+        lambda d: d.jobs.send("shop", "print-label", {"order": 7}, max_wait=3600, spend="labels:acme", key="order-7"),
+        ("POST", "/jobs"),
+        "/jobs",
+        {"to": "shop", "name": "print-label", "payload": {"order": 7}, "max_wait": 3600, "spend": {"labels:acme": 1}, "key": "order-7"},
+        httpx.Response(200, json={"ids": {"shop": "d1"}, "charged": {"labels:acme": 1}}),
+        Sent("d1", {"labels:acme": 1}),
+        id="send a job",
+    ),
+    pytest.param(
+        lambda d: d.deliveries.get("d1"),
+        ("GET", "/deliveries/{id}"),
+        "/deliveries/d1",
+        None,
+        httpx.Response(200, json=DELIVERY),
+        STATUS,
+        id="read a delivery",
+    ),
+    pytest.param(
+        lambda d: d.deliveries.get(["d1"]),
+        ("POST", "/deliveries/read"),
+        "/deliveries/read",
+        {"ids": ["d1"]},
+        httpx.Response(200, json={"deliveries": [DELIVERY]}),
+        [STATUS],
+        id="read deliveries",
+    ),
+    pytest.param(
+        lambda d: collect(d.deliveries.list(status="delivered")),
+        ("GET", "/deliveries"),
+        "/deliveries",
+        None,
+        httpx.Response(200, json={"deliveries": [DELIVERY], "next": None}),
+        [STATUS],
+        id="list deliveries",
+    ),
+    pytest.param(
+        lambda d: d.deliveries.cancel(["d1", "d2", "d1"]),
+        ("POST", "/deliveries/cancel"),
+        "/deliveries/cancel",
+        {"ids": ["d1", "d2"]},
+        httpx.Response(200, json={"cancelled": ["d2"]}),
+        ["d2"],
+        id="cancel deliveries",
     ),
 ]
 

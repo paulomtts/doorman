@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from app.modules.relay.domain.errors import DeliveriesInvalid, PayloadTooLarge, SendInvalid
 from app.modules.relay.domain.peer import Peer
+from app.modules.relay.domain.published import MOST_TARGETS
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 PENDING, DELIVERING, DELIVERED, FAILED, EXPIRED, CANCELLED = "pending", "delivering", "delivered", "failed", "expired", "cancelled"
@@ -13,8 +14,8 @@ STATUSES = (PENDING, DELIVERING, DELIVERED, FAILED, EXPIRED, CANCELLED)
 JOB, EVENT = "job", "event"
 MOST_ATTEMPTS, RETRY_WAITS, LEASE = 6, (10, 60, 300, 1800, 7200), 60
 """Attempts a delivery gets; the seconds waited after each failed one but the last; how long one attempt holds it."""
-LONGEST_WAIT, MOST_PAYLOAD, LONGEST_KEY, MOST_TARGETS = 604_800, 64 * 1024, 100, 100
-"""Seconds a delivery may wait; bytes of an encoded payload; characters of a key; apps one send names."""
+LONGEST_WAIT, MOST_PAYLOAD, LONGEST_KEY = 604_800, 64 * 1024, 100
+"""Seconds a delivery may wait; bytes of an encoded payload; characters of a key."""
 MOST_FROM_ONE, MOST_WAITING, MOST_IN_FLIGHT, MOST_A_PAGE = 1000, 10_000, 4, 100
 """Pending for one receiver from one sender, and in all; attempts in flight to one receiver; deliveries listed a page."""
 RECEIVERS_A_ROUND = 100

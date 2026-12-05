@@ -8,7 +8,7 @@ class DoormanError(Exception):
         status: The HTTP status that came back, or `None` when nothing came back (no connection, a timeout, a setting
             missing on this side).
         detail: What was refused, in doorman's words. It never holds a secret, a password or a token.
-        retry_after: For `429` and `503`, the seconds doorman asked to wait before trying again, when it said.
+        retry_after: For `402`, `429` and `503`, the seconds doorman asked to wait before trying again, when it said.
     """
 
     def __init__(self, status: int | None, detail: str, retry_after: float | None = None):

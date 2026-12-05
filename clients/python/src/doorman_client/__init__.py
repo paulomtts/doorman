@@ -12,9 +12,10 @@ from doorman_client.client import Doorman
 from doorman_client.credits import DAILY, DAY, HOUR, MINUTE, MONTHLY, WEEK, WEEKLY, Balance, Credits, Never, Reset, Steady, Take
 from doorman_client.definition import Accept, Branding, Definition, Endpoint, Registration, RegistrationToken
 from doorman_client.definitions import Definitions
-from doorman_client.deliveries import Deliveries, Delivery
+from doorman_client.deliveries import Deliveries, Delivery, DeliveryStatus
 from doorman_client.errors import DoormanError, NoAccess, NotAllowed, Unauthenticated
 from doorman_client.items import Grant, Items, Permissions
+from doorman_client.jobs import Jobs, Sent, Spend
 from doorman_client.logs import JsonFormatter, LogLine
 from doorman_client.members import Member, Members
 from doorman_client.operator import Operator
@@ -39,11 +40,13 @@ __all__ = [
     "Definitions",
     "Deliveries",
     "Delivery",
+    "DeliveryStatus",
     "Doorman",
     "DoormanError",
     "Endpoint",
     "Grant",
     "Items",
+    "Jobs",
     "JsonFormatter",
     "LogLine",
     "Logs",
@@ -60,7 +63,9 @@ __all__ = [
     "Registration",
     "RegistrationToken",
     "Reset",
+    "Sent",
     "Sessions",
+    "Spend",
     "Steady",
     "Store",
     "Take",

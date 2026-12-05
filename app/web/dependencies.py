@@ -17,6 +17,7 @@ from app.modules.apps.contract import (
 )
 from app.modules.credits.application.controller import CreditsController
 from app.modules.logs.application.controller import LogsController
+from app.modules.relay.application.controller import RelayController
 
 PER_ADDRESS = 1200
 PER_APP = 600
@@ -43,6 +44,10 @@ def logs_controller(request: Request) -> LogsController:
 
 def credits_controller(request: Request) -> CreditsController:
     return request.app.state.credits
+
+
+def relay_controller(request: Request) -> RelayController:
+    return request.app.state.relay
 
 
 def token_of(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
@@ -106,6 +111,12 @@ def crediting_app(request: Request, token: str = Depends(token_of), apps: AppsCo
     """Credit calls are counted apart from every other call, with limits ten times as high: an app may check a balance
     before each action it takes."""
     return _admit(apps, token, address_of(request), "credits-", CREDITS_PER_ADDRESS, CREDITS_PER_APP)
+
+
+def sending_app(request: Request, token: str = Depends(token_of), apps: AppsController = Depends(apps_controller)) -> Admitted:
+    """Sends are counted apart from every other call, so a flood of jobs cannot block checks or changes; each target of
+    a send is counted again once it is known (`per_entry`)."""
+    return _admit(apps, token, address_of(request), "send-")
 
 
 def _admit(apps: AppsController, token: str, address: str, kind: str, per_address: int = PER_ADDRESS, per_app: int = PER_APP) -> Admitted:

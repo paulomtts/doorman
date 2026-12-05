@@ -13,7 +13,7 @@ from pathlib import Path
 from fastapi.routing import APIRoute
 
 import app.web.routes
-from app.web.routes import credits, health, logs, members, operator, registration, resources
+from app.web.routes import credits, health, logs, members, operator, registration, relay, resources
 
 ROUTERS = {
     "credits": credits,
@@ -22,6 +22,7 @@ ROUTERS = {
     "members": members,
     "operator": operator,
     "registration": registration,
+    "relay": relay,
     "resources": resources,
 }
 

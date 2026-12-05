@@ -13,6 +13,7 @@ from doorman_client.definitions import Definitions
 from doorman_client.deliveries import Deliveries
 from doorman_client.errors import DoormanError, NotAllowed, Unauthenticated
 from doorman_client.items import Items, permissions_asked
+from doorman_client.jobs import Jobs
 from doorman_client.keys import Keys
 from doorman_client.members import Members
 from doorman_client.paths import item_type
@@ -107,8 +108,11 @@ class Doorman:
         """Log lines sent from code: `Logs`."""
         self.credits = Credits(calls)
         """Named balances of credits, taken, given back and charged: `Credits`."""
-        self.deliveries = Deliveries(self._keys)
-        """Jobs and events doorman delivers to this app, checked as they arrive: `Deliveries`."""
+        self.jobs = Jobs(calls)
+        """Jobs sent to other apps: `Jobs`."""
+        self.deliveries = Deliveries(self._keys, calls)
+        """Jobs and events doorman delivers to this app, checked as they arrive, and what became of those it sent:
+        `Deliveries`."""
         redirects, home = (definition.redirect_uris, definition.home_url) if definition else ((), None)
         store = MemoryStore() if store is None else store
         redirect = settings.get("DOORMAN_REDIRECT_URI", redirect_uri)

@@ -14,6 +14,8 @@ listed in [HTTP API](http-api.md) and at <http://localhost:8000/docs>.
 | `doorman.members` | `invite`, `add_role`, `remove_role`, `remove`, `list` |
 | `doorman.definition` | `read`, `update`, `matches`: [the definition](../guide/definition.md) |
 | `doorman.credits` | `create`, `take`, `give`, `charge`, `read`, `list`, `delete`: named balances of credits |
+| `doorman.jobs` | `send`: a job to one app or several, delivered to each by doorman |
+| `doorman.deliveries` | `get`, `list`, `cancel` for the deliveries the app sent; `verify` for one doorman delivers to it |
 | `doorman.logs.send(lines)` | Log lines from code; `JsonFormatter` formats `logging` as JSON |
 | `doorman.health()` | Whether doorman is up; never raises |
 | `Operator(...)` | `issue_token`, `disable`, `enable`, `renew_secret`: [for operators](../operators.md) |
@@ -31,7 +33,7 @@ allowed = asyncio.run(doorman.items.can(user_id, "note:read", note_id))
 ## Errors
 
 Every refusal is a `DoormanError` with `status` (`None` when nothing came back), `detail` (doorman's reason) and, for
-429 and 503, `retry_after`. Its named cases are `Unauthenticated` (401), `NoAccess` (403, not a member) and
+402, 429 and 503, `retry_after`. Its named cases are `Unauthenticated` (401), `NoAccess` (403, not a member) and
 `NotAllowed` (403, not allowed this). Show a `status` of `None` as 503, never as a refusal. No error, `repr` or log line
 holds a secret, a password or a token.
 
@@ -53,10 +55,12 @@ doorman answers 429, with `retry_after`, past these, per app:
 | `members.list`, `items.grants` | 10 a minute |
 | Invitations | 200 a day; one address 3 a minute and 10 a day |
 | Credits (each name of a call counts; a `list` counts once) | 6,000 a minute, 12,000 from one address; at most 100 a call |
+| Sends (each app a job is sent to counts) | 600 a minute, 1,200 from one address; at most 100 apps a call |
 | Log pushes | 300 a minute, 60 MiB of lines a minute |
 | Registrations | 10 a minute from one address |
 
-A request body over 256 KiB is refused with 413 (2 MiB for logs).
+A request body over 256 KiB is refused with 413 (2 MiB for logs). A job's payload is at most 64 KiB once encoded as
+compact UTF-8 JSON: over it, 413.
 
 ## Reference
 
@@ -97,6 +101,16 @@ A request body over 256 KiB is refused with 413 (2 MiB for logs).
 ::: doorman_client.Steady
 
 ::: doorman_client.Reset
+
+::: doorman_client.Jobs
+
+::: doorman_client.Sent
+
+::: doorman_client.Deliveries
+
+::: doorman_client.DeliveryStatus
+
+::: doorman_client.Delivery
 
 ::: doorman_client.Operator
 
