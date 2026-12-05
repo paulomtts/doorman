@@ -213,3 +213,16 @@ def test_a_realm_without_the_callbacks_client_is_unavailable():
     admin = Mock(request=Mock(side_effect=request))
     with pytest.raises(Unavailable):
         KeycloakIdentity(admin).add_callback_scope("billing")
+    assert sent(admin, "POST", "/client-scopes") == []
+
+
+def test_a_scope_is_still_deleted_when_the_callbacks_client_is_missing():
+    def request(method, path, **options):
+        if (method, path) == ("GET", "/client-scopes"):
+            return response(body=[{"id": "id-callback-billing", "name": "callback-billing"}])
+        return response(body=[])
+
+    admin = Mock(request=Mock(side_effect=request))
+    KeycloakIdentity(admin).remove_callback_scope("billing")
+    deleted = [call.args[1] for call in admin.request.call_args_list if call.args[0] == "DELETE"]
+    assert deleted == ["/client-scopes/id-callback-billing"]

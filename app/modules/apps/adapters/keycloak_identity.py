@@ -99,7 +99,10 @@ class KeycloakIdentity:
         """The optional client scope `callback-<name>` of `doorman-callbacks`, whose one mapper makes the app the token's
         audience; no other client has it, so no other may ask for it. A scope of that name is left only by a failed
         registration whose clean-up failed too, and the name is held by this app's new client now: it is made again,
-        so its mapper is this one."""
+        so its mapper is this one. The client is found first, so a realm without it gets no scope."""
+        callbacks = self._callbacks()
+        if callbacks is None:
+            raise Unavailable(f"The realm has no '{CALLBACKS}' client.")
         body = {
             "name": CALLBACK_SCOPE + name,
             "protocol": "openid-connect",
@@ -111,21 +114,22 @@ class KeycloakIdentity:
             self.remove_callback_scope(name)
             response = self._admin.request("POST", "/client-scopes", json=body)
         scope = response.headers["Location"].rsplit("/", 1)[-1]
-        self._admin.request("PUT", f"/clients/{self._callbacks()}/optional-client-scopes/{scope}")
+        self._admin.request("PUT", f"/clients/{callbacks}/optional-client-scopes/{scope}")
 
     def remove_callback_scope(self, name: str) -> None:
-        """Unlinked from `doorman-callbacks`, then deleted. Keycloak lists client scopes only all at once, so it is
-        found by name in that list."""
+        """Unlinked from `doorman-callbacks` when the realm has that client, then deleted either way. Keycloak lists
+        client scopes only all at once, so it is found by name in that list."""
         found = [scope["id"] for scope in self._admin.request("GET", "/client-scopes").json() if scope.get("name") == CALLBACK_SCOPE + name]
+        callbacks = self._callbacks() if found else None
         for scope in found:
-            self._admin.request("DELETE", f"/clients/{self._callbacks()}/optional-client-scopes/{scope}", accept=(404,))
+            if callbacks is not None:
+                self._admin.request("DELETE", f"/clients/{callbacks}/optional-client-scopes/{scope}", accept=(404,))
             self._admin.request("DELETE", f"/client-scopes/{scope}", accept=(404,))
 
-    def _callbacks(self) -> str:
+    def _callbacks(self) -> str | None:
+        """The ID of the `doorman-callbacks` client, or `None` when the realm has none."""
         clients = self._admin.request("GET", "/clients", params={"clientId": CALLBACKS}).json()
-        if not clients:
-            raise Unavailable(f"The realm has no '{CALLBACKS}' client.")
-        return clients[0]["id"]
+        return clients[0]["id"] if clients else None
 
     def _change(self, client_uuid: str, **changes: object) -> None:
         client = self._admin.request("GET", f"/clients/{client_uuid}").json()
