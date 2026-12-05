@@ -1,6 +1,6 @@
 import pytest
 from sqlalchemy import event, text
-from sqlmodel import SQLModel, select
+from sqlmodel import SQLModel, delete, select
 
 from app.kernel.errors import Unavailable
 from app.kernel.refill import Refill
@@ -231,16 +231,8 @@ def test_a_transaction_bounds_its_lock_waits_on_postgres_only(monkeypatch, diale
     assert ("SET LOCAL lock_timeout = '5s'" in sent, sent[-1]) == (bounded, "SELECT 2")
 
 
-@pytest.mark.parametrize(
-    "names, steps",
-    [
-        (("a", "c"), [("select", False), "advisory lock", ("select", True)]),
-        (("a",), [("select", False), ("select", True)]),
-    ],
-    ids=["a new name: the advisory lock, then the rows", "no new name: the rows only"],
-)
-def test_create_locks_the_app_before_any_row(monkeypatch, names, steps):
-    balances = balances_of("a")
+def spied(monkeypatch):
+    """The steps a call takes: each select of rows (with whether it locks them), the advisory lock, each delete."""
     taken = []
     rows = DbBalances._rows
 
@@ -248,7 +240,40 @@ def test_create_locks_the_app_before_any_row(monkeypatch, names, steps):
         taken.append(("select", lock))
         return rows(self, session, app, wanted, lock)
 
+    def record_deletes(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("DELETE"):
+            taken.append("delete")
+
     monkeypatch.setattr(DbBalances, "_rows", select_rows)
     monkeypatch.setattr(db_balances, "xact_lock", lambda session, key: taken.append("advisory lock"))
+    return taken, record_deletes
+
+
+@pytest.mark.parametrize("names", [("a", "c"), ("a",)], ids=["a new name", "no new name"])
+def test_create_locks_the_app_before_any_row(monkeypatch, names):
+    balances = balances_of("a")
+    taken, _ = spied(monkeypatch)
     balances.create("billing", names, 10, Refill(), None, T)
-    assert taken == steps
+    assert taken == ["advisory lock", ("select", True)]
+
+
+def test_a_delete_locks_its_rows_in_name_order_before_deleting(monkeypatch):
+    balances = balances_of("a", "b")
+    taken, record_deletes = spied(monkeypatch)
+    event.listen(balances._engine, "before_cursor_execute", record_deletes)
+    balances.delete("billing", ("b", "a"))
+    assert (taken, balances.page("billing", "", None, T)) == ([("select", True), "delete"], ())
+
+
+def test_a_balance_deleted_while_create_waits_for_the_app_is_made_anew(monkeypatch):
+    """Another request deletes `a` and commits while this create waits for the app's lock: the create reads the rows
+    only once it holds the lock, so it makes `a` anew within the ceiling instead of inserting a name twice."""
+    monkeypatch.setattr(db_balances, "MOST_BALANCES", 1)
+    balances = balances_of("a", start=3)
+
+    def deleted_meanwhile(session, key):
+        session.exec(delete(BalanceRow).where(BalanceRow.app == "billing", BalanceRow.name == "a"))
+
+    monkeypatch.setattr(db_balances, "xact_lock", deleted_meanwhile)
+    balances.create("billing", ("a",), 10, Refill(), None, T)
+    assert row(balances, "a").amount == 10

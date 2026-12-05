@@ -25,8 +25,7 @@ class DbBalances:
     def create(self, app: str, names: tuple[str, ...], capacity: int, refill: Refill, start: int | None, now: int) -> None:
         names = tuple(dict.fromkeys(names))
         with transaction(self._engine) as session:
-            if not set(names) <= set(self._rows(session, app, names, lock=False)):
-                xact_lock(session, f"balances:{app}")
+            xact_lock(session, f"balances:{app}")
             rows = self._rows(session, app, names)
             if any(name not in rows for name in names):
                 held = session.exec(select(func.count()).select_from(BalanceRow).where(col(BalanceRow.app) == app)).one()
@@ -81,11 +80,12 @@ class DbBalances:
 
     def delete(self, app: str, names: tuple[str, ...]) -> None:
         with transaction(self._engine) as session:
+            self._rows(session, app, names)
             session.exec(delete(BalanceRow).where(col(BalanceRow.app) == app, col(BalanceRow.name).in_(names)))
 
     def _rows(self, session: Session, app: str, names: tuple[str, ...], lock: bool = True) -> dict[str, BalanceRow]:
-        """The app's rows named, locked in name order unless only read. A create takes the app's advisory lock before
-        any row lock, so every lock is taken in one order: the app, then rows by name."""
+        """The app's rows named, locked in name order unless only read. Every writer takes its locks in one order: a
+        create the app's advisory lock before any row, then each writer (create, move, delete) its rows by name."""
         statement = select(BalanceRow).where(col(BalanceRow.app) == app, col(BalanceRow.name).in_(names)).order_by(col(BalanceRow.name))
         found = session.exec(statement.with_for_update() if lock else statement).all()
         return {row.name: row for row in found}
