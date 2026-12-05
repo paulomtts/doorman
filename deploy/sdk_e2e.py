@@ -22,6 +22,8 @@ from pathlib import Path
 
 import httpx
 from doorman_client import (
+    DAY,
+    Balance,
     Definition,
     Doorman,
     DoormanError,
@@ -29,6 +31,9 @@ from doorman_client import (
     LogLine,
     NotAllowed,
     Operator,
+    Reset,
+    Steady,
+    Take,
     Unauthenticated,
 )
 from doorman_client.settings import read_env_file
@@ -220,6 +225,7 @@ async def sdk_calls(
         expect("remove_role and remove", (sorted(members[ana].roles), bo in members), (["member", "viewer"], False))
 
         await list_calls(doorman, operator, definition, name, person, user, run)
+        await credit_calls(doorman, run)
 
         marker = f"sdk-line-{run}"
         await doorman.logs.send([marker, LogLine(f"{marker} dated", datetime.now(UTC))], service="sdk")
@@ -367,6 +373,26 @@ async def isolation(doorman: Doorman, operator: Operator, definition: Definition
         await other.items.register("invoice", ["10", "11"])
         await other.items.delete("invoice", ["10", "11"])
         expect("its own items of the same IDs come and go apart", await doorman.items.can(ana, "invoice:edit", "10"), True)
+
+
+async def credit_calls(doorman: Doorman, run: str) -> None:
+    """Every `Credits` method, once, against the stack."""
+    credits, api, jobs = doorman.credits, f"sdk:{run}:api", f"sdk:{run}:jobs"
+    await credits.create([api, jobs], capacity=100, refill=Steady(10, per=DAY), start=10)
+    expect("credits.create, read back", await credits.read(api), Balance(api, 10, 100, Steady(10, per=DAY)))
+    expect("credits.take", await credits.take({api: 4, jobs: 1}, key=f"sdk-{run}"), Take(True, {api: 6, jobs: 9}, None))
+    await credits.give(api, 3)
+    expect("credits.give", (await credits.read(api)).amount, 9)
+    await credits.charge([api, jobs], 20)
+    expect("credits.charge goes below zero", [balance.amount for balance in await credits.read([api, jobs])], [-11, -11])
+    await credits.create(jobs, capacity=5, refill=Reset("weekly"))
+    expect(
+        "credits.list",
+        [(b.name, b.refill) for b in await credits.list(prefix=f"sdk:{run}:")],
+        [(api, Steady(10, per=DAY)), (jobs, Reset("weekly"))],
+    )
+    await credits.delete([api, jobs])
+    expect("credits.delete", (await credits.list(prefix=f"sdk:{run}:"), await refused(credits.read(api))), ([], 404))
 
 
 async def refused_type(call: object) -> type | None:

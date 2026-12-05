@@ -7,6 +7,7 @@ from types import TracebackType
 
 import httpx
 
+from doorman_client.credits import Credits
 from doorman_client.definition import Definition, Registration
 from doorman_client.definitions import Definitions
 from doorman_client.errors import DoormanError, NotAllowed, Unauthenticated
@@ -103,6 +104,8 @@ class Doorman:
         """The definition doorman holds: `Definitions`."""
         self.logs = Logs(calls)
         """Log lines sent from code: `Logs`."""
+        self.credits = Credits(calls)
+        """Named balances of credits, taken, given back and charged: `Credits`."""
         redirects, home = (definition.redirect_uris, definition.home_url) if definition else ((), None)
         store = MemoryStore() if store is None else store
         redirect = settings.get("DOORMAN_REDIRECT_URI", redirect_uri)

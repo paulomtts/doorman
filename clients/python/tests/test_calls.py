@@ -8,10 +8,11 @@ import pytest
 from conftest import DEFINITION, DOORMAN, OTHER_USER, REALM, USER, a_token
 
 import doorman_client
-from doorman_client import Definition, Doorman, Grant, Member, Principal, RegistrationToken
+from doorman_client import MINUTE, Balance, Definition, Doorman, Grant, Member, Principal, RegistrationToken, Steady, Take
 from doorman_client.routes import ROUTES
 
 PRINCIPAL = Principal(USER, frozenset({"member"}), {})
+BALANCE = {"name": "api", "amount": 44, "capacity": 100, "refill": {"mode": "steady", "amount": 10, "per": 60}}
 DEFINED = {
     "name": "billing",
     "redirect_uris": ["https://billing.example.com/callback"],
@@ -224,6 +225,69 @@ APP_CALLS = [
         id="list members",
     ),
     pytest.param(lambda d: d.logs.send(["paid"]), ("POST", "/logs"), "/logs", ..., httpx.Response(204), None, id="send log lines"),
+    pytest.param(
+        lambda d: d.credits.create(["api", "jobs"], capacity=100, refill=Steady(10, per=MINUTE), start=0),
+        ("PUT", "/credits"),
+        "/credits",
+        {"names": ["api", "jobs"], "capacity": 100, "refill": {"mode": "steady", "amount": 10, "per": 60}, "start": 0},
+        httpx.Response(204),
+        None,
+        id="create balances",
+    ),
+    pytest.param(
+        lambda d: d.credits.take("api", 3, key="request-1"),
+        ("POST", "/credits/take"),
+        "/credits/take",
+        {"amounts": {"api": 3}, "key": "request-1"},
+        httpx.Response(200, json={"ok": True, "left": {"api": 47}, "retry_after": None}),
+        Take(True, 47, None),
+        id="take credits",
+    ),
+    pytest.param(
+        lambda d: d.credits.give({"api": 2, "jobs": 1}),
+        ("POST", "/credits/give"),
+        "/credits/give",
+        {"amounts": {"api": 2, "jobs": 1}},
+        httpx.Response(200, json={"left": {"api": 49, "jobs": 100}}),
+        None,
+        id="give credits",
+    ),
+    pytest.param(
+        lambda d: d.credits.charge(["api", "jobs"], 5, key="job-9"),
+        ("POST", "/credits/charge"),
+        "/credits/charge",
+        {"amounts": {"api": 5, "jobs": 5}, "key": "job-9"},
+        httpx.Response(200, json={"left": {"api": 44, "jobs": 95}}),
+        None,
+        id="charge credits",
+    ),
+    pytest.param(
+        lambda d: d.credits.read(["api"]),
+        ("POST", "/credits/read"),
+        "/credits/read",
+        {"names": ["api"]},
+        httpx.Response(200, json={"balances": [BALANCE]}),
+        [Balance("api", 44, 100, Steady(10, per=MINUTE))],
+        id="read balances",
+    ),
+    pytest.param(
+        lambda d: d.credits.list(prefix="a"),
+        ("GET", "/credits"),
+        "/credits",
+        None,
+        httpx.Response(200, json={"balances": [BALANCE], "next": None}),
+        [Balance("api", 44, 100, Steady(10, per=MINUTE))],
+        id="list balances",
+    ),
+    pytest.param(
+        lambda d: d.credits.delete(["api", "jobs", "api"]),
+        ("POST", "/credits/delete"),
+        "/credits/delete",
+        {"names": ["api", "jobs"]},
+        httpx.Response(204),
+        None,
+        id="delete balances",
+    ),
 ]
 
 OPERATOR_CALLS = [

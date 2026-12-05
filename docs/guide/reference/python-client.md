@@ -13,6 +13,7 @@ listed in [HTTP API](http-api.md) and at <http://localhost:8000/docs>.
 | `doorman.items` | `register`, `delete`, `grant`, `revoke`, `can`, `visible_to`, `grants`: [items](../guide/permissions.md) |
 | `doorman.members` | `invite`, `add_role`, `remove_role`, `remove`, `list` |
 | `doorman.definition` | `read`, `update`, `matches`: [the definition](../guide/definition.md) |
+| `doorman.credits` | `create`, `take`, `give`, `charge`, `read`, `list`, `delete`: named balances of credits |
 | `doorman.logs.send(lines)` | Log lines from code; `JsonFormatter` formats `logging` as JSON |
 | `doorman.health()` | Whether doorman is up; never raises |
 | `Operator(...)` | `issue_token`, `disable`, `enable`, `renew_secret`: [for operators](../operators.md) |
@@ -51,6 +52,7 @@ doorman answers 429, with `retry_after`, past these, per app:
 | Changes (each entry of a list counts) | 600 a minute, at most 100 a call |
 | `members.list`, `items.grants` | 10 a minute |
 | Invitations | 200 a day; one address 3 a minute and 10 a day |
+| Credits (each name of a call counts; a `list` counts once) | 6,000 a minute, 12,000 from one address; at most 100 a call |
 | Log pushes | 300 a minute, 60 MiB of lines a minute |
 | Registrations | 10 a minute from one address |
 
@@ -79,6 +81,18 @@ A request body over 256 KiB is refused with 413 (2 MiB for logs).
 ::: doorman_client.Definitions
 
 ::: doorman_client.Logs
+
+::: doorman_client.Credits
+
+::: doorman_client.Balance
+
+::: doorman_client.Take
+
+::: doorman_client.Never
+
+::: doorman_client.Steady
+
+::: doorman_client.Reset
 
 ::: doorman_client.Operator
 

@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
-from doorman_client import Doorman, NoAccess, Unauthenticated
+from doorman_client import Doorman, DoormanError, Never, NoAccess, Take, Unauthenticated
 
 KEYCLOAK = "http://localhost:8080"
 REALM = f"{KEYCLOAK}/realms/doorman"
@@ -138,6 +138,76 @@ class App:
 
     def client(self) -> Doorman:
         return Doorman(client_id=self.name, client_secret=self.secret, doorman_url=DOORMAN, realm_url=REALM, env_file=None)
+
+
+async def status_of(call: object) -> object:
+    """What a call answers, or the status of the `DoormanError` it raises."""
+    try:
+        return await call
+    except DoormanError as error:
+        return error.status
+
+
+async def credits_hold(app: App, other: App, run: str) -> None:
+    """On the real database: balances hold under calls at once, keep their amount across settings, and are each app's own."""
+    credits, name = app.client().credits, f"e2e:{run}"
+    await credits.create(name, capacity=50, refill=Never())
+    takes = await asyncio.gather(*(status_of(credits.take(name)) for _ in range(200)))
+    went = [(taken.ok, taken.left) if isinstance(taken, Take) else taken for taken in takes]
+    expect(
+        "200 takes at once from 50 credits: exactly 50 go through", sum(1 for one in went if isinstance(one, tuple) and one[0] is True), 50
+    )
+    expect("and every other is short, not an error", went.count((False, 0)), 150)
+    expect("the balance reads 0", (await credits.read(name)).amount, 0)
+
+    charged = f"{name}:charged"
+    await credits.create(charged, capacity=10)
+    await asyncio.gather(*(credits.charge(charged, 3) for _ in range(20)))
+    expect("20 charges of 3 at once on 10 leave -50", (await credits.read(charged)).amount, -50)
+    expect("and a take below zero is not ok", (await credits.take(charged)).ok, False)
+
+    settings = f"{name}:settings"
+    await credits.create(settings, capacity=10)
+    await credits.take(settings, 2)
+    await credits.create(settings, capacity=10)
+    expect("creating again with the same settings leaves the amount", (await credits.read(settings)).amount, 8)
+    await credits.create(settings, capacity=5)
+    expect("a smaller capacity lowers the amount to it", (await credits.read(settings)).amount, 5)
+
+    keyed = f"{name}:keyed"
+    await credits.create(keyed, capacity=100)
+    answers = await asyncio.gather(*(credits.take(keyed, 4, key=f"take-{run}") for _ in range(10)))
+    expect("a take with a key sent 10 times at once takes once", (await credits.read(keyed)).amount, 96)
+    expect("and every answer is the first one's", {(taken.ok, taken.left) for taken in answers}, {(True, 96)})
+    await asyncio.gather(*(credits.charge(keyed, 6, key=f"charge-{run}") for _ in range(2)))
+    expect("a charge with a key sent twice at once charges once", (await credits.read(keyed)).amount, 90)
+
+    fresh = f"{name}:fresh"
+    created = await asyncio.gather(*(status_of(credits.create(fresh, capacity=3)) for _ in range(10)))
+    expect("10 creates of one new name at once all succeed", created, [None] * 10)
+    expect("and make one balance", [balance.name for balance in await credits.list(prefix=fresh)], [fresh])
+
+    await credits.create([f"{name}:Case:a", f"{name}:case:b"], capacity=1)
+    expect("a prefix is matched with its case", [b.name for b in await credits.list(prefix=f"{name}:case:")], [f"{name}:case:b"])
+    awkward, lookalike = f"{name}:50%_off/a b", f"{name}:50xyoff/a b"
+    await credits.create([awkward, lookalike], capacity=2)
+    expect("a name with %, _ and / is taken from", (await credits.take(awkward)).left, 1)
+    matched = [balance.name for balance in await credits.list(prefix=f"{name}:50%_")]
+    expect("and a prefix holding % and _ matches them as themselves", matched, [awkward])
+    expect("and listing after it goes on past it", [b.name for b in await credits.list(prefix=f"{name}:50", after=awkward)], [lookalike])
+
+    theirs = other.client().credits
+    expect("another app cannot read the balance", await status_of(theirs.read(name)), 404)
+    expect("nor take from it", await status_of(theirs.take(name)), 404)
+    expect("deleting it there deletes nothing here", await status_of(theirs.delete(name)), None)
+    expect("the first app's balance is unchanged", (await credits.read(name)).amount, 0)
+    await theirs.create(name, capacity=7)
+    expect("its own balance of the same name is separate", ((await theirs.read(name)).amount, (await credits.read(name)).amount), (7, 0))
+    await theirs.delete(name)
+
+    mine = [name, charged, settings, keyed, fresh, f"{name}:Case:a", f"{name}:case:b", awkward, lookalike]
+    await credits.delete(mine)
+    expect("the run's balances are deleted", (await credits.list(prefix=name), await status_of(credits.read(name))), ([], 404))
 
 
 def allowed_page(app: App, user: str, permission: str, service: str = "", **page: object) -> httpx.Response:
@@ -523,6 +593,7 @@ async def main() -> None:
     with ThreadPoolExecutor(8) as pool:
         codes = set(pool.map(lambda _: reports.call("PUT", f"/resources/invoice/123/grants/{ana}/editor").status_code, range(8)))
     expect("the same grant sent at once by many is one grant", codes, {204})
+    await credits_hold(billing, reports, run)
 
     smaller = definition(billing.name, {"viewer": ["invoice:view"]})
     expect("a role in use cannot be removed", billing.call("PUT", "/apps/self", json=smaller).status_code, 409)
