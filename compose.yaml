@@ -43,6 +43,7 @@ services:
       GRAFANA_OIDC_SECRET: ${GRAFANA_OIDC_SECRET:?set it in .env}
       DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:?set it in .env}
       DOORMAN_SERVICE_SECRET: ${DOORMAN_SERVICE_SECRET:?set it in .env}
+      DOORMAN_CALLBACKS_SECRET: ${DOORMAN_CALLBACKS_SECRET:?set it in .env}
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

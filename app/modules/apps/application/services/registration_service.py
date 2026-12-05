@@ -125,13 +125,14 @@ class RegistrationService:
         credentials = self._identity.create(definition)
         store_id = None
         try:
+            self._identity.add_callback_scope(definition.name)
             store_id, model_id = self._models.create(definition)
             app = App(id, definition, credentials.client_uuid, credentials.service_account_id, store_id, model_id)
             with self._locks.hold(NAMES_AND_TITLES):
                 self._require_own_name_and_title(definition)
                 self._apps.save(app)
         except Exception:
-            self._undo(credentials.client_uuid, store_id)
+            self._undo(definition.name, credentials.client_uuid, store_id)
             raise
         return id, credentials.secret
 
@@ -140,13 +141,17 @@ class RegistrationService:
         definition.require_own_title(apps)
         definition.require_own_name(apps)
 
-    def _undo(self, client_uuid: str, store_id: str | None) -> None:
-        """The client goes even if the store cannot, so the name is free to register again."""
+    def _undo(self, name: str, client_uuid: str, store_id: str | None) -> None:
+        """The client goes even if the callback scope or the store cannot, so the name is free to register again; a
+        callback scope left behind is made again by the next registration of the name."""
         try:
-            if store_id:
-                self._models.delete(store_id)
+            self._identity.remove_callback_scope(name)
         finally:
-            self._identity.delete(client_uuid)
+            try:
+                if store_id:
+                    self._models.delete(store_id)
+            finally:
+                self._identity.delete(client_uuid)
 
     def _digest(self, token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()

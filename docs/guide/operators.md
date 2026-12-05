@@ -44,6 +44,24 @@ It signs in as Keycloak's administrator (`KEYCLOAK_ADMIN_PASSWORD` from `.env`) 
 stops, changing nothing, if a flow or policy of the same name differs, and changes nothing when run again. Apps
 registered before it are covered at once.
 
+### A `.env` and realm made before callback tokens
+
+doorman calls apps back with a token Keycloak issues to the realm's `doorman-callbacks` client, whose secret is
+`DOORMAN_CALLBACKS_SECRET` in `.env`; Compose refuses to start without it. Add it once, with a new random value, without
+showing it:
+
+```sh
+grep -q '^DOORMAN_CALLBACKS_SECRET=' .env || printf 'DOORMAN_CALLBACKS_SECRET=%s\n' "$(openssl rand -hex 24)" >> .env
+```
+
+The realm file reads it only when the realm is created, so an older realm has no `doorman-callbacks` client, and every
+registration fails (503) until it has one. Make the realm again with `docker compose down -v` then
+`docker compose up -d --build`, which deletes all data; or, to keep the data, add the client by hand in the Keycloak
+admin console as `deploy/keycloak/doorman-realm.json` describes it: confidential, service account only, "Full scope
+allowed" off, only the `basic` default client scope and no optional one, access tokens lasting 300 seconds, and the
+secret from `.env`. Registration gives each app an optional client scope `callback-<app>` on that client; apps
+registered before have none.
+
 ### `doorman-service` with "full scope allowed"
 
 In an older realm, doorman's own client keeps "full scope allowed", so its tokens carry every role it holds. To match

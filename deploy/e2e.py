@@ -2,8 +2,8 @@
 
     uv run --project clients/python python deploy/e2e.py
 
-It reads local secrets from .env, creates throwaway apps, people and containers, and never prints a secret. Run it at most
-once a minute: the registration limit is per address.
+It reads local secrets from .env, creates throwaway apps, people and containers, and never prints a secret. It stops
+OpenFGA for one registration, and starts it again. Run it at most once a minute: the registration limit is per address.
 """
 
 import asyncio
@@ -208,6 +208,102 @@ async def credits_hold(app: App, other: App, run: str) -> None:
     mine = [name, charged, settings, keyed, fresh, f"{name}:Case:a", f"{name}:case:b", awkward, lookalike]
     await credits.delete(mine)
     expect("the run's balances are deleted", (await credits.list(prefix=name), await status_of(credits.read(name))), ([], 404))
+
+
+def asked_for(client_id: str, secret: str, scope: str | None) -> httpx.Response:
+    """Keycloak's answer to a client-credentials request, with `scope` asked for when given."""
+    form = {"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret} | ({"scope": scope} if scope else {})
+    return httpx.post(f"{REALM}/protocol/openid-connect/token", data=form)
+
+
+async def refused_by(app: App, token: str, body: str) -> bool:
+    """Whether the app's `deliveries.verify` refuses a delivery carrying this token."""
+    try:
+        await app.client().deliveries.verify({"Authorization": f"Bearer {token}"}, body)
+        return False
+    except Unauthenticated:
+        return True
+
+
+def callback_scopes(name: str) -> list[str]:
+    """The client scopes Keycloak holds for the app `name`, asked as its administrator."""
+    scopes = httpx.get(f"{KEYCLOAK}/admin/realms/doorman/client-scopes", headers=admin_headers()).json()
+    return [scope["name"] for scope in scopes if scope["name"] == f"callback-{name}"]
+
+
+async def callback_tokens(app: App, other: App) -> None:
+    """A token Keycloak issues to `doorman-callbacks` for one app's scope is accepted by that app alone, and by nobody
+    else: not the other app, not doorman. No app can get one for itself."""
+    secret = ENV["DOORMAN_CALLBACKS_SECRET"]
+    issued = asked_for("doorman-callbacks", secret, f"callback-{app.name}")
+    expect("doorman-callbacks gets a token for the app's callback scope", issued.status_code, 200)
+    callback = issued.json()["access_token"]
+    seen = claims(callback)
+    expect("its audience is exactly the app", seen.get("aud"), app.name)
+    expect("it is issued to doorman-callbacks as an access token", (seen.get("azp"), seen.get("typ")), ("doorman-callbacks", "Bearer"))
+    expect("it lasts five minutes", seen["exp"] - seen["iat"], 300)
+    expect("it carries no roles", (seen.get("resource_access"), seen.get("realm_access")), (None, None))
+    body = json.dumps({"id": "d-e2e", "kind": "job", "sender": other.name, "name": "refund", "payload": {"n": 1}, "attempt": 1})
+    delivery = await app.client().deliveries.verify({"Authorization": f"Bearer {callback}"}, body)
+    expect("the app reads a delivery with it", (delivery.id, delivery.sender, delivery.payload), ("d-e2e", other.name, {"n": 1}))
+    expect("the other app refuses it", await refused_by(other, callback, body), True)
+    expect("doorman refuses it", httpx.get(f"{DOORMAN}/apps/self", headers={"Authorization": f"Bearer {callback}"}).status_code, 401)
+    expect(
+        "a token altered in its last character is refused",
+        await refused_by(app, callback[:-1] + ("Q" if callback[-1] == "A" else "A"), body),
+        True,
+    )
+
+    expect("the app's own token is refused", await refused_by(app, app.token(), body), True)
+    for scope in (f"callback-{app.name}", f"callback-{other.name}"):
+        answer = asked_for(app.name, app.secret, scope)
+        refusal = (answer.status_code, answer.json().get("error"))
+        expect(
+            f"Keycloak refuses an app asking for {'its own' if app.name in scope else 'the other'} callback scope",
+            refusal,
+            (400, "invalid_scope"),
+        )
+    bare = asked_for("doorman-callbacks", secret, None).json()["access_token"]
+    expect("doorman-callbacks' token without a scope names no audience", claims(bare).get("aud"), None)
+    expect("and is refused", await refused_by(app, bare, body), True)
+    both = asked_for("doorman-callbacks", secret, f"callback-{app.name} callback-{other.name}").json()["access_token"]
+    expect("a token for two apps' scopes", sorted(claims(both).get("aud", [])), sorted([app.name, other.name]))
+    expect("is refused by both", (await refused_by(app, both, body), await refused_by(other, both, body)), (True, True))
+
+
+def compose(*args: str) -> None:
+    subprocess.run(["docker", "compose", *args], capture_output=True, text=True, check=True, timeout=180)
+
+
+def scope_events(since: int) -> list[tuple[str, str]]:
+    """What Keycloak's admin events say was done to client scopes themselves since `since` (milliseconds): operation
+    and path."""
+    params = {"resourceTypes": "CLIENT_SCOPE", "max": 200}
+    events = httpx.get(f"{KEYCLOAK}/admin/realms/doorman/admin-events", params=params, headers=admin_headers()).json()
+    return [
+        (event["operationType"], event["resourcePath"])
+        for event in events
+        if event["time"] >= since and event["resourcePath"].startswith("client-scopes/")
+    ]
+
+
+async def failed_registration_leaves_no_scope(registration_token: str, name: str) -> None:
+    """With OpenFGA stopped, a registration fails after its client and callback scope are made: both are removed."""
+    since = int(time.time() * 1000) - 1000
+    compose("stop", "openfga")
+    try:
+        headers = {"Authorization": f"Bearer {registration_token}"}
+        failed = httpx.post(f"{DOORMAN}/apps", json=definition(name), headers=headers, timeout=60)
+    finally:
+        compose("up", "-d", "--wait", "--no-deps", "openfga")
+    expect("a registration that fails once its callback scope is made answers 503", failed.status_code, 503)
+    done = scope_events(since)
+    made = [path for operation, path in done if operation == "CREATE"]
+    expect("its callback scope had been made", len(made), 1)
+    expect("and was deleted", [path for operation, path in done if operation == "DELETE"], made)
+    expect("no callback scope of the name is left", callback_scopes(name), [])
+    left = httpx.get(f"{KEYCLOAK}/admin/realms/doorman/clients", params={"clientId": name}, headers=admin_headers()).json()
+    expect("nor its client", left, [])
 
 
 def allowed_page(app: App, user: str, permission: str, service: str = "", **page: object) -> httpx.Response:
@@ -597,6 +693,8 @@ async def main() -> None:
         codes = set(pool.map(lambda _: reports.call("PUT", f"/resources/invoice/123/grants/{ana}/editor").status_code, range(8)))
     expect("the same grant sent at once by many is one grant", codes, {204})
     await credits_hold(billing, reports, run)
+    expect("registration made the app's callback scope", callback_scopes(billing.name), [f"callback-{billing.name}"])
+    await callback_tokens(billing, reports)
 
     smaller = definition(billing.name, {"viewer": ["invoice:view"]})
     expect("a role in use cannot be removed", billing.call("PUT", "/apps/self", json=smaller).status_code, 409)
@@ -783,6 +881,7 @@ async def main() -> None:
     awkward = definition(f"awkward-{run}") | {"resource_types": {"self": ["view"]}, "roles": {}}
     response = httpx.post(f"{DOORMAN}/apps", json=awkward, headers={"Authorization": f"Bearer {spare}"}, timeout=60)
     expect("a type name the permission store reserves is explained", response.status_code, 422)
+    await failed_registration_leaves_no_scope(issue(f"stranded-{run}").json()["token"], f"stranded-{run}")
 
     expect("no token is issued for a name already registered", issue(billing.name).status_code, 409)
     twins = [issue(f"twin-{run}").json()["token"] for _ in range(2)]

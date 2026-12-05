@@ -91,6 +91,12 @@ OPEN_REDIRECT = a_definition(redirect_uris=("http://billing.example.com/callback
             Unreachable(),
             id="an identity system that is down fails the registration",
         ),
+        pytest.param(
+            dict(identity=FakeIdentity(scope_fails=True)),
+            Register("good", a_definition()),
+            Unreachable(),
+            id="the scope cannot be made",
+        ),
     ],
 )
 def test_register(given, when, then):
@@ -104,6 +110,45 @@ def test_a_failed_registration_removes_what_it_made_and_frees_the_token():
     assert identity.clients == {}
     models.down = False
     assert apps.register(Register("good", a_definition())) == Registered(BILLING, "secret")
+
+
+def test_a_registration_makes_the_apps_callback_scope():
+    identity = FakeIdentity()
+    assert controller(identity=identity).register(Register("good", a_definition())) == Registered(BILLING, "secret")
+    assert identity.scopes == {"billing"}
+
+
+def test_a_registration_that_fails_after_the_scope_was_made_removes_it():
+    """INV-06: nothing a failed registration made stays."""
+    identity, seen = FakeIdentity(), []
+
+    class SeesTheScope(FakePermissionModel):
+        def create(self, definition):
+            seen.append(set(identity.scopes))
+            raise Unavailable()
+
+    assert controller(identity=identity, models=SeesTheScope()).register(Register("good", a_definition())) == Unreachable()
+    assert (seen, identity.scopes, identity.clients) == ([{"billing"}], set(), {})
+
+
+def test_the_scope_cannot_be_made_leaves_no_app_and_the_token_unused():
+    repo, identity = FakeAppRepo(), FakeIdentity(scope_fails=True)
+    apps = controller(repo=repo, identity=identity)
+    assert apps.register(Register("good", a_definition())) == Unreachable()
+    assert (repo.apps, identity.clients, identity.scopes) == ({}, {}, set())
+    identity.scope_fails = False
+    assert apps.register(Register("good", a_definition())) == Registered(BILLING, "secret")
+
+
+class UnremovableScopes(FakeIdentity):
+    def remove_callback_scope(self, name):
+        raise Unavailable()
+
+
+def test_a_scope_that_cannot_be_removed_still_lets_the_client_and_store_go():
+    identity, models = UnremovableScopes(), FakePermissionModel()
+    assert controller(repo=UnsavableApps(), identity=identity, models=models).register(Register("good", a_definition())) == Unreachable()
+    assert (identity.clients, models.stores, identity.scopes) == ({}, set(), {"billing"})
 
 
 class UnsavableApps(FakeAppRepo):
