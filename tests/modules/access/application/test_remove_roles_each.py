@@ -31,7 +31,19 @@ STOPPED = PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ())
             dict(**GIVEN, directory=FakeDirectory(down=True)),
             RemoveRoles("billing", ANA, ("editor",)),
             Unreachable(),
-            id="the identity system down, without member: one call, all or none",
+            id="the identity system down before the write, without member",
+        ),
+        pytest.param(
+            dict(GIVEN, directory=FailsAfter(FakeDirectory(GIVEN["people"]), "remove_roles", 0)),
+            RemoveRoles("billing", ANA, ("editor",)),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="the identity system down on the write, without member",
+        ),
+        pytest.param(
+            dict(GIVEN, directory=FailsAfter(FakeDirectory(GIVEN["people"]), "remove_roles", 0, RuntimeError)),
+            RemoveRoles("billing", ANA, ("editor",)),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="an unexpected error on the write, without member",
         ),
         pytest.param(
             dict(GIVEN, directory=FailsAfter(FakeDirectory(GIVEN["people"]), "remove_roles", 0)),
@@ -62,3 +74,22 @@ def test_sent_again_after_a_failure_part_way_the_call_finishes():
     assert failing.remove_roles_each(LEAVING) == STOPPED
     assert controller(directory=directory, records=records, relations=relations).remove_roles_each(LEAVING) == Done()
     assert (directory.people[ANA].roles, records.grants, relations.tuples) == (frozenset(), set(), set())
+
+
+def test_an_unexpected_error_on_the_write_without_member_is_still_logged_with_its_cause(caplog):
+    directory = FailsAfter(FakeDirectory(GIVEN["people"]), "remove_roles", 0, RuntimeError)
+    controller(directory=directory).remove_roles_each(RemoveRoles("billing", ANA, ("editor",)))
+    assert [record.exc_info[0] for record in caplog.records if record.exc_info] == [RuntimeError]
+
+
+def test_sent_again_after_a_failure_on_the_write_without_member_the_call_finishes():
+    directory = FakeDirectory(GIVEN["people"])
+    taking = RemoveRoles("billing", ANA, ("editor",))
+    assert controller(directory=FailsAfter(directory, "remove_roles", 0)).remove_roles_each(taking) == STOPPED
+    assert controller(directory=directory).remove_roles_each(taking) == Done()
+    assert directory.people[ANA].roles == {"member"}
+
+
+def test_the_single_form_keeps_its_plain_answer_when_the_write_fails():
+    directory = FailsAfter(FakeDirectory(GIVEN["people"]), "remove_roles", 0)
+    assert controller(directory=directory).remove_roles(RemoveRoles("billing", ANA, ("editor",))) == Unreachable()

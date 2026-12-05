@@ -101,6 +101,7 @@ GrantResult = Done | Rejected | Unreachable
 RevokeResult = Done | Rejected | Unreachable
 InviteEachResult = InvitedEach | Rejected | Limited | Unreachable | PartlyDone
 RemoveMembersResult = Done | Rejected | PartlyDone
+AddRolesEachResult = Done | Rejected | Unreachable | PartlyDone
 RemoveRolesEachResult = Done | Rejected | Unreachable | PartlyDone
 RegisterResourcesResult = Done | Rejected | Conflicting | Unreachable | PartlyDone
 DeleteResourcesResult = Done | Rejected | Unreachable | PartlyDone

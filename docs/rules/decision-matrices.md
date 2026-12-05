@@ -564,8 +564,8 @@ that call. doorman sends a batch whole or not at all; Loki keeps the accepted li
 uphold, P-01 to P-33, were **approved by the owner on 2026-12-05** and are in `invariants.md` (sections H to M),
 which names the Lean proof of each, where there is one (`lean/README.md`). Rows are read top to bottom as elsewhere.
 H-1 to H-14 are the holes listed in `proposed.md`: H-4 and H-5 were decided on 2026-12-05 (kept as they are); H-10
-to H-13 were four places where the code did less than an approved rule says, and the code was changed for each the
-same day (the rows say "Changed 2026-12-05": LS-4, LS-7, LS-9, LS-D0, LS-D5, LS-V0, LS-V4, RL-4 to RL-6, SS-15,
+to H-14 were five places where the code did less than an approved rule says, and the code was changed for each the
+same day (the rows say "Changed 2026-12-05": LS-4, LS-7, LS-9, LS-D0, LS-D5, LS-V0, LS-V4, RL-4 to RL-8, SS-15,
 SS-17, SS-18).
 
 ### 7.1 Routes and their gates
@@ -695,17 +695,19 @@ One hold of the lock for the whole list.
 A list of exactly one address skips IE-5 and meets IN-4 under its hold. Two addresses of one inbox (`a@x`, `a+tag@x`)
 are two addresses and count twice against that inbox's caps.
 
-#### `add_roles`, `remove_roles_each` (`POST /users/{id}/roles/add`, `/roles/remove`)
+#### `add_roles_each`, `remove_roles_each` (`POST /users/{id}/roles/add`, `/roles/remove`)
 
 | ID | When | Result | State | Test |
 |---|---|---|---|---|
 | RL-1 | More than 100 different roles | `Rejected` 422 | None | LS-2 |
 | RL-2 | No roles | `Done` 204 after AC-2 to AC-4, read without the lock | None; no lock | access/application/test_add_roles, test_remove_roles · an empty list for a disabled app; an empty list with a token from before the cut-off |
-| RL-3 | Otherwise | As AR-1 to AR-5, or RR-1 to RR-7, for the whole list: every role is checked first; they are added, or removed, in **one** call to Keycloak (all or none). `member` among roles to remove removes the person (RR-5): for the answers of a failure then, see RL-4 to RL-6 | As those rows | test_add_roles, test_remove_roles; web/routes/test_members · test_a_role_change_acts_for_the_calling_app() |
+| RL-3 | Otherwise | As AR-1 to AR-5, or RR-1 to RR-7, for the whole list: every role is checked first; they are added, or removed, in **one** call to Keycloak (all or none). `member` among roles to remove removes the person (RR-5): for the answers of a failure, see RL-4 to RL-8 | As those rows | test_add_roles, test_remove_roles; web/routes/test_members · test_a_role_change_acts_for_the_calling_app() |
 | RL-4 | **New 2026-12-05 (H-10).** `/roles/remove` with `member` among the roles (`remove_roles_each`): the lock cannot be had | `Unreachable` 503 (RR as the single call) | None | access/application/test_remove_roles_each · the app's lock cannot be had |
 | RL-5 | As RL-4, under the lock: Postgres fails reading the person's grants, before any write | 500 | None | · test_a_database_failure_before_any_write_is_left_as_it_is() |
 | RL-6 | As RL-4, once the person's grants began to go: OpenFGA, Postgres or Keycloak fails (RR-2, RR-3, RR-7 for the single call, which keeps its 503, 503 and 500) | `PartlyDone` 503 (LS-4) | As RR-2, RR-3 or RR-7 leaves it: still a member, with fewer or no item grants, or records without effect | · the identity system down once the grants were dropped; the database after the store acted; test_sent_again_after_a_failure_part_way_the_call_finishes() |
-| RL-7 | `/roles/add`, and `/roles/remove` without `member`: Keycloak fails | `Unreachable` 503, the plain one: one call to Keycloak, all or none (H-14) | None, or all (A7) | · the identity system down, without member: one call, all or none |
+| RL-7 | **Changed 2026-12-05 (H-14, the owner's decision).** `/roles/add` (`add_roles_each`), and `/roles/remove` without `member`: the lock cannot be had, or Keycloak fails reading the person, before the write | `Unreachable` 503, the plain one | None | access/application/test_add_roles_each · the app's lock cannot be had; the identity system down before the write; test_remove_roles_each · the identity system down before the write, without member |
+| RL-8 | As RL-7: the one write to Keycloak fails (Keycloak, or anything unexpected, which is logged). Before: the plain 503 | `PartlyDone` 503 (LS-4) | None, or all (A7) | test_add_roles_each · the identity system down on the write; an unexpected error on the write; test_an_unexpected_error_on_the_write_is_still_logged_with_its_cause(); test_sent_again_after_a_failure_on_the_write_the_call_finishes(); test_remove_roles_each · the same, "without member" |
+| RL-9 | The single-role routes (`PUT`, `DELETE /users/{id}/roles/{role}`) | Unchanged: AR-1 to AR-5, RR-1 to RR-7, the plain answers | | test_add_roles_each, test_remove_roles_each · test_the_single_form_keeps_its_plain_answer_when_the_write_fails() |
 
 #### `remove_members` (`POST /members/remove`)
 
@@ -815,7 +817,7 @@ Not a doorman controller: it runs in the app. Tests are in `clients/python/tests
 | Grant | app, item, roles; members if two or more people | One per person; everything read again under it | per role: PG record → FGA tuple | People before are whole; a record without effect for the failing grant |
 | Revoke | none (all under the lock; no people or no roles: the same checks, no lock) | **One for the list** | FGA tuples, one call → PG records one by one | Records without effect |
 | Invite | addresses, app, roles; sign-in names if two or more; then the caps | One per address (inside the single invitation) | as "Invite" in 5.5 | Addresses before are invited; daily counts of the rest given back |
-| Add or remove roles | (empty list: app only) | One | one KC call; with `member` among roles to remove, as "Remove `member`" in 5.5 | Nothing, or all; with `member`: still a member, with fewer or no item grants (RL-6) |
+| Add or remove roles | (empty list: app only) | One | one KC call (a failure of it: RL-8); with `member` among roles to remove, as "Remove `member`" in 5.5 | Nothing, or all; with `member`: still a member, with fewer or no item grants (RL-6) |
 | Remove members | app | One per person | as "Remove `member`" in 5.5 | People before are wholly removed; the failing one is still a member |
 
 The rule of 5.5 holds in every row: the record in Postgres never shows less than OpenFGA holds. Under each hold the
@@ -832,7 +834,7 @@ the lock is outside `part_way`, or 500 for Postgres), and nothing was written. T
 
 | | |
 |---|---|
-| New operations | 10: `read_definition`; `check_each`, `list_allowed`, `register_resources`, `delete_resources`, `grant_roles`, `revoke_roles`, `invite_each`, `remove_members`, `remove_roles_each` |
-| New rows | 119: body limit 4; lists shared 9, register 10, delete 7, grant 8, revoke 6, invite 10, roles 7, remove members 4; `check_each` 8; `list_allowed` 11; `read_definition` 3; members-only 9; sessions 18; and RG-10, UP-13, IT-6 and the `branding` row in sections 2.1, 2.2, 2.3, 2.8 |
+| New operations | 11: `read_definition`; `check_each`, `list_allowed`, `register_resources`, `delete_resources`, `grant_roles`, `revoke_roles`, `invite_each`, `remove_members`, `remove_roles_each`, `add_roles_each` |
+| New rows | 121: body limit 4; lists shared 9, register 10, delete 7, grant 8, revoke 6, invite 10, roles 9, remove members 4; `check_each` 8; `list_allowed` 11; `read_definition` 3; members-only 9; sessions 18; and RG-10, UP-13, IT-6 and the `branding` row in sections 2.1, 2.2, 2.3, 2.8 |
 | Rows with no automated test | LA-11, MO-1 (in part), MO-3 to MO-6; the theme's second check of branding (2.8) |
 | Checked live for this section | Nothing: the running stack was not used |

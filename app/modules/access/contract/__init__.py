@@ -19,6 +19,7 @@ from app.modules.access.contract.commands import (
     RevokeRoles,
 )
 from app.modules.access.contract.results import (
+    AddRolesEachResult,
     AddRolesResult,
     Allowed,
     AllowedListed,
@@ -61,6 +62,7 @@ __all__ = [
     "MOST_CHANGES",
     "MOST_PERMISSIONS",
     "AddRoles",
+    "AddRolesEachResult",
     "AddRolesResult",
     "Allowed",
     "AllowedListed",

@@ -115,6 +115,21 @@ async def test_a_call_that_stopped_part_way_says_so_and_is_not_sent_again(doorma
     assert (stopped.value.status, len(server.to_doorman())) == (503, 1)
 
 
+@pytest.mark.parametrize(
+    "call, action",
+    [
+        pytest.param(lambda d: d.members.add_role(USER, ["editor", "viewer"]), "add", id="roles given"),
+        pytest.param(lambda d: d.members.remove_role(USER, ["editor", "viewer"]), "remove", id="roles taken"),
+    ],
+)
+async def test_a_list_of_roles_that_stopped_part_way_says_so_and_is_not_sent_again(doorman, server, call, action):
+    detail = "A dependency is unavailable. The call stopped part-way: some of its changes may have been made."
+    server.on("POST", f"/users/{USER}/roles/{action}", httpx.Response(503, json={"detail": detail}))
+    with pytest.raises(DoormanError, match="part-way") as stopped:
+        await call(doorman)
+    assert (stopped.value.status, len(server.to_doorman())) == (503, 1)
+
+
 def check(answers):
     return httpx.Response(200, json={"allowed": answers})
 

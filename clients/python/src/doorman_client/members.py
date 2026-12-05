@@ -65,8 +65,8 @@ class Members:
         return {address: users[address] for address in addresses}
 
     async def add_role(self, user: Principal | str, role: str | Iterable[str]) -> None:
-        """Gives a member one of the app's roles. Given a list of up to 100, gives them all in one request: all of them,
-        or on a failure none."""
+        """Gives a member one of the app's roles. Given a list of up to 100, gives them all in one request: a failure
+        of that request says it stopped part-way, and sending it again is safe."""
         if several(role):
             await self._calls.call("POST", self._roles_path(user, "add"), json={"roles": _roles(role)})
             return

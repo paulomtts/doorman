@@ -110,7 +110,7 @@ BO = "00000000-0000-0000-0000-00000000000b"
         pytest.param(
             f"/users/{USER}/roles/add",
             {"roles": ["editor", "viewer", "editor"]},
-            "add_roles",
+            "add_roles_each",
             AddRoles("billing", UserId(USER), ("editor", "viewer")),
             2,
             id="adding roles",

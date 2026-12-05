@@ -6,6 +6,7 @@ from app.modules.access.application.services.grants_service import GrantsService
 from app.modules.access.application.services.membership_service import MembershipService
 from app.modules.access.contract import (
     AddRoles,
+    AddRolesEachResult,
     AddRolesResult,
     Allowed,
     AllowedListed,
@@ -128,6 +129,19 @@ class AccessController:
             return Unreachable()
         return Done()
 
+    def add_roles_each(self, command: AddRoles) -> AddRolesEachResult:
+        """The list form: a failure of the one write to the identity system says that some changes may have been
+        made, since a dependency that failed may have acted first."""
+        try:
+            self._membership.add_roles(command.app, command.user, command.roles, command.issued_at, [])
+        except Interrupted as stopped:
+            return _partly(stopped)
+        except Rejection as error:
+            return Rejected(error.reason)
+        except Unavailable:
+            return Unreachable()
+        return Done()
+
     def remove_roles(self, command: RemoveRoles) -> RemoveRolesResult:
         try:
             self._membership.remove_roles(command.app, command.user, command.roles, command.issued_at)
@@ -138,8 +152,8 @@ class AccessController:
         return Done()
 
     def remove_roles_each(self, command: RemoveRoles) -> RemoveRolesEachResult:
-        """The list form: with `member` among the roles, a failure once the person's grants began to go says that some
-        changes may have been made."""
+        """The list form: a failure once a write began says that some changes may have been made: with `member` among
+        the roles, once the person's grants began to go; without it, on the one write to the identity system."""
         try:
             self._membership.remove_roles(command.app, command.user, command.roles, command.issued_at, [])
         except Interrupted as stopped:

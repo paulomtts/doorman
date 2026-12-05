@@ -86,10 +86,11 @@ def add_roles(
     access: AccessController = Depends(access_controller),
     apps: AppsController = Depends(apps_controller),
 ) -> Response:
-    """Up to 100 roles at once, given to one member as the single route gives each, in one change: all or none."""
+    """Up to 100 roles at once, given to one member as the single route gives each, in one change to the identity
+    system; a failure of that change says that some changes may have been made."""
     roles = tuple(dict.fromkeys(body.roles))
     per_change(request, apps, caller.app, len(roles))
-    return done(access.add_roles(AddRoles(caller.app, UserId(str(user_id)), roles, caller.issued_at)))
+    return done(access.add_roles_each(AddRoles(caller.app, UserId(str(user_id)), roles, caller.issued_at)))
 
 
 @router.post("/users/{user_id}/roles/remove", status_code=204)

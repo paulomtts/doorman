@@ -180,7 +180,7 @@ their new sentences included.
 | P-01 | Proved | `Lists.p01_nothing_changed` (a call refused at its checks, or at its first hold, has written nothing); what the checks are: `pre_register`, `pre_register_owner`, `pre_grant`, `turn_grant`, `turn_delete`, `turn_revoke`. Addresses and invitations are not modelled |
 | P-02 | Proved, for five forms | `p02_register`, `p02_grant`, `p02_remove` (exactly the single calls' writes), `p02_revoke`, `p02_delete` (the same stores, read as sets); every entry keeps `inv18`, `inv19_order`, `inv20`. Invitations and role lists are not modelled as lists |
 | P-03 | Proved | `p03_no_entry_no_lock`, `p03_empty_has_no_entry` (every list form with nothing in it has no entry), `p03_empty_still_refused`, `empty_grant_takes_no_lock`, `empty_delete_takes_no_lock`, `empty_revoke_takes_no_lock`, `empty_delete_refused_when_disabled`. The number 100 and duplicates are not modelled |
-| P-04 | Proved, for the forms modelled | `p01_nothing_changed` (every answer but "done" and "may have been made", the 500 included, was given with nothing written), `p04_done` (an answer "done" means every entry was done), `p04_in_hold` (a failure from a hold's first write on is answered "may have been made", 503), `p04_refused_at_turn`, `reach_stopped_by_disable`, `reach_first_entry_refused`, `first_entry_failure_says_may_have_been_made`, `list_delete_failure_says_may_have_been_made`, `remove_one_failure_says_may_have_been_made`. "Errs on the safe side": `h8_may_have_been_made_when_nothing_was`, `first_write_fails_and_may_have_been_made_is_said`. Invitations, and adding or removing roles without `member` (H-14), are not modelled |
+| P-04 | Proved, for the forms modelled | `p01_nothing_changed` (every answer but "done" and "may have been made", the 500 included, was given with nothing written), `p04_done` (an answer "done" means every entry was done), `p04_in_hold` (a failure from a hold's first write on is answered "may have been made", 503), `p04_refused_at_turn`, `reach_stopped_by_disable`, `reach_first_entry_refused`, `first_entry_failure_says_may_have_been_made`, `list_delete_failure_says_may_have_been_made`, `remove_one_failure_says_may_have_been_made`. "Errs on the safe side": `h8_may_have_been_made_when_nothing_was`, `first_write_fails_and_may_have_been_made_is_said`. Invitations are not modelled; nor are adding roles, or removing roles without `member`, in a list (one hold, one write: H-14, closed in the code, tests only) |
 | P-05 | Proved, for five forms | `p05_register` (with `resend_not_taken`: the owner's checks pass again), `p05_grant`, `p05_revoke`, `p05_delete`, `p05_remove` (with `left_write`): from what a stop left, with nothing else in between, the same list ends where it would have ended succeeding once, the stores read as sets. Invitations are not modelled |
 | P-06 | Proved | `Lists.p06_write_under_lock`, `p06_hold_reads_again`; with INV-10 for a call of several holds: `Interleaving.inv10_returned` and the rest, over the step `cNext`; `reach_list_stopped_by_renewal`, `reach_list_stopped_by_disable` |
 | P-07 | Part | Not a safety rule. Reached: `reach_change_between_entries`; the exception (H-4): `list_delete_holds_the_lock_throughout` |
@@ -306,8 +306,9 @@ as a mutant, with the safeguard that was added turned off:
 
 Still open: X12 (a refused renewal in one process deletes tokens another just stored: left open by the owner;
 `Client.p29_refused_renewal_deletes_tokens_just_stored`), H-8 with one more case
-(`Lists.first_write_fails_and_may_have_been_made_is_said`), and H-14 (adding roles, or removing roles without
-`member`, in a list answers the plain 503; not modelled).
+(`Lists.first_write_fails_and_may_have_been_made_is_said`). H-14 (adding roles, or removing roles without `member`,
+in a list answered the plain 503) was decided by the owner and closed in the code the same day; those two forms are
+not modelled.
 
 Two models were no longer what the code does and were corrected, every theorem still proving: `Registration.lean`
 let a token be issued for a name already registered (`issue_token` now refuses it: IT-4); `Access.lean` had no step

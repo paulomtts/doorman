@@ -26,8 +26,9 @@ assumptions and exclusions below.
 
 Writing the proofs of the P rules found four that the code did not uphold to the letter (P-03, P-04, P-29, P-30;
 `proposed.md`, H-10 to H-13). The code was changed for each on 2026-12-05, and each rule's "Upheld" line says how.
-Left, and recorded: a known limit of sessions across processes (X12), and one place where P-04 read to the letter
-asks more than the code gives (H-14, open).
+A fifth, found on re-reading (H-14: adding roles, or removing roles without `member`, in a list answered the plain
+503), was decided by the owner and changed the same day. Left, and recorded: a known limit of sessions across
+processes (X12).
 
 What changed since the first version of this page:
 
@@ -527,8 +528,11 @@ invitation's steps), INV-25 (an update's title check sits before the "in use" ch
   written. It covers register, delete, grant, revoke, invite, remove members, and `POST /users/{id}/roles/remove`
   with `member` among the roles (`remove_roles_each`). The single calls are outside this rule and unchanged (RR-3
   503, RR-7 500). The safe side is wider by one case: a first write that itself fails without effect also answers
-  "may have been made" (as H-8). One thing left, to the letter (H-14, open): `POST /users/{id}/roles/add`, and
-  `/roles/remove` without `member`, are list forms whose one call to Keycloak, failing, answers the plain 503.
+  "may have been made" (as H-8). H-14, decided by the owner 2026-12-05: `POST /users/{id}/roles/add`
+  (`add_roles_each`) and `/roles/remove` without `member` answer the same way once their one write to Keycloak has
+  failed (a dependency, or anything unexpected, which is logged); their checks, the lock and the read before the
+  write stay plain, and the single-role routes are unchanged. access/application/test_add_roles_each,
+  test_remove_roles_each. These two forms are not modelled in Lean (one hold, one write).
   **Proof:** `Lists.lean` · `p01_nothing_changed` (every answer but "done" and "may have been made", the 500
   included, was given with nothing written), `p04_done`, `p04_in_hold`, `p04_refused_at_turn`,
   `first_entry_failure_says_may_have_been_made`, `list_delete_failure_says_may_have_been_made`,
@@ -950,6 +954,7 @@ All in `clients/python/src/doorman_client/sessions.py`, `stores.py`, `keys.py`; 
 | 5 | H-5: a reserved word is refused as a title only when it is the whole title | Kept as it is. A title that starts with a reserved word, or looks like one in other letters, is accepted; "Sign-in by doorman" (P-19) is the guard |
 | 6 | H-10, H-11, H-13: the code did less than P-04, P-03 and P-30 say | The code was changed the same day to do what the rules say |
 | 7 | H-12: a session ended in one process could be written back by a renewal in another (P-29) | A `Store` gained an atomic `replace`; a renewal writes back with it; a store without it is refused. The other half (a refused renewal deleting tokens another process just stored) is a known limit, not decided further: X12 |
+| 8 | H-14: adding roles, or removing roles without `member`, in a list answered the plain 503 when the one write failed (P-04 to the letter) | Both calls give the long message: "some of its changes may have been made". Changed in the code the same day |
 
 ## What the Lean model in step 2 would hold
 

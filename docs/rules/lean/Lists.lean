@@ -24,9 +24,12 @@
     - `invite_each`: each address runs `_invite`, the single invitation's own steps under its own hold, which
       Access.lean models (INV-21, 23, 31); its answer is decided by the same `part_way` as the forms here. The caps
       and their give-back are limits, not modelled.
-    - `add_roles`, and `remove_roles` without `member`: one hold and one call to Keycloak, as the single call (their
-      errors are left as they are: `part_way(None)`). `remove_roles` with `member` is the form `removeOne`; that the
-      roles named are declared (`require_roles`) is not modelled.
+    - `add_roles_each`, and `remove_roles_each` without `member` (the list routes for one person's roles): one hold
+      and one write to Keycloak. Their checks, the lock and the read before the write answer plainly; the write sits
+      in `part_way(done, writing=True)`, so its failure is answered "may have been made" (503), as `failOutcome`
+      answers a failing write here. They have one write and no state of this model, so they are not a form of it.
+      `remove_roles` with `member` is the form `removeOne`; that the roles named are declared (`require_roles`) is
+      not modelled.
     - A read that fails inside the writes of a removal (`directory.person`, between the grants and the roles) is
       answered as the next write failing without effect is: `fail false`.
     - An invitation, a role change or a hand edit appears only as `setRoles` (any change of the role mappings while

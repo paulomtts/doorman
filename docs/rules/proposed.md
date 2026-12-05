@@ -24,7 +24,7 @@ are those of `decision-matrices.md`, section 7.
 | H-11 | P-03: an empty list delete or revoke took the app's lock | Closed 2026-12-05 (code) |
 | H-12 | P-29: a session ended in one process could be written back by a renewal in another | Closed 2026-12-05 (the owner's decision; code). The other half is a known limit, left open: X12 |
 | H-13 | P-30: signing out failed when the issuer was not yet known and Keycloak was out of reach | Closed 2026-12-05 (code) |
-| H-14 | P-04 to the letter: adding roles, or removing roles without `member`, in a list answers the plain 503 | Open: found 2026-12-05; the owner has not decided |
+| H-14 | P-04 to the letter: adding roles, or removing roles without `member`, in a list answered the plain 503 | Decided by the owner and closed 2026-12-05 (code) |
 
 ---
 
@@ -128,8 +128,8 @@ entry fails without having taken effect, and the answer is "may have been made" 
 
 ## Found while proving (2026-12-05)
 
-Four places where the code did less than an approved rule says. The code was changed for each the same day; each is
-kept here with what it was and how it was closed. A fifth, smaller, is open.
+Five places where the code did less than an approved rule says. The code was changed for each the same day; each
+is kept here with what it was and how it was closed.
 
 ### H-10 A Postgres failure inside the first entry of a list answered 500 (P-04)
 P-04: "When a dependency fails … the answer is never 'done'; it says that some changes may have been made and that
@@ -187,13 +187,17 @@ started, with Keycloak out of reach, `end` forgot the session and then raised.
   test_end_works_when_the_issuer_is_not_yet_known_and_keycloak_cannot_be_reached(). Lean: `Client.lean` · `p30`,
   `p30_issuer_unknown_and_keycloak_down`; the old behaviour is the mutant `mutant_end_needs_the_issuer`.
 
-### H-14 Adding roles, or removing roles without `member`, in a list answers the plain 503 (P-04, to the letter)
-`POST /users/{id}/roles/add` and `/roles/remove` are among the list forms P-04 speaks of ("a call with lists that
-passed its checks. When a dependency fails … it says that some changes may have been made"). With several roles and
-no `member` among those to remove, the change is one call to Keycloak, and when it fails the answer is the plain 503
-"A dependency is unavailable." (RL-7; `controller.py` · `add_roles`, `remove_roles_each` with `part_way(None)` in
-`membership_service.py` · `remove_roles`). Scenario: an app adds `editor` and `viewer` to a member; Keycloak makes
-the change and its answer is lost (A7); the app is told 503 without the words that some changes may have been made.
-It is all or none and safe to send again, as every single call's 503 is; only the words differ from the rule. Not
-modelled in Lean (one hold, one call, as the single call). **Open:** the owner has not decided whether P-04 should
-exclude these two forms or the answer should change.
+### H-14 Adding roles, or removing roles without `member`, in a list answered the plain 503 (P-04, to the letter)
+`POST /users/{id}/roles/add` and `/roles/remove` are among the list forms P-04 speaks of. With several roles and no
+`member` among those to remove, the change is one write to Keycloak, and when it failed the answer was the plain 503
+"A dependency is unavailable.", without the words that some changes may have been made, although the write may have
+taken effect with its answer lost (A7).
+- **Decided by the owner and closed 2026-12-05: both calls give the long message.** The one write sits in
+  `part_way(done, writing=True)` (`membership_service.py` · `add_roles`, `remove_roles`; `controller.py` ·
+  `add_roles_each`, `remove_roles_each`): its failure, a dependency's or anything unexpected (logged), answers "some
+  of its changes may have been made" (503). The checks, the lock and the read before the write stay plain; the
+  single-role routes are unchanged. Matrix: RL-7 to RL-9. Tests: access/application/test_add_roles_each ("the
+  identity system down on the write", "an unexpected error on the write",
+  test_sent_again_after_a_failure_on_the_write_the_call_finishes(),
+  test_the_single_form_keeps_its_plain_answer_when_the_write_fails()); test_remove_roles_each (the "…, without
+  member" cases). Not modelled in Lean: one hold and one write, with no state of the list model.

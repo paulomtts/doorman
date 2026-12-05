@@ -137,8 +137,9 @@ class MembershipService:
             if address not in kept:
                 self._quotas.give_back(key, window)
 
-    def add_roles(self, app: str, user: UserId, roles: Iterable[str], issued_at: int) -> None:
-        """The roles are given in one call to the identity system: all of them, or on a failure none."""
+    def add_roles(self, app: str, user: UserId, roles: Iterable[str], issued_at: int, done: list[str] | None = None) -> None:
+        """The roles are given in one call to the identity system. Given the `done` of a call with lists, a failure of
+        that call says that some changes may have been made: a dependency that failed may have acted first."""
         roles = tuple(dict.fromkeys(roles))
         bounded(len(roles))
         if not roles:
@@ -148,14 +149,16 @@ class MembershipService:
             catalog = open_to(self._catalogs.get(app), issued_at)
             catalog.require_roles(roles)
             self._person(catalog, user).require_member()
-            self._directory.add_roles(catalog, user, roles)
+            with part_way(done, writing=True):
+                self._directory.add_roles(catalog, user, roles)
 
     def remove_roles(self, app: str, user: UserId, roles: Iterable[str], issued_at: int, done: list[str] | None = None) -> None:
         """A stranger and an unknown ID both have nothing to remove, so the answer tells an app nothing about accounts.
 
         Removing `member` removes the person from the app: item grants go first, so a failure leaves them a member.
         They go even when the identity system no longer counts the person a member, or no longer has the account.
-        Given the `done` of a call with lists, a failure once they began to go says that some changes may have been made.
+        Given the `done` of a call with lists, a failure once they began to go, or of the write that takes the roles,
+        says that some changes may have been made.
         """
         roles = tuple(dict.fromkeys(roles))
         bounded(len(roles))
@@ -172,7 +175,8 @@ class MembershipService:
                 person = self._directory.person(catalog, user)
                 if person is None or not person.roles:
                     return
-                self._directory.remove_roles(catalog, user, tuple(person.roles) if MEMBER in roles else roles)
+                with part_way(done, writing=True):
+                    self._directory.remove_roles(catalog, user, tuple(person.roles) if MEMBER in roles else roles)
 
     def remove_each(self, app: str, users: Iterable[UserId], issued_at: int) -> None:
         """Removes each person from the app as removing `member` does, one person per hold of the app's lock, so a long
