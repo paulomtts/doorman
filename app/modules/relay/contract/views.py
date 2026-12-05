@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
@@ -18,3 +18,19 @@ class DeliveryView:
     http_status: int | None
     """The status the last attempt was answered with; None before any, or when none came back."""
     publication: PublicationId | None
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One attempt a dispatcher claimed: what it posts, where, and the attempt's number. The URL, the token and the
+    body are never shown."""
+
+    id: DeliveryId
+    receiver: str
+    number: int
+    """1 for the first attempt; the result is written only while the delivery is still on this attempt."""
+    url: str = field(repr=False)
+    token: str = field(repr=False)
+    """The callback token whose audience is the receiver."""
+    body: str = field(repr=False)
+    """The JSON text posted: the delivery's ID, kind, sender, name, payload and attempt number."""

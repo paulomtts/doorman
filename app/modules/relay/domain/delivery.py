@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from app.modules.relay.domain.errors import DeliveriesInvalid, PayloadTooLarge, SendInvalid
+from app.modules.relay.domain.peer import Peer
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 PENDING, DELIVERING, DELIVERED, FAILED, EXPIRED, CANCELLED = "pending", "delivering", "delivered", "failed", "expired", "cancelled"
@@ -67,6 +68,22 @@ class DeliveryRules:
         if attempts >= MOST_ATTEMPTS:
             return FAILED, None
         return PENDING, now + RETRY_WAITS[max(attempts, 1) - 1]
+
+    @staticmethod
+    def endpoint(kind: str, name: str, sender: Peer | None, receiver: Peer | None) -> str | None:
+        """Where a delivery goes now, read at every attempt: None when its sender is gone or disabled, its receiver is
+        gone, or the receiver no longer takes it from the sender at a declared endpoint. Only a job is taken so far."""
+        if kind != JOB or sender is None or sender.disabled or receiver is None:
+            return None
+        return receiver.takes(name, sender.name)
+
+    @staticmethod
+    def body(job: Waiting, attempt: int) -> str:
+        """The JSON text posted for an attempt. The payload goes in as the text that was sent, never read and written
+        again, so the receiver gets exactly that value."""
+        fields = {"id": job.id, "kind": job.kind, "sender": job.sender, "name": job.name}
+        head = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))[:-1]
+        return f'{head},"payload":{job.payload},"attempt":{attempt}}}'
 
     @staticmethod
     def check_send(name: str, payload: str, max_wait: int | None, key: str | None) -> int:

@@ -1,0 +1,110 @@
+"""Use case: one dispatcher at a time expires what waited too long, cancels what lost its consent, and forgets what
+is old."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from app.modules.relay.application.ports.outcomes import Outcomes
+from app.modules.relay.contract import Busy, SweepQueue, Swept, Unreachable
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EXPIRED, PENDING
+from tests.fakes.relay import FakeQueue
+from tests.modules.relay.application.helpers import PEERS, controller, queued
+from tests.modules.relay.builders import NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
+
+PAST = NOW_S
+"""An expiry that has come."""
+BILLING_DISABLED = (PEERS[0], a_peer("billing", disabled=True, accepts={}), PEERS[2])
+SHOP_DISABLED = (a_peer(disabled=True), *PEERS[1:])
+SHOP_TAKES_NO_REFUND_FROM_BILLING = (a_peer(accepts={**SHOP_ACCEPTS, "refund": ("billing", ())}), *PEERS[1:])
+SHOP_TAKES_NO_REFUND = (a_peer(accepts={"print-label": ("jobs", ())}), *PEERS[1:])
+SHOP_ENDPOINT_GONE = (a_peer(endpoints={"jobs": SHOP_ENDPOINTS["jobs"]}), *PEERS[1:])
+MIXED = [
+    queued(1),
+    queued(2, attempts=1, due_at=NOW_S + 60),
+    queued(3, receiver="crm"),
+    queued(4, status=DELIVERING, attempts=1, lease=NOW_S + 30),
+    queued(5, sender="shop", name="print-label"),
+]
+"""For shop from billing: one waiting its turn, one waiting for a retry; one for crm from billing; one in flight; one
+that shop sent itself."""
+
+
+@pytest.mark.parametrize(
+    "given, when, then",
+    [
+        pytest.param(
+            dict(queued=[queued(1, expires_at=PAST)]), SweepQueue(), Swept(1, 0), id="a pending delivery past its expiry is expired"
+        ),
+        pytest.param(
+            dict(queued=[queued(1, attempts=2, due_at=NOW_S + 300, expires_at=PAST)]),
+            SweepQueue(),
+            Swept(1, 0),
+            id="one waiting for a retry is expired too",
+        ),
+        pytest.param(
+            dict(queued=[queued(1, status=DELIVERING, attempts=1, lease=NOW_S + 30, expires_at=PAST)]),
+            SweepQueue(),
+            Swept(0, 0),
+            id="one in flight is never expired",
+        ),
+        pytest.param(dict(queued=[queued(1, expires_at=NOW_S + 1)]), SweepQueue(), Swept(0, 0), id="one not yet past its expiry waits"),
+        pytest.param(
+            dict(queued=MIXED, peers=BILLING_DISABLED), SweepQueue(), Swept(0, 3), id="a disabled sender's pending jobs are cancelled"
+        ),
+        pytest.param(dict(queued=MIXED, peers=(PEERS[0], PEERS[2])), SweepQueue(), Swept(0, 3), id="a sender that is gone too"),
+        pytest.param(
+            dict(queued=MIXED, peers=SHOP_TAKES_NO_REFUND_FROM_BILLING),
+            SweepQueue(),
+            Swept(0, 2),
+            id="jobs of a withdrawn from_apps entry are cancelled",
+        ),
+        pytest.param(
+            dict(queued=MIXED, peers=SHOP_TAKES_NO_REFUND), SweepQueue(), Swept(0, 2), id="jobs of a removed job name are cancelled"
+        ),
+        pytest.param(
+            dict(queued=MIXED, peers=SHOP_ENDPOINT_GONE), SweepQueue(), Swept(0, 2), id="jobs to a removed endpoint are cancelled"
+        ),
+        pytest.param(
+            dict(queued=MIXED[:4], peers=SHOP_DISABLED), SweepQueue(), Swept(0, 0), id="a disabled receiver's jobs from others wait"
+        ),
+        pytest.param(dict(queued=MIXED), SweepQueue(), Swept(0, 0), id="nothing to do"),
+        pytest.param(
+            dict(queued=MIXED, peers=BILLING_DISABLED, sweep_busy=True), SweepQueue(), Busy(), id="another process holds the sweep"
+        ),
+        pytest.param(dict(queued=MIXED, down=True), SweepQueue(), Unreachable(), id="the database is down"),
+    ],
+)
+def test_sweep_queue(given, when, then):
+    assert controller(**given).sweep(when) == then
+
+
+def test_each_expired_and_cancelled_delivery_is_recorded_once():
+    queue, outcomes = (
+        FakeQueue(queued=[queued(1, expires_at=PAST), queued(2), queued(3, sender="shop", name="print-label")]),
+        Mock(spec=Outcomes),
+    )
+    controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue())
+    assert [row.status for row in queue.rows.values()] == [EXPIRED, CANCELLED, PENDING]
+    assert outcomes.record.call_args_list == [((queue.rows[an_id(1)],),), ((queue.rows[an_id(2)],),)]
+
+
+def test_a_busy_sweep_changes_nothing():
+    queue, outcomes = FakeQueue(queued=[queued(1, expires_at=PAST), queued(2)], sweep_busy=True), Mock(spec=Outcomes)
+    before = dict(queue.rows)
+    controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue())
+    assert (queue.rows, queue.forgotten) == (before, [])
+    outcomes.record.assert_not_called()
+
+
+def test_a_second_sweep_changes_nothing_more():
+    queue, outcomes = FakeQueue(queued=[queued(1, expires_at=PAST), queued(2)]), Mock(spec=Outcomes)
+    relay = controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes)
+    assert [relay.sweep(SweepQueue()), relay.sweep(SweepQueue())] == [Swept(1, 1), Swept(0, 0)]
+    assert outcomes.record.call_count == 2
+
+
+def test_a_sweep_forgets_what_is_old():
+    queue = FakeQueue()
+    controller(queue=queue).sweep(SweepQueue())
+    assert queue.forgotten == [NOW_S]

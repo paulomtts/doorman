@@ -1,0 +1,191 @@
+"""Use case: a dispatcher claims the deliveries that are due, for as many attempts as it has room for."""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from app.modules.relay.application.ports.outcomes import Outcomes
+from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Unreachable
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, FAILED, LEASE, PENDING
+from tests.fakes.relay import FakeCallbackTokens, FakeQueue
+from tests.modules.relay.application.helpers import PEERS, controller, queued
+from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
+
+PAYLOAD = '{"order": 42}'
+BILLING_DISABLED = (PEERS[0], a_peer("billing", disabled=True, accepts={}), PEERS[2])
+SHOP_DISABLED = (a_peer(disabled=True), *PEERS[1:])
+SHOP_TAKES_NO_REFUND_FROM_BILLING = (a_peer(accepts={**SHOP_ACCEPTS, "refund": ("billing", ())}), *PEERS[1:])
+SHOP_ENDPOINT_GONE = (a_peer(endpoints={"jobs": SHOP_ENDPOINTS["jobs"]}), *PEERS[1:])
+LIVE = NOW_S + 30
+"""A lease still running."""
+
+
+def body(number, attempt=1, payload=PAYLOAD):
+    return f'{{"id":"{an_id(number)}","kind":"job","sender":"billing","name":"refund","payload":{payload},"attempt":{attempt}}}'
+
+
+def attempt(number, attempt=1, receiver="shop"):
+    url = BILLING_URL if receiver == "shop" else JOBS_URL
+    return Attempt(an_id(number), receiver, attempt, url, f"token-for-{receiver}", body(number, attempt))
+
+
+def shop(*numbers, **fields):
+    return [queued(number, **fields) for number in numbers]
+
+
+def crm(*numbers, **fields):
+    return [queued(number, receiver="crm", **fields) for number in numbers]
+
+
+@pytest.mark.parametrize(
+    "given, when, then",
+    [
+        pytest.param(dict(queued=shop(1)), ClaimDeliveries(20), Claimed((attempt(1),)), id="a due delivery is claimed"),
+        pytest.param(
+            dict(queued=shop(1, 2, 3, 4, 5, 6)),
+            ClaimDeliveries(20),
+            Claimed(tuple(attempt(n) for n in (1, 2, 3, 4))),
+            id="at most 4 in flight to one receiver",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1, 2, 3, status=DELIVERING, attempts=1, lease=LIVE), *shop(4, 5)]),
+            ClaimDeliveries(20),
+            Claimed((attempt(4),)),
+            id="with 3 already in flight, 1 more",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1, 2, 3, 4), *crm(5, 6, 7, 8)]),
+            ClaimDeliveries(2),
+            Claimed((attempt(1), attempt(2))),
+            id="room is not exceeded",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1, 2), *crm(3, 4)]),
+            ClaimDeliveries(6),
+            Claimed((attempt(1), attempt(2), attempt(3, receiver="crm"), attempt(4, receiver="crm"))),
+            id="each receiver due is visited, oldest first",
+        ),
+        pytest.param(dict(queued=shop(1)), ClaimDeliveries(0), Claimed(()), id="no room, nothing claimed"),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], tokens=FakeCallbackTokens(none_for=("shop",))),
+            ClaimDeliveries(20),
+            Claimed((attempt(2, receiver="crm"),)),
+            id="a receiver with no token is skipped",
+        ),
+        pytest.param(
+            dict(queued=shop(1), claimed={"shop"}),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="a receiver another dispatcher is claiming for is skipped",
+        ),
+        pytest.param(dict(queued=shop(1), peers=SHOP_DISABLED), ClaimDeliveries(20), Claimed(()), id="a disabled receiver is skipped"),
+        pytest.param(
+            dict(queued=shop(1), peers=SHOP_DISABLED, disabled=()),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="a receiver disabled after it was listed is skipped",
+        ),
+        pytest.param(
+            dict(queued=shop(1, attempts=1, due_at=NOW_S + 5)), ClaimDeliveries(20), Claimed(()), id="a retry not yet due is left"
+        ),
+        pytest.param(
+            dict(queued=shop(1, attempts=1, due_at=NOW_S)), ClaimDeliveries(20), Claimed((attempt(1, 2),)), id="a retry due now is claimed"
+        ),
+        pytest.param(
+            dict(queued=shop(1, expires_at=NOW_S)), ClaimDeliveries(20), Claimed(()), id="a pending delivery past its expiry is not claimed"
+        ),
+        pytest.param(
+            dict(queued=shop(1), peers=BILLING_DISABLED), ClaimDeliveries(20), Claimed(()), id="a job whose sender is disabled is cancelled"
+        ),
+        pytest.param(
+            dict(queued=shop(1), peers=(PEERS[0], PEERS[2])), ClaimDeliveries(20), Claimed(()), id="a job whose sender is gone is cancelled"
+        ),
+        pytest.param(
+            dict(queued=shop(1), peers=SHOP_TAKES_NO_REFUND_FROM_BILLING),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="a job the receiver no longer accepts from the sender is cancelled",
+        ),
+        pytest.param(
+            dict(queued=shop(1), peers=SHOP_ENDPOINT_GONE), ClaimDeliveries(20), Claimed(()), id="a job whose endpoint is gone is cancelled"
+        ),
+        pytest.param(
+            dict(queued=[*shop(1, status=DELIVERING, attempts=1, lease=NOW_S), *shop(2)]),
+            ClaimDeliveries(20),
+            Claimed((attempt(1, 2), attempt(2))),
+            id="an expired lease is put back and counted as an attempt",
+        ),
+        pytest.param(
+            dict(queued=shop(1, status=DELIVERING, attempts=2, lease=NOW_S - 1)),
+            ClaimDeliveries(20),
+            Claimed((attempt(1, 3),)),
+            id="a receiver with only an expired lease is still visited",
+        ),
+        pytest.param(
+            dict(queued=shop(1, status=DELIVERING, attempts=6, lease=NOW_S)),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="an expired lease on the sixth attempt fails",
+        ),
+        pytest.param(dict(queued=shop(1), down=True), ClaimDeliveries(20), Unreachable(), id="the database is down"),
+    ],
+)
+def test_claim_deliveries(given, when, then):
+    assert controller(**given).claim(when) == then
+
+
+def test_the_body_holds_the_delivery_and_the_payload_as_sent():
+    payload = '{"text": "ação ✓", "n": 1.0e10}'
+    claimed = controller(queued=shop(1, payload=payload)).claim(ClaimDeliveries(20))
+    sent = claimed.attempts[0].body
+    assert json.loads(sent) == {
+        "id": an_id(1),
+        "kind": "job",
+        "sender": "billing",
+        "name": "refund",
+        "payload": json.loads(payload),
+        "attempt": 1,
+    }
+    assert f'"payload":{payload},' in sent
+
+
+def test_a_claimed_delivery_is_in_flight_on_a_lease_of_60_seconds():
+    queue = FakeQueue(queued=shop(1))
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts, queue.leases[an_id(1)]) == (DELIVERING, 1, NOW_S + LEASE)
+
+
+def test_a_receiver_with_no_token_counts_no_attempt_and_is_not_touched():
+    queue = FakeQueue(queued=[*shop(1), *shop(2, status=DELIVERING, attempts=1, lease=NOW_S)])
+    controller(queue=queue, tokens=FakeCallbackTokens(none_for=("shop",))).claim(ClaimDeliveries(20))
+    assert [(row.status, row.attempts) for row in queue.rows.values()] == [(PENDING, 0), (DELIVERING, 1)]
+
+
+@pytest.mark.parametrize(
+    "peers",
+    [
+        pytest.param(BILLING_DISABLED, id="the sender is disabled"),
+        pytest.param((PEERS[0], PEERS[2]), id="the sender is gone"),
+        pytest.param(SHOP_TAKES_NO_REFUND_FROM_BILLING, id="the receiver no longer accepts it from the sender"),
+        pytest.param(SHOP_ENDPOINT_GONE, id="the endpoint is gone"),
+    ],
+)
+def test_a_job_that_lost_its_consent_is_cancelled_and_recorded_not_delivered(peers):
+    queue, outcomes = FakeQueue(queued=shop(1)), Mock(spec=Outcomes)
+    controller(peers=peers, queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (CANCELLED, 0)
+    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+
+
+def test_a_lost_sixth_attempt_fails_and_is_recorded():
+    queue, outcomes = FakeQueue(queued=shop(1, status=DELIVERING, attempts=6, lease=NOW_S)), Mock(spec=Outcomes)
+    controller(queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (FAILED, 6)
+    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+
+
+def test_an_attempt_never_shows_its_url_token_or_payload():
+    secret = Attempt(an_id(1), "shop", 1, "https://shop.example/hook?key=s3cret", "tok3n", body(1, payload='{"card": "4242"}'))
+    shown = repr(Claimed((secret,))) + repr(DeliverAttempt(secret))
+    assert not any(text in shown for text in ("s3cret", "tok3n", "4242"))

@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from app.modules.relay.contract.views import DeliveryView
+from app.modules.relay.contract.views import Attempt, DeliveryView
 from app.modules.relay.domain.values import DeliveryId
 
 
@@ -70,7 +70,49 @@ class Cancelled:
     """Those of the IDs named that were waiting and are now cancelled; any other was not."""
 
 
+@dataclass(frozen=True)
+class Claimed:
+    attempts: tuple[Attempt, ...]
+    """Each attempt claimed, now in flight on a lease of 60 seconds; to be made at once."""
+
+
+@dataclass(frozen=True)
+class Delivered:
+    """The receiver answered 2xx."""
+
+
+@dataclass(frozen=True)
+class Retrying:
+    """The attempt failed; the delivery waits for its next one."""
+
+
+@dataclass(frozen=True)
+class Failed:
+    """The last attempt failed."""
+
+
+@dataclass(frozen=True)
+class Lost:
+    """The attempt's lease ran out before its result came: the delivery was put back or taken again, and the result
+    was not written."""
+
+
+@dataclass(frozen=True)
+class Swept:
+    expired: int
+    cancelled: int
+    """Pending deliveries whose sender is disabled or gone, or whose consent was withdrawn."""
+
+
+@dataclass(frozen=True)
+class Busy:
+    """Another process is sweeping."""
+
+
 SendJobsResult = Sent | Unknown | Short | Full | TooLarge | Rejected | Refused | Unreachable
 ReadDeliveriesResult = DeliveriesRead | Unknown | Rejected | Unreachable
 ListDeliveriesResult = DeliveriesListed | Rejected | Unreachable
 CancelDeliveriesResult = Cancelled | Rejected | Unreachable
+ClaimDeliveriesResult = Claimed | Unreachable
+DeliverAttemptResult = Delivered | Retrying | Failed | Lost | Unreachable
+SweepQueueResult = Swept | Busy | Unreachable

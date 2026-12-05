@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -12,6 +13,44 @@ class Accepted:
 
     ids: Mapping[str, DeliveryId]
     charged: Mapping[str, int]
+
+
+class Claiming(Protocol):
+    """One receiver's deliveries, while this dispatcher alone claims for it: every call is in one transaction that
+    holds the receiver's claim lock, committed when the claim ends."""
+
+    def put_back(self) -> tuple[Record, ...]:
+        """Makes each of the receiver's `delivering` rows whose lease has run out `pending` again, due at once, its
+        attempts as they are (the lost attempt counts), or `failed` when that was attempt `MOST_ATTEMPTS`; returns those
+        it made `failed`. Each change is conditional on the row still being `delivering` on that lease."""
+        ...
+
+    def in_flight(self) -> int:
+        """The receiver's `delivering` rows."""
+        ...
+
+    def candidates(self, limit: int) -> tuple[Waiting, ...]:
+        """Up to `limit` of the receiver's `pending` rows whose retry time has passed and whose `expires_at` has not,
+        oldest first, locked (skipping rows another transaction holds) until the claim ends."""
+        ...
+
+    def cancel(self, ids: tuple[str, ...]) -> tuple[Record, ...]:
+        """Makes each of these rows that is still `pending` `cancelled`; returns those it changed."""
+        ...
+
+    def paced(self, balance: str) -> int | None:
+        """Takes 1 from the receiver's balance of this name; None when it was taken or there is no such balance, else
+        the seconds until it would be there."""
+        ...
+
+    def wait(self, id: str, until: int) -> None:
+        """Leaves a `pending` row as it is but due at `until`; no attempt is counted."""
+        ...
+
+    def take(self, ids: tuple[str, ...]) -> Mapping[str, int]:
+        """Makes each of these rows that is still `pending` `delivering`, adds one to its attempts and sets its lease to
+        now + `LEASE`; returns the attempt number of each taken, by ID."""
+        ...
 
 
 class Queue(Protocol):
@@ -35,4 +74,42 @@ class Queue(Protocol):
 
     def cancel(self, sender: str, ids: tuple[str, ...], now: int) -> tuple[Record, ...]:
         """Makes each of these IDs that `sender` sent and that is `pending` `cancelled`, and returns those it changed."""
+        ...
+
+    def due(self, now: int, limit: int) -> tuple[str, ...]:
+        """Up to `limit` receivers, oldest first, that are not disabled and have a `pending` row whose retry time has
+        passed and whose `expires_at` has not, or a `delivering` row whose lease has run out."""
+        ...
+
+    def claiming(self, receiver: str, now: int) -> AbstractContextManager[Claiming | None]:
+        """One transaction holding `claim:<receiver>`, taken without waiting; None, and nothing done, when another
+        dispatcher holds it. The transaction commits when the block ends, and rolls back if it raises."""
+        ...
+
+    def finish(self, id: str, attempts: int, status: str, http_status: int | None, due_at: int | None, now: int) -> Record | None:
+        """Writes an attempt's result, in one statement, only if the row is still `delivering` on attempt `attempts`:
+        its status, the answer's status, the retry time (None for a final status), and no lease. None, changing
+        nothing, when the row moved on: its lease ran out and it was put back, taken again or failed."""
+        ...
+
+    def sweeping(self) -> AbstractContextManager[bool]:
+        """Tries the `sweep` lock without waiting; whether this process holds it for the block."""
+        ...
+
+    def expire(self, now: int) -> tuple[Record, ...]:
+        """Makes every `pending` row whose `expires_at` has come `expired`; returns those it changed. A `delivering`
+        row is never expired."""
+        ...
+
+    def routes(self) -> tuple[tuple[str, str, str, str], ...]:
+        """Each `(kind, sender, receiver, name)` that has a `pending` row, once."""
+        ...
+
+    def cancel_route(self, kind: str, sender: str, receiver: str, name: str, now: int) -> tuple[Record, ...]:
+        """Makes every `pending` row of this route `cancelled`; returns those it changed."""
+        ...
+
+    def forget(self, now: int) -> None:
+        """Removes the payload of each delivery final for 3 days, each delivery final for 30, and each key older than a
+        day."""
         ...

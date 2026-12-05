@@ -1,8 +1,22 @@
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 
 from app.kernel.errors import Unavailable
 from app.modules.relay.application.ports.queue import Accepted
-from app.modules.relay.domain.delivery import CANCELLED, MOST_A_PAGE, MOST_FROM_ONE, MOST_WAITING, PENDING, Record
+from app.modules.relay.domain.delivery import (
+    CANCELLED,
+    DELIVERING,
+    EXPIRED,
+    FAILED,
+    LEASE,
+    MOST_A_PAGE,
+    MOST_ATTEMPTS,
+    MOST_FROM_ONE,
+    MOST_WAITING,
+    PENDING,
+    Record,
+    Waiting,
+)
 from app.modules.relay.domain.errors import QueueFull
 
 DAY = 24 * 60 * 60
@@ -18,15 +32,49 @@ class FakePeers:
         return self.peers.get(name)
 
 
-class FakeQueue:
-    """Deliveries as `{id: Record}`, with each accepted job's `Waiting` in `jobs` and each answer by `(sender, key)` in
-    `keys`, with the time it was given. `most_from_one` and `most_waiting` are the caps; `short`, an error, is raised by
-    every `accept` as a balance that is short would; `down=True` makes every call raise `Unavailable`."""
+@dataclass(frozen=True)
+class Queued:
+    """A job as it sits in the queue: its status and attempts, when a retry is due (None: at once) and when the lease
+    of the attempt in flight ends."""
 
-    def __init__(self, records=(), down=False, short=None, most_from_one=MOST_FROM_ONE, most_waiting=MOST_WAITING):
+    job: Waiting
+    status: str = PENDING
+    attempts: int = 0
+    due_at: int | None = None
+    lease: int | None = None
+
+
+class FakeQueue:
+    """Deliveries as `{id: Record}`, oldest first, with each job's `Waiting` in `jobs`, its retry time in `due_at`, its
+    lease in `leases`, and each answer by `(sender, key)` in `keys`, with the time it was given. `most_from_one` and
+    `most_waiting` are the caps; `short`, an error, is raised by every `accept` as a balance that is short would;
+    `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
+    receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
+    seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran."""
+
+    def __init__(
+        self,
+        records=(),
+        down=False,
+        short=None,
+        most_from_one=MOST_FROM_ONE,
+        most_waiting=MOST_WAITING,
+        queued=(),
+        disabled=(),
+        claimed=(),
+        sweep_busy=False,
+        balances=None,
+    ):
         self.rows = {record.id: record for record in records}
-        self.jobs, self.keys = {}, {}
+        self.jobs, self.keys, self.due_at, self.leases = {}, {}, {}, {}
         self.down, self.short, self.most_from_one, self.most_waiting = down, short, most_from_one, most_waiting
+        self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
+        self.balances, self.forgotten = dict(balances or {}), []
+        for entry in queued:
+            job = entry.job
+            self.jobs[job.id] = job
+            self.rows[job.id] = Record(job.id, job.kind, job.sender, job.receiver, job.name, entry.status, entry.attempts, None, None)
+            self.due_at[job.id], self.leases[job.id] = entry.due_at, entry.lease
 
     def accept(self, jobs, key, spend, now):
         self._answer()
@@ -76,6 +124,150 @@ class FakeQueue:
                 changed.append(self.rows[row.id])
         return tuple(changed)
 
+    def due(self, now, limit):
+        self._answer()
+        found = [
+            row.receiver
+            for row in self.rows.values()
+            if row.receiver not in self.disabled and (self._due(row, now) or self._lost(row, now))
+        ]
+        return tuple(dict.fromkeys(found))[:limit]
+
+    @contextmanager
+    def claiming(self, receiver, now):
+        self._answer()
+        yield None if receiver in self.claimed else FakeClaiming(self, receiver, now)
+
+    def finish(self, id, attempts, status, http_status, due_at, now):
+        self._answer()
+        row = self.rows.get(id)
+        if row is None or row.status != DELIVERING or row.attempts != attempts:
+            return None
+        self.rows[id] = replace(row, status=status, http_status=http_status)
+        self.due_at[id], self.leases[id] = due_at, None
+        return self.rows[id]
+
+    @contextmanager
+    def sweeping(self):
+        self._answer()
+        yield not self.sweep_busy
+
+    def expire(self, now):
+        self._answer()
+        return self._change((row for row in self.rows.values() if row.status == PENDING and self._expired(row, now)), EXPIRED)
+
+    def routes(self):
+        self._answer()
+        return tuple(dict.fromkeys((row.kind, row.sender, row.receiver, row.name) for row in self.rows.values() if row.status == PENDING))
+
+    def cancel_route(self, kind, sender, receiver, name, now):
+        self._answer()
+        route = (kind, sender, receiver, name)
+        return self._change(
+            (row for row in self.rows.values() if row.status == PENDING and (row.kind, row.sender, row.receiver, row.name) == route),
+            CANCELLED,
+        )
+
+    def forget(self, now):
+        self._answer()
+        self.forgotten.append(now)
+
+    def _due(self, row, now):
+        """Pending, its retry time passed, and not past its `max_wait`."""
+        due_at = self.due_at.get(row.id)
+        return row.status == PENDING and (due_at is None or due_at <= now) and not self._expired(row, now)
+
+    def _lost(self, row, now):
+        """In flight on a lease that has run out."""
+        lease = self.leases.get(row.id)
+        return row.status == DELIVERING and lease is not None and lease <= now
+
+    def _expired(self, row, now):
+        job = self.jobs.get(row.id)
+        return job is not None and job.expires_at <= now
+
+    def _change(self, rows, status):
+        changed = [replace(row, status=status) for row in list(rows)]
+        for row in changed:
+            self.rows[row.id] = row
+        return tuple(changed)
+
     def _answer(self):
         if self.down:
             raise Unavailable()
+
+
+class FakeClaiming:
+    """One receiver's deliveries while this dispatcher holds `claim:<receiver>`."""
+
+    def __init__(self, queue, receiver, now):
+        self.queue, self.receiver, self.now = queue, receiver, now
+
+    def put_back(self):
+        self.queue._answer()
+        lost = [row for row in self._mine() if self.queue._lost(row, self.now)]
+        failed = []
+        for row in lost:
+            status = FAILED if row.attempts >= MOST_ATTEMPTS else PENDING
+            self.queue.rows[row.id] = replace(row, status=status)
+            self.queue.due_at[row.id], self.queue.leases[row.id] = self.now, None
+            if status == FAILED:
+                failed.append(self.queue.rows[row.id])
+        return tuple(failed)
+
+    def in_flight(self):
+        self.queue._answer()
+        return sum(row.status == DELIVERING for row in self._mine())
+
+    def candidates(self, limit):
+        self.queue._answer()
+        return tuple(self.queue.jobs[row.id] for row in self._mine() if self.queue._due(row, self.now))[:limit]
+
+    def cancel(self, ids):
+        self.queue._answer()
+        return self.queue._change((row for row in self._mine() if row.id in ids and row.status == PENDING), CANCELLED)
+
+    def paced(self, balance):
+        self.queue._answer()
+        wait = self.queue.balances.get(balance)
+        return None if not wait else wait
+
+    def wait(self, id, until):
+        self.queue._answer()
+        self.queue.due_at[id] = until
+
+    def take(self, ids):
+        self.queue._answer()
+        taken = {}
+        for row in self._mine():
+            if row.id in ids and row.status == PENDING:
+                self.queue.rows[row.id] = replace(row, status=DELIVERING, attempts=row.attempts + 1)
+                self.queue.leases[row.id] = self.now + LEASE
+                taken[row.id] = row.attempts + 1
+        return taken
+
+    def _mine(self):
+        return [row for row in self.queue.rows.values() if row.receiver == self.receiver]
+
+
+class FakeCallbackTokens:
+    """A token for each receiver, `token-for-<receiver>` unless `tokens` names one; none for those in `none_for`."""
+
+    def __init__(self, tokens=None, none_for=()):
+        self.tokens, self.none_for, self.asked = dict(tokens or {}), set(none_for), []
+
+    def token_for(self, receiver):
+        self.asked.append(receiver)
+        return None if receiver in self.none_for else self.tokens.get(receiver, f"token-for-{receiver}")
+
+
+class FakeCallbacks:
+    """Answers each URL with the status in `answers`; a URL not there, or answered None, gets no answer in time. Every
+    call is kept in `posts` as `(url, token, body)`."""
+
+    def __init__(self, answers=None):
+        self.answers, self.posts = dict(answers or {}), []
+
+    def post(self, url, token, body):
+        self.posts.append((url, token, body))
+        return self.answers.get(url)

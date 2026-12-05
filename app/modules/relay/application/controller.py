@@ -1,26 +1,41 @@
 from app.kernel.errors import Unavailable
+from app.modules.relay.application.services.dispatch_service import DispatchService
 from app.modules.relay.application.services.sending_service import SendingService
 from app.modules.relay.contract import (
+    Busy,
     CancelDeliveries,
     CancelDeliveriesResult,
     Cancelled,
+    ClaimDeliveries,
+    ClaimDeliveriesResult,
+    Claimed,
+    DeliverAttempt,
+    DeliverAttemptResult,
+    Delivered,
     DeliveriesListed,
     DeliveriesRead,
+    Failed,
     Full,
     ListDeliveries,
     ListDeliveriesResult,
+    Lost,
     ReadDeliveries,
     ReadDeliveriesResult,
     Refused,
     Rejected,
+    Retrying,
     SendJobs,
     SendJobsResult,
     Sent,
     Short,
+    SweepQueue,
+    SweepQueueResult,
+    Swept,
     TooLarge,
     Unknown,
     Unreachable,
 )
+from app.modules.relay.domain.delivery import DELIVERED, FAILED
 from app.modules.relay.domain.errors import (
     CreditsShort,
     DeliveriesInvalid,
@@ -34,8 +49,8 @@ from app.modules.relay.domain.errors import (
 
 
 class RelayController:
-    def __init__(self, sending: SendingService):
-        self._sending = sending
+    def __init__(self, sending: SendingService, dispatch: DispatchService):
+        self._sending, self._dispatch = sending, dispatch
 
     def send(self, command: SendJobs) -> SendJobsResult:
         try:
@@ -86,3 +101,26 @@ class RelayController:
         except Unavailable:
             return Unreachable()
         return Cancelled(ids)
+
+    def claim(self, command: ClaimDeliveries) -> ClaimDeliveriesResult:
+        try:
+            attempts = self._dispatch.claim(command.room)
+        except Unavailable:
+            return Unreachable()
+        return Claimed(attempts)
+
+    def deliver(self, command: DeliverAttempt) -> DeliverAttemptResult:
+        try:
+            record = self._dispatch.deliver(command.attempt)
+        except Unavailable:
+            return Unreachable()
+        if record is None:
+            return Lost()
+        return Delivered() if record.status == DELIVERED else Failed() if record.status == FAILED else Retrying()
+
+    def sweep(self, command: SweepQueue) -> SweepQueueResult:
+        try:
+            swept = self._dispatch.sweep()
+        except Unavailable:
+            return Unreachable()
+        return Busy() if swept is None else Swept(*swept)

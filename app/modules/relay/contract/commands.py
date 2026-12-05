@@ -1,6 +1,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from app.modules.relay.contract.views import Attempt
+
 
 @dataclass(frozen=True)
 class SendJobs:
@@ -40,3 +42,19 @@ class ListDeliveries:
 class CancelDeliveries:
     app: str
     ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ClaimDeliveries:
+    room: int
+    """The most attempts to claim: the dispatcher's free threads."""
+
+
+@dataclass(frozen=True)
+class DeliverAttempt:
+    attempt: Attempt
+
+
+@dataclass(frozen=True)
+class SweepQueue:
+    pass

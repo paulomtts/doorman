@@ -1,0 +1,108 @@
+from app.kernel.time import Clock
+from app.modules.relay.application.ports.callback_tokens import CallbackTokens
+from app.modules.relay.application.ports.callbacks import Callbacks
+from app.modules.relay.application.ports.outcomes import Outcomes
+from app.modules.relay.application.ports.peers import Peers
+from app.modules.relay.application.ports.queue import Claiming, Queue
+from app.modules.relay.contract import Attempt
+from app.modules.relay.domain.delivery import DELIVERED, MOST_IN_FLIGHT, DeliveryRules, Record
+from app.modules.relay.domain.peer import Peer
+
+
+class DispatchService:
+    """What a dispatcher claims, what came of each attempt, and the sweep. Consent and whether the apps are enabled are
+    read again at every claim and every sweep, never kept from the send."""
+
+    def __init__(self, peers: Peers, queue: Queue, tokens: CallbackTokens, callbacks: Callbacks, outcomes: Outcomes, clock: Clock):
+        self._peers, self._queue, self._tokens, self._callbacks = peers, queue, tokens, callbacks
+        self._outcomes, self._clock = outcomes, clock
+
+    def claim(self, room: int) -> tuple[Attempt, ...]:
+        """Up to `room` attempts, at most `MOST_IN_FLIGHT` in flight to any one receiver, each receiver due visited in
+        turn, oldest first. A receiver with no callback token, or whose claim another dispatcher holds, is passed over
+        with nothing changed. What a claim made final is recorded once its transaction has committed."""
+        if room <= 0:
+            return ()
+        now, attempts, peers = self._now(), [], {}
+        for receiver in self._queue.due(now, room):
+            if len(attempts) >= room:
+                break
+            token = self._tokens.token_for(receiver)
+            if token is None:
+                continue
+            final: list[Record] = []
+            with self._queue.claiming(receiver, now) as claiming:
+                if claiming is not None:
+                    attempts += self._claim_for(claiming, receiver, token, room - len(attempts), peers, final)
+            for record in final:
+                self._outcomes.record(record)
+        return tuple(attempts)
+
+    def deliver(self, attempt: Attempt) -> Record | None:
+        """Posts the attempt and writes its result: `delivered` on a 2xx, otherwise pending for a retry or `failed`
+        after the last. None when the attempt's lease was lost meanwhile: then nothing is written."""
+        status = self._callbacks.post(attempt.url, attempt.token, attempt.body.encode())
+        now = self._now()
+        if status is not None and 200 <= status < 300:
+            after, due_at = DELIVERED, None
+        else:
+            after, due_at = DeliveryRules.after_failure(attempt.number, now)
+        record = self._queue.finish(attempt.id, attempt.number, after, status, due_at, now)
+        if record is not None and due_at is None:
+            self._outcomes.record(record)
+        return record
+
+    def sweep(self) -> tuple[int, int] | None:
+        """Expires what waited past its `max_wait`, cancels what lost its sender or consent, forgets what is old, and
+        returns how many it expired and cancelled; None, with nothing done, when another process is sweeping."""
+        with self._queue.sweeping() as mine:
+            if not mine:
+                return None
+            now, peers = self._now(), {}
+            expired = self._queue.expire(now)
+            cancelled: list[Record] = []
+            for kind, sender, receiver, name in self._queue.routes():
+                if DeliveryRules.endpoint(kind, name, self._peer(sender, peers), self._peer(receiver, peers)) is None:
+                    cancelled += self._queue.cancel_route(kind, sender, receiver, name, now)
+            for record in (*expired, *cancelled):
+                self._outcomes.record(record)
+            self._queue.forget(now)
+            return len(expired), len(cancelled)
+
+    def _claim_for(
+        self, claiming: Claiming, receiver: str, token: str, room: int, peers: dict[str, Peer | None], final: list[Record]
+    ) -> list[Attempt]:
+        """Under the receiver's claim: lost leases put back, then its due deliveries that still have consent taken, up
+        to its free places and `room`; those that lost it cancelled. A receiver disabled since it was listed gets
+        nothing, and its deliveries wait. Every delivery made final is added to `final`."""
+        final += claiming.put_back()
+        to = self._peer(receiver, peers)
+        places = min(MOST_IN_FLIGHT - claiming.in_flight(), room)
+        if (to is not None and to.disabled) or places <= 0:
+            return []
+        going, refused = [], []
+        for job in claiming.candidates(places):
+            endpoint = DeliveryRules.endpoint(job.kind, job.name, self._peer(job.sender, peers), to)
+            address = None if endpoint is None or to is None else to.address(endpoint)
+            if address is None:
+                refused.append(job.id)
+            else:
+                going.append((job, address[0]))
+        if refused:
+            final += claiming.cancel(tuple(refused))
+        taken = claiming.take(tuple(job.id for job, _ in going)) if going else {}
+        return [
+            Attempt(job.id, receiver, taken[job.id], url, token, DeliveryRules.body(job, taken[job.id]))
+            for job, url in going
+            if job.id in taken
+        ]
+
+    def _peer(self, name: str, peers: dict[str, Peer | None]) -> Peer | None:
+        """The app as it is now, read once a claim or a sweep."""
+        if name not in peers:
+            peers[name] = self._peers.get(name)
+        return peers[name]
+
+    def _now(self) -> int:
+        """Epoch seconds."""
+        return int(self._clock.now().timestamp())

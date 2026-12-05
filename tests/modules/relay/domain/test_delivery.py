@@ -3,8 +3,10 @@ from functools import partial
 
 import pytest
 
-from app.modules.relay.domain.delivery import FAILED, LONGEST_WAIT, MOST_PAYLOAD, PENDING, DeliveryRules, Waiting
+from app.modules.relay.domain.delivery import EVENT, FAILED, JOB, LONGEST_WAIT, MOST_PAYLOAD, PENDING, DeliveryRules, Waiting
 from app.modules.relay.domain.errors import PayloadTooLarge, SendInvalid
+from app.modules.relay.domain.peer import Peer
+from app.modules.relay.domain.values import DeliveryId
 
 PASSES = nullcontext()
 
@@ -104,3 +106,32 @@ def test_a_refusal_never_shows_the_payload():
 def test_a_waiting_job_s_repr_never_shows_its_payload():
     job = Waiting("id", "job", "billing", "shop", "refund", '{"secret": "hunter2"}', 0)
     assert "hunter2" not in repr(job)
+
+
+def a_peer(name, disabled=False, accepts=None):
+    return Peer(name, disabled, None, {"jobs": ("https://shop.example/hooks", None)}, accepts or {}, {})
+
+
+SHOP = a_peer("shop", accepts={"refund": ("jobs", ("billing",))})
+
+
+@pytest.mark.parametrize(
+    "kind, sender, receiver, endpoint",
+    [
+        pytest.param(JOB, a_peer("billing"), SHOP, "jobs", id="a job the receiver takes from the sender goes to its endpoint"),
+        pytest.param(JOB, a_peer("billing", disabled=True), SHOP, None, id="not from a disabled sender"),
+        pytest.param(JOB, None, SHOP, None, id="not from a sender that is gone"),
+        pytest.param(JOB, a_peer("billing"), None, None, id="not to a receiver that is gone"),
+        pytest.param(JOB, a_peer("crm"), SHOP, None, id="not from a sender the receiver does not take it from"),
+        pytest.param(EVENT, a_peer("billing"), SHOP, None, id="not an event, not yet"),
+    ],
+)
+def test_endpoint(kind, sender, receiver, endpoint):
+    assert DeliveryRules.endpoint(kind, "refund", sender, receiver) == endpoint
+
+
+def test_the_body_carries_the_payload_as_it_was_sent():
+    job = Waiting(DeliveryId("d1"), JOB, "billing", "shop", "refund", '{"text": "ação ✓", "n": 1.0e10}', 0)
+    assert DeliveryRules.body(job, 2) == (
+        '{"id":"d1","kind":"job","sender":"billing","name":"refund","payload":{"text": "ação ✓", "n": 1.0e10},"attempt":2}'
+    )
