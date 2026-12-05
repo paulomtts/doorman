@@ -88,6 +88,12 @@ STEADY_BOUNDS = "A steady refill adds 1 to 1000000000000 credits every 1 to 3153
         pytest.param(
             dict(down=True), CreateBalances("billing", NewBalances(("ai",), 10, Refill())), Unreachable(), id="the database is down"
         ),
+        pytest.param(
+            dict(down=True),
+            CreateBalances("billing", NewBalances(("a\ud800",), 10)),
+            Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters."),
+            id="a lone surrogate in a name never reaches the store",
+        ),
     ],
 )
 def test_create_balances(given, when, then):

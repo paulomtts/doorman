@@ -425,26 +425,65 @@ def test_a_name_given_twice_is_counted_and_sent_once(client):
     assert [call.args[0].amount for call in web.app.state.apps.throttle.call_args_list] == [1, 1, 1, 1]
 
 
-NOT_UNICODE = {"detail": "Text in the body must be valid Unicode, with no lone surrogates."}
+SURROGATE_BODIES = [
+    pytest.param("put", "/credits", '{"names": ["a\\ud800"], "capacity": 10}', id="creating"),
+    pytest.param("post", "/credits/take", '{"amounts": {"a\\ud800": 1}}', id="taking"),
+    pytest.param("post", "/credits/give", '{"amounts": {"a\\udfff": 1}}', id="giving"),
+    pytest.param("post", "/credits/charge", '{"amounts": {"a\\ud800": 1}}', id="charging"),
+    pytest.param("post", "/credits/read", '{"names": ["a\\ud800"]}', id="reading"),
+    pytest.param("post", "/credits/delete", '{"names": ["ai", "a\\ud800"]}', id="deleting"),
+]
+JSON = {"Content-Type": "application/json"}
+
+
+@pytest.mark.parametrize("method, path, body", SURROGATE_BODIES)
+def test_a_caller_without_a_token_is_turned_away_whatever_its_body_holds(client, method, path, body):
+    credits = Mock()
+    page = client(credits=credits).request(method.upper(), path, content=body, headers=JSON | {"Authorization": ""})
+    assert shown(page) == {"detail": "A bearer token is required."}
+    assert credits.mock_calls == []
+
+
+@pytest.mark.parametrize("method, path, body", SURROGATE_BODIES)
+def test_a_counted_caller_sending_a_lone_surrogate_is_answered_as_the_module_says(client, method, path, body):
+    name = {"put": "create", "post": path.rsplit("/", 1)[-1]}[method]
+    refused = Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters.")
+    web = client(credits=Mock(**{f"{name}.return_value": refused}))
+    page = web.request(method.upper(), path, content=body, headers=JSON)
+    assert shown(page) == {"detail": refused.reason}
+    assert [call.args[0].key.split(":")[0] for call in web.app.state.apps.throttle.call_args_list][:2] == ["credits-ip", "credits-app"]
 
 
 @pytest.mark.parametrize(
-    "method, path, body",
+    "body, shown_loc",
     [
-        pytest.param("put", "/credits", '{"names": ["a\\ud800"], "capacity": 10}', id="creating"),
-        pytest.param("post", "/credits/take", '{"amounts": {"a\\ud800": 1}}', id="taking"),
-        pytest.param("post", "/credits/give", '{"amounts": {"a\\udfff": 1}}', id="giving"),
-        pytest.param("post", "/credits/charge", '{"amounts": {"a\\ud800": 1}}', id="charging"),
-        pytest.param("post", "/credits/read", '{"names": ["a\\ud800"]}', id="reading"),
-        pytest.param("post", "/credits/delete", '{"names": ["ai", "a\\ud800"]}', id="deleting"),
-        pytest.param("post", "/credits/take", '{"amounts": {"ai": 1}, "key": "k\\ud800"}', id="a key"),
+        pytest.param('{"amounts": {"\\ud800": "x"}}', ["body", "amounts", "\ufffd" * 3], id="an amount's name in a refusal"),
+        pytest.param('{"amounts": {"ai": 1}, "k\\ud800": 1}', ["body"], id="an unknown field's name in a refusal"),
+        pytest.param('{"amounts": {"ai": 1}, "key": "k\\ud800"}', ["body", "key"], id="a key that is not text"),
     ],
 )
-def test_a_name_with_a_lone_surrogate_never_reaches_the_controller(client, method, path, body):
+def test_a_refusal_never_echoes_text_that_cannot_be_sent(client, body, shown_loc):
     credits = Mock()
-    page = client(credits=credits).request(method.upper(), path, content=body, headers={"Content-Type": "application/json"})
-    assert shown(page) == NOT_UNICODE
+    page = client(credits=credits).post("/credits/take", content=body, headers=JSON)
+    assert [problem["loc"] for problem in shown(page)["detail"]] == [shown_loc]
     assert credits.mock_calls == []
+
+
+def test_an_unknown_field_of_a_create_is_named_without_text_that_cannot_be_sent(client):
+    body = '{"names": ["ai"], "capacity": 10, "a\\ud800": 1, "refill": {"mode": "never", "p\\udfff": 1}}'
+    page = client().put("/credits", content=body, headers=JSON)
+    assert shown(page) == {"detail": "Unknown fields: a\\ud800, refill.p\\udfff."}
+
+
+DEEP = "[" * 5000 + "]" * 5000
+
+
+@pytest.mark.parametrize("method, path, body, name, result", EVERY_ROUTE)
+def test_a_body_too_deep_to_read_is_a_client_error(client, method, path, body, name, result):
+    credits = Mock(**{f"{name}.return_value": result})
+    page = client(credits=credits).request(method.upper(), path, content=DEEP, headers=JSON)
+    assert page.status_code < 500
+    assert (credits.mock_calls == []) is (method != "get")
 
 
 @pytest.mark.parametrize(

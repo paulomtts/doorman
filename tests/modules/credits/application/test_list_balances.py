@@ -38,6 +38,18 @@ A_HUNDRED_AND_ONE = [a_balance(f"n{i:03}") for i in range(101)]
             id="a prefix over 200 characters is refused",
         ),
         pytest.param(dict(down=True), ListBalances("billing"), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(down=True),
+            ListBalances("billing", "a\ud800"),
+            Rejected("A prefix is up to 200 characters, with no control or surrogate characters."),
+            id="a lone surrogate in a prefix never reaches the store",
+        ),
+        pytest.param(
+            dict(down=True),
+            ListBalances("billing", "", "a\ud800"),
+            Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters."),
+            id="a lone surrogate in after never reaches the store",
+        ),
     ],
 )
 def test_list_balances(given, when, then):

@@ -27,6 +27,12 @@ from tests.modules.credits.builders import HOURLY_100, a_balance, seconds_later
         ),
         pytest.param(dict(), ReadBalances("billing", ()), Rejected("Name 1 to 100 balances at a time."), id="no name is refused"),
         pytest.param(dict(down=True), ReadBalances("billing", ("ai",)), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(down=True),
+            ReadBalances("billing", ("ai", "a\ud800")),
+            Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters."),
+            id="a lone surrogate in a name never reaches the store",
+        ),
     ],
 )
 def test_read_balances(given, when, then):

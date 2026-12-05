@@ -24,6 +24,18 @@ from tests.modules.credits.builders import a_balance
             id="an amount over 10**12 is refused",
         ),
         pytest.param(dict(down=True), ChargeCredits("billing", {"ai": 1}), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(down=True),
+            ChargeCredits("billing", {"a\ud800": 1}),
+            Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters."),
+            id="a lone surrogate in a name never reaches the store",
+        ),
+        pytest.param(
+            dict(down=True),
+            ChargeCredits("billing", {"ai": 1}, key="k\ud800"),
+            Rejected("A key is 1 to 100 characters, with no control or surrogate characters."),
+            id="a lone surrogate in a key never reaches the store",
+        ),
     ],
 )
 def test_charge_credits(given, when, then):

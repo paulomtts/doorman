@@ -19,6 +19,12 @@ from tests.modules.credits.builders import a_balance
             id="a name too long is refused",
         ),
         pytest.param(dict(down=True), DeleteBalances("billing", ("ai",)), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(down=True),
+            DeleteBalances("billing", ("ai", "a\ud800")),
+            Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters."),
+            id="a lone surrogate in a name never reaches the store",
+        ),
     ],
 )
 def test_delete_balances(given, when, then):

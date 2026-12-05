@@ -35,29 +35,7 @@ from app.modules.credits.contract import (
 )
 from app.web.dependencies import CREDITS_PER_ADDRESS, CREDITS_PER_APP, apps_controller, crediting_app, credits_controller, per_entry
 
-
-async def valid_text(request: Request) -> None:
-    """A JSON body may spell a lone surrogate (`"\\ud800"`), which is no Unicode text: no name, key or other text
-    holding one goes further, as neither the database nor an answer could carry it."""
-    try:
-        body = await request.json()
-    except ValueError:
-        return
-    if not _encodable(body):
-        raise HTTPException(422, "Text in the body must be valid Unicode, with no lone surrogates.")
-
-
-def _encodable(value: object) -> bool:
-    if isinstance(value, str):
-        return not any(0xD800 <= ord(character) <= 0xDFFF for character in value)
-    if isinstance(value, dict):
-        return all(_encodable(key) and _encodable(item) for key, item in value.items())
-    if isinstance(value, list):
-        return all(_encodable(item) for item in value)
-    return True
-
-
-router = APIRouter(dependencies=[Depends(valid_text)])
+router = APIRouter()
 
 
 WHOLE = ("capacity", "start")
@@ -72,6 +50,8 @@ async def well_formed(request: Request) -> None:
         body = await request.json()
     except ValueError:
         return
+    except RecursionError:
+        raise HTTPException(422, "The body is nested too deeply.") from None
     if not isinstance(body, dict):
         return
     refill = body.get("refill")
@@ -79,7 +59,7 @@ async def well_formed(request: Request) -> None:
     unknown = sorted(set(body) - {field.name for field in fields(NewBalances)})
     unknown += sorted(f"refill.{name}" for name in set(refill) - {field.name for field in fields(Refill)})
     if unknown:
-        raise HTTPException(422, f"Unknown fields: {', '.join(unknown)}.")
+        raise HTTPException(422, f"Unknown fields: {', '.join(_sendable(name) for name in unknown)}.")
     counts = [body.get(name) for name in WHOLE] + [refill.get(name) for name in WHOLE_IN_REFILL]
     if not all(count is None or type(count) is int for count in counts):
         raise HTTPException(422, "The capacity, start, and the refill's amount and period are whole numbers.")
@@ -226,6 +206,11 @@ def _counted(request: Request, apps: AppsController, caller: Admitted, names: Se
     unique = tuple(dict.fromkeys(names))
     per_entry(request, apps, caller.app, "credits-", len(unique), CREDITS_PER_APP, CREDITS_PER_ADDRESS)
     return unique
+
+
+def _sendable(name: str) -> str:
+    """A field's name as an answer can carry it: a lone surrogate, which no UTF-8 text can hold, as its escape."""
+    return name.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _canonical(refill: Refill) -> Refill:
