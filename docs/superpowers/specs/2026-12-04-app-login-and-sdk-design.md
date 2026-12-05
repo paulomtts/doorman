@@ -1,20 +1,19 @@
 # Sign-in through doorman, and a new Python SDK
 
-Status: **being rewritten.** Later on 2026-12-04 the owner switched back to Keycloak's screens with one shared theme
-("Yes, switch back to Keycloak screens, with the shared theme"). Everything below about apps' own screens, passwords
+Status: **being rewritten.** Later on 2026-12-04 the owner decided to switch back to Keycloak's screens with one
+shared theme. Everything below about apps' own screens, passwords
 passing through doorman, password links and password sessions is **withdrawn**: do not build it. Nothing here is built. Where it differs from
 `2026-12-03-doorman-design.md`, this document wins.
 
 ## Intent
 
-The owner, 2026-12-04:
+The owner's requirements, 2026-12-04:
 
-1. "Your SDK is horrible. It should be seamless and very easy to use. Instead, you have the user declaring a class and
-   making manual HTTP calls. […] I didn't see anything about registering things to Doorman, […] and it should all be
-   doable via the SDK."
-2. "Each app must handle its own login screen. That means that nobody would go to key cloak before going through
-   doorman itself." Then: "We're just going to go with apps serving their own login screens. The only thing is that
-   they're going to forward us the passwords. apps are responsible for their own safety."
+1. The SDK must be seamless and easy to use: an app developer must not declare a class or make HTTP calls by hand, and
+   everything, registering things with doorman included, must be doable through the SDK.
+2. Each app handles its own sign-in screen, so nobody reaches Keycloak without going through doorman first. The owner
+   then decided that apps serve their own sign-in screens and forward the passwords to doorman, and that apps are
+   responsible for their own safety.
 
 **Goals.** An app developer writes no HTTP call, no token handling and no OAuth code. A person signing in to an app
 sees only that app's screens.
@@ -123,8 +122,8 @@ locally). Its current Keycloak rights appear to be enough; a live run must confi
 Still `doorman-client`, rewritten. It is the only thing an app talks to doorman through. One setting, `DOORMAN_URL`,
 plus the secret that registration returns.
 
-**Tied to no framework.** The owner, 2026-12-04: "you should not couple it to any particular framework such as FastAPI.
-is just an SDK." It imports no web framework and takes and returns plain values, so it works the same from FastAPI,
+**Tied to no framework.** Required by the owner, 2026-12-04: the SDK is coupled to no particular framework, such as
+FastAPI. It imports no web framework and takes and returns plain values, so it works the same from FastAPI,
 Django, a script or a worker. It ships no routes, no pages and no framework dependencies.
 
 ```python
@@ -200,8 +199,8 @@ The guide shows each of these once, and the example app does them.
 configuration.
 
 **Operator actions** (registration tokens, disable, enable, renew) are in the package too, on a separate `Operator`
-object that needs an operator's sign-in, never an app's secret. The owner, 2026-12-04: "every action that a user could do
-via the API must be usable via the SDK."
+object that needs an operator's sign-in, never an app's secret. Required by the owner, 2026-12-04: every action that can be done
+through the API can be done through the SDK.
 
 ## What changes elsewhere
 

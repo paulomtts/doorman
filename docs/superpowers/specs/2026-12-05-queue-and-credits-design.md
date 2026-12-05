@@ -1,27 +1,29 @@
 # A queue that delivers, and credits
 
 Status: **approved by the owner 2026-12-05**, proposals and calls included. Nothing is built. The new rule wording
-is still to be approved (see "Rules"). Three kinds of statement are kept apart: the owner's words
-(quoted), proposals the owner was shown but did not confirm **(proposal)**, and decisions made while writing this
-**(call)**. Proposals and calls are the owner's to overrule. The owner answered four questions on 2026-12-05; their
-answers, and five changes they approved the same day, are in the text, marked "owner, 2026-12-05". No question is
-left open.
+is still to be approved (see "Rules"). Three kinds of statement are kept apart: the owner's requirements and
+decisions (restated here in plain words and marked as the owner's), proposals the owner was shown but did not confirm
+**(proposal)**, and decisions made while writing this **(call)**. Proposals and calls are the owner's to overrule. The
+owner answered four questions on 2026-12-05; their answers, five changes they approved the same day, and one decision
+made when they confirmed the build plan (a publish and the waiting caps) are in the text, marked "owner, 2026-12-05".
+No question is left open.
 
 ## Intent
 
 Two things every app ends up building, built once.
 
-- **A queue that delivers.** The owner: "app sends us a job to put into its own individual queue. We 'dispatch' that job
-  by calling back the target (usually the same app that sent us the job) via webhook." Later: "we don't run the jobs,
-  we're merely a notification system... a kind of radio tower... we could even allow payloads to be sent along." And:
-  "All we should care about is delivering the job to the target. Whether it completes it or not is not our concern."
-- **Credits.** The owner: "keep track of available number of tokens and regenerate them over time. We only store
-  quantities, so apps ask us if they have enough tokens for an action before taking that action." Called credits here,
-  because "token" already means a sign-in token **(proposal)**.
+- **A queue that delivers** (the owner's requirement). An app hands doorman a job, which waits in a queue of its
+  own; doorman dispatches it by calling the target back by webhook, and the target is usually the app that sent it.
+  doorman runs no job: it only notifies, and a payload may travel with the notification. Its whole concern is that the
+  job reaches the target; whether the target then finishes the work is not doorman's business.
+- **Credits** (the owner's requirement). doorman keeps a count of what is available and refills it over time. It
+  stores quantities only: an app asks whether it has enough for an action before it takes that action. The owner
+  called them tokens; they are called credits here, because "token" already means a sign-in token **(proposal)**.
 
-**Goals.** An app sends a job to itself or to another app; publishes an event that subscribed apps receive ("BOTH"
-addressed send and publish/subscribe, the owner); subscribes and unsubscribes "while running"; keeps "as many balances
-as they want" with "multiple modes of refilling"; may pay for a send from a balance. Every route has an SDK method; the
+**Goals.** An app sends a job to itself or to another app; publishes an event that subscribed apps receive (the owner
+asked for both the addressed send and publish/subscribe); subscribes and unsubscribes while it runs; keeps as many
+balances as it wants, with more than one way of refilling (both the owner's requirements); may pay for a send from a
+balance. Every route has an SDK method; the
 SDK imports no web framework; a call that takes one value also takes a list.
 
 **Non-goals** (not now): running jobs, knowing whether the work finished, order of delivery, exactly-once, delayed or
@@ -45,7 +47,7 @@ spending another's balance.
 
 | Queue | Trade-off | |
 |---|---|---|
-| **Our own table and loop in Postgres** | No new package or schema; we write claiming and crash recovery, below | **Chosen by the owner, 2026-12-05** ("Our own loop"), replacing their earlier "Lets go with PgQueuer" |
+| **Our own table and loop in Postgres** | No new package or schema; we write claiming and crash recovery, below | **Chosen by the owner, 2026-12-05**, replacing their earlier choice of PgQueuer |
 | PgQueuer (MIT, on Postgres, v2.3.1) | See the note under these tables | Not used |
 | Procrastinate | Same family as PgQueuer | Not chosen |
 | Hatchet | A separate server to run and secure | Not chosen |
@@ -59,7 +61,7 @@ spending another's balance.
 
 | Credits | Trade-off | |
 |---|---|---|
-| **Our own table** | About one table and one pure rule; refill is arithmetic on a stored amount and time | **Chosen by the owner** ("build limiter") |
+| **Our own table** | About one table and one pure rule; refill is arithmetic on a stored amount and time | **Chosen by the owner**: build our own |
 | OpenMeter | A metering product with its own services to run | Not chosen |
 | A Redis-based limiter | Needs Redis, which the stack does not have | Not chosen |
 
@@ -113,7 +115,7 @@ delivery = await doorman.deliveries.verify(headers, body)   # in the app's webho
 | SDK | Route (shape is the builder's call) | One or a list of | Answer |
 |---|---|---|---|
 | `jobs.send(to, name, payload, max_wait=, spend=, key=)` | `POST /jobs` | target apps | `.id` (or a list), `.charged` |
-| `events.publish(event, payload, max_wait=, spend=, key=)` | `POST /events/{event}` | | `.id`, `.copies`, `.charged` |
+| `events.publish(event, payload, max_wait=, spend=, key=)` | `POST /events/{event}` | | `.id`, `.copies`, `.skipped`, `.charged` |
 | `events.subscribe(event, endpoint=)` | `PUT /subscriptions` | events | |
 | `events.unsubscribe(event)` | `POST /subscriptions/remove` | events | |
 | `events.subscriptions()` | `GET /subscriptions` | | the app's own |
@@ -134,6 +136,12 @@ delivery = await doorman.deliveries.verify(headers, body)   # in the app's webho
   same answer, 404 **(proposal)**. `subscribe` to an event the app may not hear, or that does not exist: the same 404.
 - `publish` of an event the definition does not list: 422. With no subscriber it is accepted, makes no copy and charges
   nothing **(call)**. The publisher is told how many copies were made, not for whom **(call)**.
+- **A publish and a full queue (owner, 2026-12-05).** A subscriber whose queue is over a waiting cap (1,000 from this
+  publisher, or 10,000 in all) is skipped: it gets no copy of this publish, the other subscribers get theirs, and the
+  publish is not refused. A skip never fails silently: it is written to the logs (see "How the features meet").
+  Nothing is kept for the skipped subscriber to receive later; dead-lettering is for later, not now. The publisher is
+  also told how many subscribers were skipped, `.skipped`, a number and not for whom **(call)**; `.copies` stays the
+  number of copies made.
 - One subscription per app and event. Subscribing again does nothing; with another endpoint it moves the subscription
   **(call)**. A new subscriber gets only what is published afterwards **(proposal)**. At most 200 per app **(call)**.
 - A sender reads and cancels only what it sent. A receiver sees a delivery only when it arrives.
@@ -165,8 +173,8 @@ promised order; the ID is how a receiver ignores a repeat **(proposal)**.
 | `expired` | Waited longer than `max_wait`, or 7 days. Final |
 | `cancelled` | Dropped while pending. Final |
 
-These replace the owner's first list (pending, running, complete, timeout), as proposed after "I don't think 'done' is
-something we should care about" **(proposal)**.
+These replace the owner's first list (pending, running, complete, timeout), as proposed after the owner said that
+whether a job is done is not doorman's concern **(proposal)**.
 
 | From | To | When |
 |---|---|---|
@@ -177,8 +185,8 @@ something we should care about" **(proposal)**.
 | `pending` | `expired` | `max_wait` or 7 days have passed since it was accepted |
 | `pending` | `cancelled` | The sender cancels; the sender is disabled; consent or the subscription is withdrawn |
 
-- No other transition exists. `delivering` is never expired or cancelled: "Started jobs can't be dropped out." A cancel
-  that finds it `delivering` answers "not cancelled".
+- No other transition exists. `delivering` is never expired or cancelled: the owner required that a job, once
+  started, cannot be dropped. A cancel that finds it `delivering` answers "not cancelled".
 - Each transition is one conditional statement, so a cancel and a claim cannot both win.
 - **`max_wait` also counts between retries (call).** A job that failed once and is waiting is `pending` again, and
   expires like any other. The other reading (only before the first attempt) would let a retried job outlive its limit.
@@ -191,8 +199,8 @@ something we should care about" **(proposal)**.
 | Limit **(call)** | Value | Over it |
 |---|---|---|
 | Payload | 64 KiB | 413 |
-| Waiting from one sender for one receiver | 1,000 | 429 |
-| Waiting for one receiver in all | 10,000 | 429 |
+| Waiting from one sender for one receiver | 1,000 | A send: 429. A publish: that subscriber is skipped (owner, 2026-12-05) |
+| Waiting for one receiver in all | 10,000 | A send: 429. A publish: that subscriber is skipped (owner, 2026-12-05) |
 | Attempts in flight to one receiver | 4 | The rest wait |
 | Attempts in flight per dispatcher process | 20 | The rest wait |
 | Sends and publishes, per app a minute (a list counts each target) | 600, counted apart from other calls | 429 |
@@ -299,16 +307,18 @@ the refill; under `Never` only `give` pays it.
 
 ## How the features meet
 
-The owner: "we should map out how our features might interact with each other."
+The owner asked for a map of how the features act on each other.
 
 | | Rule | |
 |---|---|---|
 | `spend` on `send` or `publish` | Taken from the **sender's** own balance, once per job and once per publish, not per copy | proposal |
 | The balance does not exist | Ignored; `.charged` is empty | owner |
-| The balance exists but is short | "Refuse immediately": 402, nothing queued, `retry_after` given | owner |
+| The balance exists but is short | Refused at once (the owner's decision): 402, nothing queued, `retry_after` given | owner |
 | Several balances in `spend` | All or nothing, like `take` | call |
 | A job fails, expires or is cancelled | The credits go back, once, never above capacity | proposal |
 | A publish | Credits go back only when every copy is final and none was delivered | proposal |
+| A publish with a skipped subscriber | Charged once if at least one copy was made. If every subscriber was skipped no copy was made, so nothing is charged, as with no subscriber at all; `.charged` is empty | call |
+| The skip's log line | One line in the publisher's and in the skipped subscriber's log stream, as a delivery's result is written: publication ID, event, both apps, and that the subscriber's queue was full. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | owner (that it is logged); the rest is a call |
 | The balance was deleted meanwhile | Nothing to return to; dropped | call |
 | A receiver's `pace` | Each attempt takes 1 from the receiver's balance. Short: the delivery waits (not an attempt) and may expire. No such balance: no pacing | proposal; "each attempt" is a call |
 | A disabled sender | Cannot send or publish. Its pending deliveries are cancelled and refunded | proposal |
@@ -428,4 +438,5 @@ app shows a job.
 ## Questions for the owner
 
 None is open. Answered on 2026-12-05: our own loop instead of PgQueuer; the rules and the profile may change (wording
-still to be approved); a job waits in the receiver's queue; at most 1,000,000 balances per app.
+still to be approved); a job waits in the receiver's queue; at most 1,000,000 balances per app. Decided when the
+build plan was confirmed, 2026-12-05: a publish skips a subscriber whose queue is full and logs the skip.

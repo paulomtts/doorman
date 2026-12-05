@@ -937,7 +937,7 @@ All in `clients/python/src/doorman_client/sessions.py`, `stores.py`, `keys.py`; 
 | 2 | Log pushes in flight (INV-11) | Not acceptable: checked again immediately before storing. A tiny window between that check and Loki's write is acceptable (X9) |
 | 3 | Old app-wide roles on a new invitation (INV-23) | Cleared, as item grants are; a failed invitation's rollback must still be right. Done |
 | 4 | Narrowing a role (INV-25, UP-12) | Stays as it is |
-| 5 | How far X1 reaches (INV-10) | "Nothing admitted on a token from before the cut-off ever changes anything after it", for every access change and the definition update, under the lock. X1 closed |
+| 5 | How far X1 reaches (INV-10) | Nothing admitted on a token from before the cut-off ever changes anything after it: for every access change and the definition update, under the lock. X1 closed |
 | 6 | Clocks (INV-12) | Not asked; assumed (A3): doorman's and Keycloak's clocks agree to the second |
 | 7 | One process (A4) | Several copies may run later; change nothing now, list what is per process (guide, `operators.md`). The invariants are restated with the 30-second delay |
 | 8 | What an invitation tells (INV-32) | Not asked; assumed (A11): returning the user ID for any address is acceptable |

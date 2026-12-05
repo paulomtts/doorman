@@ -1,8 +1,8 @@
 # Branded Keycloak screens, and members only
 
-Status: direction approved by the owner (2026-12-04: "Yes, switch back to Keycloak screens, with the shared theme. Can
-apps register their themes?"; for refusing non-members at sign-in: "Others too: add it"). Details marked **(call)** were
-decided while the owner was away on 2026-12-05 and are theirs to overrule. It replaces what remains of
+Status: direction approved by the owner on 2026-12-04: switch back to Keycloak screens with the shared theme (the owner
+also asked whether apps could register their themes), and add refusing non-members at sign-in as well. Details marked
+**(call)** were decided while the owner was away on 2026-12-05 and are theirs to overrule. It replaces what remains of
 `2026-12-04-app-login-and-sdk-design.md`.
 
 ## Intent

@@ -1,3 +1,8 @@
+<#--
+  Keycloak 26.8.2's keycloak.v2/login/template.ftl (https://github.com/keycloak/keycloak), licensed under the Apache
+  License 2.0 (LICENSES/Apache-2.0.txt at the repository root). Changed by doorman: five brand hooks (the brand.ftl
+  import, the page title, the style, the header and the welcome).
+-->
 <#import "field.ftl" as field>
 <#import "footer.ftl" as loginFooter>
 <#import "theme-resources.ftl" as themeResourceTags>

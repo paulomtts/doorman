@@ -1,6 +1,8 @@
 <#--
   require-app-member's refusal: the account is not a member of the app. Its one button posts back to the step, which
   ends the Keycloak session and starts this sign-in again, so someone signed in elsewhere can switch accounts.
+  Adapted from Keycloak's base/login/error.ftl (https://github.com/keycloak/keycloak), licensed under the Apache
+  License 2.0 (LICENSES/Apache-2.0.txt at the repository root); changed by doorman.
 -->
 <#import "template.ftl" as layout>
 <@layout.registrationLayout displayMessage=false; section>

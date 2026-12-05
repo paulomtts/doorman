@@ -3,6 +3,8 @@ name = "doorman"
 version = "0.1.0"
 description = "Sign-in and access control for our apps, so no app builds them again."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.15"
 dependencies = [
     "alembic>=1.20.1",

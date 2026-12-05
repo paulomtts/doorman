@@ -1,11 +1,11 @@
 # Sign-in in the SDK, and a one-file example
 
-Status: **approved** by the owner on 2026-12-05 ("YES" to the sketch of `app.py` and this order of work). It replaces
+Status: **approved** by the owner on 2026-12-05 (the sketch of `app.py` and this order of work). It replaces
 the SDK-session parts of `2026-12-04-app-login-and-sdk-design.md`.
 
 ## Intent
 
-The owner, 2026-12-05: the example app "is huge and overly complicated and rarely ever demonstrates the SDK itself."
+The owner, 2026-12-05: the example app was too large and complicated, and showed little of the SDK itself.
 It was big because the SDK cannot sign anyone in, so the app hand-wrote that. Close the gap, then write the example as
 one short file.
 
@@ -56,15 +56,15 @@ No secret, token, code or cookie value appears in a log line, error or `repr`.
 
 ## Several permissions in one request
 
-The owner, 2026-12-05: "a user may want to collect multiple permissions simultaneously in the same request. That would
-save some consecutive requests." Then: "No need for a new function. Base function may accept single or list."
+Requested by the owner, 2026-12-05: an app may check several permissions in one request, saving consecutive requests.
+The owner then decided against a new function: the existing one accepts one value or a list.
 
 ```python
 await doorman.items.can(user, "note:read", note_id)                  # True
 await doorman.items.can(user, ["note:read", "note:share"], note_id)  # {"note:read": True, "note:share": False}
 ```
 
-The owner then, on a list answer always being truthy in Python: "Or you could create custom behavior for an iterable."
+On a list answer always being truthy in Python, the owner then suggested giving the answer its own behaviour.
 So the list answer is a `dict` subclass that is true only when **every** permission asked for is held:
 
 ```python
@@ -80,8 +80,8 @@ request against the check allowance.
 
 ## Lists in the other calls
 
-Second step, built after the one above. The owner, 2026-12-05: "Same applies to other functions." Shown the table below
-and the rules under it, they answered "Yes". The same functions, no new SDK names.
+Second step, built after the one above. The owner, 2026-12-05: the same applies to the other functions. Shown the table below
+and the rules under it, the owner approved them. The same functions, no new SDK names.
 
 | Call | One or a list of | With a list |
 |---|---|---|

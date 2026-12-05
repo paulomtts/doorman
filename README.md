@@ -57,3 +57,7 @@ http://127.0.0.1:8001).
 - [Python SDK](https://paulomtts.github.io/doorman/reference/python-client/) and
   [HTTP API](https://paulomtts.github.io/doorman/reference/http-api/)
 - Design notes, not published: `docs/project/`, `docs/rules/`, `docs/superpowers/specs/`
+
+## Licence
+
+MIT (`LICENSE`); the few files taken from Keycloak and xarch keep their own licences, listed in `THIRD_PARTY_NOTICES.md`.
