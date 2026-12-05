@@ -25,10 +25,10 @@ class DbBalances:
     def create(self, app: str, names: tuple[str, ...], capacity: int, refill: Refill, start: int | None, now: int) -> None:
         names = tuple(dict.fromkeys(names))
         with transaction(self._engine) as session:
+            if not set(names) <= set(self._rows(session, app, names, lock=False)):
+                xact_lock(session, f"balances:{app}")
             rows = self._rows(session, app, names)
             if any(name not in rows for name in names):
-                xact_lock(session, f"balances:{app}")
-                rows = self._rows(session, app, names)
                 held = session.exec(select(func.count()).select_from(BalanceRow).where(col(BalanceRow.app) == app)).one()
                 if held + sum(1 for name in names if name not in rows) > MOST_BALANCES:
                     raise TooManyBalances()
@@ -84,7 +84,8 @@ class DbBalances:
             session.exec(delete(BalanceRow).where(col(BalanceRow.app) == app, col(BalanceRow.name).in_(names)))
 
     def _rows(self, session: Session, app: str, names: tuple[str, ...], lock: bool = True) -> dict[str, BalanceRow]:
-        """The app's rows named, locked in name order unless only read."""
+        """The app's rows named, locked in name order unless only read. A create takes the app's advisory lock before
+        any row lock, so every lock is taken in one order: the app, then rows by name."""
         statement = select(BalanceRow).where(col(BalanceRow.app) == app, col(BalanceRow.name).in_(names)).order_by(col(BalanceRow.name))
         found = session.exec(statement.with_for_update() if lock else statement).all()
         return {row.name: row for row in found}

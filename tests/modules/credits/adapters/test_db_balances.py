@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy import event, text
 from sqlmodel import SQLModel, select
 
 from app.kernel.errors import Unavailable
@@ -206,3 +207,48 @@ def test_keys_written_before_a_time_are_forgotten():
         forget_keys(session, (T + SECOND) // SECOND)
     with Session(balances._engine) as session:
         assert [stored.key for stored in session.exec(select(CreditKeyRow)).all()] == ["new"]
+
+
+def statements_of(engine):
+    """Records each statement sent; a `SET LOCAL`, which SQLite does not know, is recorded and sent as `SELECT 1`."""
+    sent = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        sent.append(statement)
+        return ("SELECT 1", ()) if statement.startswith("SET LOCAL") else (statement, parameters)
+
+    event.listen(engine, "before_cursor_execute", record, retval=True)
+    return sent
+
+
+@pytest.mark.parametrize("dialect, bounded", [("postgresql", True), ("sqlite", False)], ids=["postgres", "sqlite"])
+def test_a_transaction_bounds_its_lock_waits_on_postgres_only(monkeypatch, dialect, bounded):
+    engine = an_engine()
+    sent = statements_of(engine)
+    monkeypatch.setattr(engine.dialect, "name", dialect)
+    with transaction(engine) as session:
+        session.exec(text("SELECT 2"))
+    assert ("SET LOCAL lock_timeout = '5s'" in sent, sent[-1]) == (bounded, "SELECT 2")
+
+
+@pytest.mark.parametrize(
+    "names, steps",
+    [
+        (("a", "c"), [("select", False), "advisory lock", ("select", True)]),
+        (("a",), [("select", False), ("select", True)]),
+    ],
+    ids=["a new name: the advisory lock, then the rows", "no new name: the rows only"],
+)
+def test_create_locks_the_app_before_any_row(monkeypatch, names, steps):
+    balances = balances_of("a")
+    taken = []
+    rows = DbBalances._rows
+
+    def select_rows(self, session, app, wanted, lock=True):
+        taken.append(("select", lock))
+        return rows(self, session, app, wanted, lock)
+
+    monkeypatch.setattr(DbBalances, "_rows", select_rows)
+    monkeypatch.setattr(db_balances, "xact_lock", lambda session, key: taken.append("advisory lock"))
+    balances.create("billing", names, 10, Refill(), None, T)
+    assert taken == steps
