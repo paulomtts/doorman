@@ -1,11 +1,13 @@
 site_name: doorman
 site_description: Sign-in and access control for our apps, so no app builds them again.
+site_url: https://paulomtts.github.io/doorman/
 repo_url: https://github.com/paulomtts/doorman
 repo_name: paulomtts/doorman
 
 # Only docs/guide/ is published: the design notes elsewhere in docs/ (project/, rules/, superpowers/) stay out.
 #   uv run --group docs mkdocs serve           http://127.0.0.1:8001 (doorman itself uses 8000)
 #   uv run --group docs mkdocs build --strict  into site/, which git ignores
+# CI (.github/workflows/docs.yml) publishes the same build to GitHub Pages on pushes to master.
 docs_dir: docs/guide
 site_dir: site
 dev_addr: 127.0.0.1:8001
@@ -82,6 +84,7 @@ nav:
       - Logs: guide/logs.md
   - Reference:
       - Python SDK: reference/python-client.md
+      - HTTP API: reference/http-api.md
   - For operators: operators.md
 
 extra_css:

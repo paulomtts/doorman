@@ -65,3 +65,30 @@ await doorman.logs.send(["invoice 7 paid", LogLine("earlier", at=then)], service
 ```
 
 Lines older than an hour, or over 256,000 bytes, are refused; the SDK sends them in batches under a mebibyte.
+
+## What doorman does with a push
+
+- **Who may push**: exactly who may make any other app call (not a disabled app, a token from before a cut-off, a
+  person's token or an unregistered client), checked before the body is read and again just before the lines go to
+  Loki, so a disable or cut-off that lands meanwhile stops them (401). One that lands during the call to Loki does not.
+- **Labels**: `app` comes from the token. Every other label is dropped except `service` and `container`, kept beside
+  each line (structured metadata, never labels, so they cost Loki no index). They are whatever the sender says, so a
+  pushed line may name the same container as one on doorman's machine: `{container="..."}` matches only that
+  machine's lines, `| container="..."` matches both, and `{app=...}` tells them apart. The sender's own metadata and
+  `X-Scope-OrgID` are ignored, and Loki makes up no `service_name`.
+- **Refused whole (400, and Alloy drops the batch)**: a line dated over an hour ago or over five minutes ahead, a line
+  over 256,000 bytes, a stream's labels over 4 KiB, or a `service` or `container` that is not a plain name. A batch
+  stops at its first bad line.
+- **Size (413)**: at most 2 MiB as sent and unpacked, 1,000 streams and 50,000 lines; a body that says it unpacks to
+  more is refused before unpacking. Only Loki's push format (snappy-compressed protobuf) is taken, as Alloy sends it,
+  at most 1 MiB a batch.
+- **60 MiB a minute per app**, counted as Loki counts (each line with its `service` and `container`). A batch that
+  would pass it is refused whole and not counted: 429, with `Retry-After`. Alloy (v1.22.0) ignores `Retry-After` and
+  retries on its own backoff, from half a second, doubling, up to ten times (about eight and a half minutes), so the
+  batch is stored once the next minute starts.
+- **Busy or failing**: eight pushes at a time in all, two per app, else 503. The body must arrive within 10 seconds
+  (408), and the call to Loki times out after 10 seconds without progress. Loki down, failing or over its own limits:
+  503, and Alloy retries; a line resent after a 503 is not stored twice. Loki refusing for good (another 4xx, such as
+  a line over an hour older than the newest the app has stored): 400, Alloy drops it, and Loki keeps the lines of the
+  batch it did accept.
+- Neither the token nor the lines are logged. Loki is not published; only doorman writes to it.

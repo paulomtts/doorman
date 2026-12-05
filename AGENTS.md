@@ -20,6 +20,8 @@ The code is in `app/` (pass `--app <folder>` to `xarch` when it is not `app/`). 
   the code, not the check.
 - `--strict`, which the guard test runs, also fails on each finding under `strict:`, a `weak` one too (a method that
   only forwards, a file no test reaches). A fresh project has none: fix each by its `fix:` line as soon as it shows.
+- The whole check, at the repository's root: `uv run xarch check --strict && uv run ruff check && uv run pytest`, then
+  `(cd clients/python && uv run pytest && uv run ruff check)`.
 - `xarch check --format json` prints the same as one JSON document, each violation with its `rule`, `file`, `line`,
   `message`, `fix` and `hint` (null when the project has none).
 

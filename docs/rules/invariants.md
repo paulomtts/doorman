@@ -16,8 +16,8 @@ password). Member. Removed person. Anonymous (no token, or a token that proves n
 **Code**: whether I believe the working tree upholds it: **yes**, **no** (with the exact sequence) or **unsure**.
 **Needs**: the assumptions, by the letters below.
 
-Short names for the documents: **spec** is `docs/superpowers/specs/2026-12-03-doorman-design.md`; **README** is
-`README.md`; **decisions** is the spec's section "Rule decisions (owner-approved 2026-12-04)".
+Short names for the documents: **spec** is `docs/superpowers/specs/2026-12-03-doorman-design.md`; **guide** is
+`docs/guide/`; **decisions** is the spec's section "Rule decisions (owner-approved 2026-12-04)".
 
 ## Summary
 
@@ -52,12 +52,12 @@ What changed since the first version of this page:
 | **A1** | Keycloak signs honestly and keeps its keys: nobody can forge `azp` (the client), `sub`, `iat` or the audience of a token. A client's service account ID never changes. |
 | **A2** | Keycloak issues no token to a disabled client, and none on an old secret once a renewal has been answered. |
 | **A3** | Keycloak's clock and every doorman process's agree to the second, and doorman's do not go back. Approved by the owner, 2026-12-04. |
-| **A4** | Any number of doorman processes against one Postgres (the owner: several may run later; one runs today). What lives in each process's memory is per process: the 30-second answers about people (a change made through one process shows in checks at once there, within 30 seconds elsewhere), the count of who waits for one app's lock (10 per process), the places for log pushes (8, 2 per app, per process). The invariants are stated so that they hold with several; the README, "Several copies of doorman", lists each. |
+| **A4** | Any number of doorman processes against one Postgres (the owner: several may run later; one runs today). What lives in each process's memory is per process: the 30-second answers about people (a change made through one process shows in checks at once there, within 30 seconds elsewhere), the count of who waits for one app's lock (10 per process), the places for log pushes (8, 2 per app, per process). The invariants are stated so that they hold with several; the guide, `operators.md`, "Several copies of doorman", lists each. |
 | **A5** | Nobody changes Keycloak, OpenFGA or doorman's database by hand, and roles are given to people directly (not through groups or composite roles). Where an invariant is meant to survive a hand edit, it says so. |
 | **A6** | Postgres does what it promises: one statement is atomic, and an advisory lock is held by one connection at a time. |
 | **A7** | A failed call to Keycloak, OpenFGA or Loki either did nothing or did all of it (it may have succeeded and only the answer was lost). |
 | **A8** | The doorman process does not die in the middle of an operation. Where an invariant holds even then, it says so. |
-| **A9** | Each app verifies tokens as the README says (signature, issuer, expiry, audience, `azp`, the `member` role), or uses `clients/python` (its `verify` or its sessions). Reworded 2026-12-05. |
+| **A9** | Each app verifies tokens as the guide says (`reference/http-api.md`, "Sign in and verify": signature, issuer, expiry, audience, `azp`, the `member` role), or uses `clients/python` (its `verify` or its sessions). Reworded 2026-12-05. |
 | **A10** | Keycloak's settings stay as `deploy/keycloak/` and the code set them: 5-minute access tokens, "full scope allowed" off, duplicate email addresses refused, only administrators change an address; the flows `app-browser` and `app-reset-credentials`, the client policy `doorman-members-only` and the login theme are in place as `deploy/keycloak/doorman-realm.json` has them (on a realm made earlier, `members_only.py` has been run); Keycloak runs the image built from `deploy/keycloak`, with the `require-app-member` step. Reworded 2026-12-05. The member step counts a `member` role held through a group or a composite role; doorman reads direct roles only: A5 already excludes roles given that way. |
 | **A11** | An invitation returns the user ID for any address it accepts (assumed acceptable; the owner was not asked, 2026-12-04). |
 
@@ -71,7 +71,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 | **X2** | Closed 2026-12-05 (P-20): Keycloak signs in to an app only its members. The app's own token check (A9) stays as the second line. Left: a realm made before 2026-12-05 on which `members_only.py` was never run still lets any account sign in, and doorman does not check which it is talking to (H-6). |
 | **X3** | A removed member's refresh token still works; the new tokens carry no roles for the app. The Python client's session answers "no access" from then on (P-27). Keycloak refuses their next sign-in (P-20). Reworded 2026-12-05. |
 | **X4** | Closed 2026-12-04: the daily caps count only invitations that succeed. Left: an invitation cut short by the process dying keeps its reservation counted (A8). |
-| **X5** | Each app may store 60 MiB of log data a minute (owner, 2026-12-04). Not bounded: all apps together against Loki's 16 MiB/s tenant limit, Loki's 3 MB/s per stream, disk over 7 days, and this machine's own Alloy (README, "Not done yet"). |
+| **X5** | Each app may store 60 MiB of log data a minute (owner, 2026-12-04). Not bounded: all apps together against Loki's 16 MiB/s tenant limit, Loki's 3 MB/s per stream, disk over 7 days, and this machine's own Alloy (guide, `operators.md`, "Not done yet"). |
 | **X6** | A disabled or cut-off app gets 401 at the gate, at an update and at a log push, but 422 from an access change refused under the lock; 403 for a bad operator token. A losing enable answers 200 `{"enabled": false}`. Status codes differ by route. |
 | **X7** | Limits use fixed windows (the minute, the UTC day): up to twice the limit can pass across a boundary. |
 | **X8** | Gmail-style dot variants of an address count as different inboxes. |
@@ -94,7 +94,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 ### INV-02 A person's token never acts as an app
 - **Given** a person signed in to app X (their token names X as client and `doorman-api` as audience). **When** the
   token is sent to any doorman route. **Then** it is refused.
-- **From:** spec, "App calls doorman"; README, "What an app can call". **Code:** yes (AU-5, AO-3).
+- **From:** spec, "App calls doorman"; guide, `reference/http-api.md`, "Calls". **Code:** yes (AU-5, AO-3).
 - **Needs:** A1.
 
 ### INV-03 Only an operator does operator things
@@ -117,7 +117,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
   registered within 24 hours of issue. Using it for another name leaves it unused. Only its digest is stored. No
   token is issued for a name doorman already has an app for, or that another app holds as its title (409, naming
   that app) (P-14). Reworded 2026-12-05.
-- **From:** spec, "Register an app" and "Registration tokens name the app"; README, "Register an app".
+- **From:** spec, "Register an app" and "Registration tokens name the app"; guide, `reference/http-api.md`, "Register", and `operators.md`, "Let an app in".
 - **Code:** yes (IT-3, IT-4, IT-6, RG-2, RG-9). One statement claims the token, so two uses cannot both win.
 - **Needs:** A6. Holds even if the process dies (the token then stays used).
 
@@ -130,7 +130,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
   Keycloak until an administrator deletes the orphan client. Keycloak made the client but doorman never learned its
   ID (the answer was lost, or a later step of `KeycloakIdentity.create` failed and so did the delete inside it):
   doorman makes no further clean-up and releases the token, and the name stays taken (409) until an administrator
-  deletes the leftover client (README, "If a registration fails"). Postgres fails at saving the app and again at
+  deletes the leftover client (guide, `operators.md`, "If a registration fails"). Postgres fails at saving the app and again at
   releasing the token: no app, the name is free, but the token stays used; the operator issues a new one.
 - **Needs:** A7, A8, that Keycloak answers the clean-up call and the create, and that Postgres answers the release.
 
@@ -161,7 +161,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 - **Given** an operator asks to disable an app. **When** the request has written its flag (its first step).
   **Then** doorman refuses the app from then until an enable that was **asked later** succeeds. That holds even if
   the disable itself answers 503.
-- **From:** README, "Cut an app off"; spec, "Disabling an app takes effect in doorman at once, without waiting";
+- **From:** guide, `operators.md`, "How a cut-off works"; spec, "Disabling an app takes effect in doorman at once, without waiting";
   decisions, "Disable always wins".
 - **Code:** yes (EN-2 to EN-5, EN-12, EN-13; apps/adapters/test_db_repos ·
   test_an_enable_never_undoes_a_disable_asked_after_it_began()). A disable marks the app disabled and adds one to
@@ -200,7 +200,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
   renewed: RS-3). **When** a token issued at or before the second of its last cut-off is sent. **Then** it is
   refused. So no token issued before then works. If Keycloak never changed the secret (a 503 of RS-3), the old
   secret still works: the operator renews again.
-- **From:** spec, "Cut-off"; README, "Cut an app off". **Code:** yes (RS-3, RS-4, AU-6), given A3: it compares
+- **From:** spec, "Cut-off"; guide, `operators.md`, "How a cut-off works". **Code:** yes (RS-3, RS-4, AU-6), given A3: it compares
   Keycloak's `iat` with doorman's time. If Keycloak's clock ran ahead by more than a second, a token issued just
   before the renewal would be admitted for up to its 5 minutes; the owner approved assuming it does not.
 - **Needs:** A1, A2, A3. Exclusions: RS-7 (Postgres fails on the second write: the cut-off is then the earlier one);
@@ -262,7 +262,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
   removal, within 30 seconds through any other. **And** at no moment, even if it fails half-way, is the person a
   non-member who still has grants: grants go first; in a list that stopped part-way, each person is either still a
   member or wholly removed. Reworded 2026-12-05.
-- **From:** spec, "Roles and removal" and "Leftover grants"; README. **Code:** yes (RR-2 to RR-5, RR-7).
+- **From:** spec, "Roles and removal" and "Leftover grants"; guide, `guide/permissions.md`, "Members". **Code:** yes (RR-2 to RR-5, RR-7).
 - **Needs:** A4; INV-20. Exclusion: X3 and tokens already issued (5 minutes, A10).
 
 ### INV-20 doorman's record never shows less than OpenFGA holds
@@ -321,7 +321,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 ### INV-26 A role change shows in checks within 30 seconds, and at once in the process that made it
 - **Given** a person's roles or account change. **Then** checks use the new state within 30 seconds; and
   immediately in the doorman process through which the change was made.
-- **From:** spec, "Check" and "Cache"; README, "Several copies of doorman". **Code:** yes (CK-13).
+- **From:** spec, "Check" and "Cache"; guide, `operators.md`, "Several copies of doorman". **Code:** yes (CK-13).
 - **Needs:** A4. A check already in flight may answer from what it read before.
 
 ## E. What an app is
@@ -334,7 +334,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 - **From:** spec, "Redirect URIs must be HTTPS without wildcards". **Code:** yes (RG-1, UP-1, section 2.8;
   `keycloak_identity.py`; test_keycloak_identity ·
   test_an_update_lets_an_app_registered_before_sign_out_return_to_its_addresses()).
-- **Needs:** `ALLOW_LOCAL_REDIRECTS` is off on a server (README, "Not done yet").
+- **Needs:** `ALLOW_LOCAL_REDIRECTS` is off on a server (guide, `operators.md`, "Not done yet").
 
 ### INV-28 A name is unique, fixed, and never one of the system's own
 - **Given** any sequence of registrations and updates. **Then** no two apps share a name; an app's name never
@@ -391,11 +391,11 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
   first). The gate's limits refuse before the operation runs; a list's own counts and the invitation caps refuse
   after the call was checked and before its first change. Counting is atomic. Checks, listings, log
   pushes and changes are counted apart, so a flood of one cannot block another. Each app's counts are its own.
-- **From:** spec, "Limits"; README, "Limits". **Code:** yes (G-02, G-05, G-11, G-20, TH-1 to TH-5, LP-13).
+- **From:** spec, "Limits"; guide, `reference/http-api.md`, "Limits". **Code:** yes (G-02, G-05, G-11, G-20, TH-1 to TH-5, LP-13).
   Reworded 2026-12-05: the invitation caps are counted inside the operation (`MembershipService`): for one address
   after the address is parsed and before anything else; for a list after all the checks, which ask Keycloak about
   each address up to twice. The per-change counts of a list are taken after the gate, before the operation (P-08).
-- **Needs:** A6. Exclusions: X7; per-address counts are shared behind a proxy (README, "Not done yet").
+- **Needs:** A6. Exclusions: X7; per-address counts are shared behind a proxy (guide, `operators.md`, "Not done yet").
 
 ### INV-34 Invitation caps hold
 - **Given** app A. **Then** in any minute at most 3 invitations to one inbox get past the limit, alone or in lists;
@@ -406,7 +406,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 - **Detail:** an address that is not valid is not counted at all. "No setup mail is sent beyond these" is not exact
   under A7 (a mail sent whose answer was lost gives its daily place back); the minute cap still bounds mail to 3 a
   minute per inbox.
-- **From:** spec, "Limits"; README; decisions, "Daily invitation caps count only invitations that succeed".
+- **From:** spec, "Limits"; guide, `reference/http-api.md`, "Limits"; decisions, "Daily invitation caps count only invitations that succeed".
 - **Code:** yes (section 3.2, TH-5, GB-1; INV-22 closes the other way to make a member). Each daily count is taken
   before the invitation runs, in the same atomic statement that tests it, and given back after a failure.
   `MembershipService.invite`, `invite_each`, `_take`, `_give_back`; `access/adapters/apps_quotas.py`; test_invite_each ·
@@ -417,7 +417,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 - **Given** an admitted app A pushes lines, with any labels. **Then** Loki stores them in the one stream
   `app=A`. No label the sender sent becomes a label; only `service` and `container` are kept, beside the line, and
   only as plain names. So A cannot pass for another app or for this machine's containers in a stream selector.
-- **From:** spec, "Log intake"; README, "Logs". **Code:** yes (LP-8, LP-12).
+- **From:** spec, "Log intake"; guide, `guide/logs.md`, "What doorman does with a push". **Code:** yes (LP-8, LP-12).
 - **Needs:** Loki is reachable only by doorman.
 
 ### INV-36 doorman sends a log batch to Loki whole or not at all, and within bounds
@@ -436,7 +436,7 @@ Recorded so the proof in step 2 states them as exclusions instead of tripping ov
 - **Given** any sequence of operations. **Then** a client secret is returned only by the registration and the
   renewal that made it; a registration token only when issued, and only its digest is stored; and no token, secret
   or log line is written to doorman's own logs.
-- **From:** spec, "Stack and code" and "Log intake"; README. **Code:** yes (IT-3, RG-9, RS-4; by reading every
+- **From:** spec, "Stack and code" and "Log intake"; guide, `reference/http-api.md`, "Register", and `guide/logs.md`. **Code:** yes (IT-3, RG-9, RS-4; by reading every
   `logger` call: they log a method, a path, a status or an error's type; and, since 2026-12-05, one
   `logger.error(..., exc_info=cause)` in the access controller's `_partly`, for an unexpected error that stopped a
   call with lists part-way: its traceback, as the server logs one that answers 500. Those errors come from the access
@@ -743,7 +743,7 @@ invitation's steps), INV-25 (an update's title check sits before the "in use" ch
   advisory lock itself is the same one every app's changes use.
 - **Not covered:** while a request that will be refused under the lock is between its Keycloak call and the lock,
   Keycloak already shows its title (a registration's new client, an update's new brand), until it is undone; if the
-  undo fails too, until an administrator deletes the client (README, "If a registration fails") or the app's next
+  undo fails too, until an administrator deletes the client (guide, `operators.md`, "If a registration fails") or the app's next
   update succeeds. A title set after a token was issued still blocks that name at registration (P-14). It costs
   something of INV-08.
 - **Upheld:** yes. **Proof:** `Names.lean` · `p17` (every reachable state, requests at once), `p17_one_title`,
@@ -939,7 +939,7 @@ All in `clients/python/src/doorman_client/sessions.py`, `stores.py`, `keys.py`; 
 | 4 | Narrowing a role (INV-25, UP-12) | Stays as it is |
 | 5 | How far X1 reaches (INV-10) | "Nothing admitted on a token from before the cut-off ever changes anything after it", for every access change and the definition update, under the lock. X1 closed |
 | 6 | Clocks (INV-12) | Not asked; assumed (A3): doorman's and Keycloak's clocks agree to the second |
-| 7 | One process (A4) | Several copies may run later; change nothing now, list what is per process (README). The invariants are restated with the 30-second delay |
+| 7 | One process (A4) | Several copies may run later; change nothing now, list what is per process (guide, `operators.md`). The invariants are restated with the 30-second delay |
 | 8 | What an invitation tells (INV-32) | Not asked; assumed (A11): returning the user ID for any address is acceptable |
 | 9 | Failed invitations and the daily caps (X4); a byte quota for logs (X5) | Daily caps count only invitations that succeed, safe under concurrency; the minute cap counts every attempt. 60 MB of unpacked data per app per minute, 429 with `Retry-After` beyond. Done (60 MiB, counted as Loki counts: line and kept labels) |
 

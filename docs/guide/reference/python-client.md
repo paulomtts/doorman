@@ -2,7 +2,7 @@
 
 `doorman-client` is everything an app or an operator does with doorman: it writes no HTTP call, handles no token and
 needs no web framework. Python 3.12 or later. Apps in other languages call doorman's HTTP API directly: its routes are
-listed in the repository's README and at <http://localhost:8000/docs>.
+listed in [HTTP API](http-api.md) and at <http://localhost:8000/docs>.
 
 | Call | Does |
 |---|---|

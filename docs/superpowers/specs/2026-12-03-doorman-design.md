@@ -95,7 +95,7 @@ It returns the client ID and secret
 once. Redirect URIs must be HTTPS without wildcards; `http://localhost` is allowed in development only.
 If any step fails, what was created is removed and the one-time token stays usable. Not when Keycloak made the
 client but its answer was lost, or a clean-up fails: a leftover client keeps the name taken until an administrator
-deletes it; nor when Postgres also fails to free the token: the operator issues a new one (README, "If a
+deletes it; nor when Postgres also fails to free the token: the operator issues a new one (`docs/guide/operators.md`, "If a
 registration fails").
 
 **Update an app.** The app calls with its own credentials and the same body. Existing users, resources and grants are
@@ -299,7 +299,7 @@ own Alloy and sends its lines to doorman, signed in as the app. No username and 
   reaches 50,000 only with lines under 21 bytes on average). Each line is checked as it is read, so a bad batch stops
   at its first bad line. Any of these refuses the whole batch. Loki's tenant ingestion limit is raised to 16 MB/s;
   pushed logs share that one tenant with this machine's own. Each app may store 60 MiB a minute since the rule
-  decisions below; sixteen apps at their full rate can still crowd this machine's own logs out (README, "Not done
+  decisions below; sixteen apps at their full rate can still crowd this machine's own logs out (`docs/guide/operators.md`, "Not done
   yet").
 - **Places.** A push takes a place before its body is read and holds it until Loki answers: eight in all, two per
   app (503 beyond), so pushes cannot hold every worker thread and one app cannot hold every place. Reading a body
@@ -333,7 +333,7 @@ code as it now is.
   it fails or is refused by a cap. The three-a-minute cap still counts every attempt.
 - **Log data**: 60 MiB a minute per app, counted as Loki counts (line and kept labels), on top of the request limit;
   beyond it 429 with `Retry-After`. Alloy retries a 429 on its own backoff and ignores `Retry-After` (checked live).
-- **Several copies of doorman** may run later: no behaviour changes now; the README lists what is per process.
+- **Several copies of doorman** may run later: no behaviour changes now; `docs/guide/operators.md` lists what is per process.
 - **Role edits** stay as they are: an update may take a permission from a role people hold.
 - **Assumed, not asked**: doorman's and Keycloak's clocks agree to the second; an invitation returns the user ID for
   any address.

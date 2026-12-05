@@ -59,6 +59,14 @@ Everyone invited holds `member`, which is what lets them sign in. An account tha
 another app) is added without an email. From the command line, as the app: `uv run doorman invite app:doorman ana@example.com
 --role admin`.
 
+Roles changed by hand in Keycloak can leave things behind; doorman cleans them up:
+
+- Removing a person (or their `member` role) removes their grants even if their membership was already taken away
+  in Keycloak.
+- Inviting someone who is not a member first takes away every grant and role of the app they still hold, so they hold
+  only `member` and the roles the invitation names; if its email then fails, they hold no role of the app at all.
+  A member invited again keeps what they hold.
+
 ## One value or a list
 
 Every call that changes something takes one value or a list, in one request:

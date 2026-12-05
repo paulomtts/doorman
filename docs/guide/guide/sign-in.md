@@ -33,7 +33,10 @@ app's root).
 ## Members only
 
 Keycloak refuses to sign anyone in to your app who is not its member, with a page saying so; your code never hears of
-them. Invite people first ([Members](permissions.md#members)). `NoAccess` still covers someone removed while signed
+them. This holds on a fresh sign-in, through a session from another app, with `prompt=none`, and at the end of a
+password reset started from your app's page. The page's "Sign in with another account" button ends that Keycloak
+session and shows your sign-in form again; a refusal does not count towards locking the account. Invite people first
+([Members](permissions.md#members)). `NoAccess` still covers someone removed while signed
 in: their next renewed token has no roles.
 
 ## One redirect address per deployment

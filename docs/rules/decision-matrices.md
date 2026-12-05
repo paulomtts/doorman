@@ -2,7 +2,7 @@
 
 Step 1 of 2: the rules as the code decides them (working tree, 2026-12-04, after the owner's rule decisions of the
 same day). Nothing is proved on this page: the proofs are in `lean/` (`lean/README.md`). Derived from the services, domain and adapters, not from docstrings or the
-README. Where the code and a document disagree, the code is what is written down, and `invariants.md` says so.
+guide. Where the code and a document disagree, the code is what is written down, and `invariants.md` says so.
 
 **Changed 2026-12-05.** Section 7 is new: the paths built since (calls with lists, several permissions in one check,
 the list of allowed items, reading the definition, the body limit, branding, members-only sign-in, the Python
@@ -494,7 +494,7 @@ So, in time order:
 | 1. Validate the definition | none | Nothing happened |
 | 2. Claim the token (one statement: right digest, right name, unused, unexpired) | PG | Nothing happened |
 | 3. **Changed 2026-12-05 (H-1):** read every app's name and title and compare (RG-10), only now that the token is claimed. Is the name in doorman? | PG | Token released |
-| 4. Create the client (**changed 2026-12-05:** disabled), its roles; read its service account and secret; enable the client | KC | Client deleted; token released. If the delete fails too, or the answer to creating the client is lost: doorman never learns the client, makes no other clean-up and releases the token; the leftover client keeps the name taken (409) until an administrator deletes it (README, "If a registration fails") |
+| 4. Create the client (**changed 2026-12-05:** disabled), its roles; read its service account and secret; enable the client | KC | Client deleted; token released. If the delete fails too, or the answer to creating the client is lost: doorman never learns the client, makes no other clean-up and releases the token; the leftover client keeps the name taken (409) until an administrator deletes it (guide, `operators.md`, "If a registration fails") |
 | 5. Create the store and its model | FGA | Store deleted (if it was made); client deleted; token released |
 | 6. **Changed 2026-12-05 (H-2):** under the shared lock `names and titles`, compare again (RG-10), then store the app | PG | Refused, the lock not had, or the store failed: store deleted, then client deleted (even if the store delete failed); token released. If the release fails too (500): no app, name free, token used; the operator issues a new one |
 | A crash of the process between 2 and 6 | | The token stays used; whatever was made stays, with no app in doorman. The gate refuses the client (AU-3) |

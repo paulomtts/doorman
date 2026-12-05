@@ -413,7 +413,7 @@ Each step ends with tests that pass and something that can be shown.
    4 in flight, and a killed dispatcher's delivery is taken again within 60 seconds.
 5. **Events.** Subscribe, unsubscribe, publish. Two apps.
 6. **Where they meet.** `spend`, refunds, `pace`, disable and cut-off, the log lines.
-7. **Rules and documents.** Proposed rules, the guide, the README's limits and "Several copies of doorman".
+7. **Rules and documents.** Proposed rules, the guide, the limits (`docs/guide/reference/http-api.md`) and "Several copies of doorman" (`docs/guide/operators.md`).
 
 **Then the owner's standing process**, in this order: the full tests; an audit; `xarch check` and a review; the Lean 4
 proofs; the full tests again. The wording of the new rules and of the rewordings listed above needs the owner's approval

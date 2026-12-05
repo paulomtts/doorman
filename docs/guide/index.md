@@ -71,3 +71,4 @@ flowchart LR
 - [Logs](guide/logs.md) - JSON lines, your own Alloy, Grafana
 - [For operators](operators.md) - The stack, registration tokens, disabling apps, renewing secrets
 - [Python SDK](reference/python-client.md) - Errors, limits, and every class
+- [HTTP API](reference/http-api.md) - Every route, for apps in other languages

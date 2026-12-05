@@ -1,0 +1,152 @@
+# The gates: architecture, lint, format and unit tests of the service; the Python client on its oldest and newest
+# Python; the example app; the live tests against the Compose stack; the Lean proofs. The docs are built (and, on
+# master, published) by docs.yml.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only for every job: no job here writes to the repository or uses a secret, so a fork's pull request runs the same.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.12"
+
+jobs:
+  service:
+    name: Service (xarch, ruff, pytest) and example app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.15"
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+      - run: uv sync --locked
+      - run: uv run --locked xarch check --strict
+      - run: uv run --locked ruff check
+      - run: uv run --locked ruff format --check app tests deploy examples
+      - run: uv run --locked pytest -q
+      - name: The example app installs and imports
+        working-directory: examples/notes
+        run: uv run --locked python -c "import app"
+
+  client:
+    name: Python client on ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.15"]
+    defaults:
+      run:
+        working-directory: clients/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+          cache-dependency-glob: "clients/python/uv.lock"
+      - run: uv run --locked pytest -q
+      - run: uv run --locked ruff check
+
+  live:
+    name: Live tests (Compose stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.15"
+          enable-cache: true
+          cache-dependency-glob: "clients/python/uv.lock"
+      - name: Generate .env with fresh random values
+        # Every name in .env.example gets its own value, made here and masked in the log; it lives only on this runner.
+        run: |
+          umask 077
+          : > .env
+          for name in $(grep -oE '^[A-Z][A-Z0-9_]*=' .env.example | tr -d '='); do
+            value=$(openssl rand -hex 24)
+            echo "::add-mask::$value"
+            echo "$name=$value" >> .env
+          done
+          cut -d= -f1 .env
+      - name: Start the stack and wait until every service is healthy
+        run: docker compose up -d --build --wait --wait-timeout 600
+      - run: uv run --locked --project clients/python python deploy/e2e.py
+      - name: Wait out the registration limit (per address, per minute)
+        run: sleep 65
+      - run: uv run --locked --project clients/python python deploy/sdk_e2e.py
+      - name: The database matches the code
+        run: docker compose exec -T doorman /srv/.venv/bin/alembic check
+      - name: Show the stack's state and logs, with every generated value replaced
+        if: failure()
+        run: |
+          docker compose ps -a
+          redact=()
+          while IFS='=' read -r name value; do
+            [ -n "$value" ] && redact+=(-e "s/$value/[$name]/g")
+          done < .env
+          docker compose logs --no-color --tail 300 | sed "${redact[@]}"
+
+  lean:
+    name: Lean proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LEAN_VERSION: "4.36.0"
+      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Lean ${{ env.LEAN_VERSION }} (core only, checksum checked)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/lean-$LEAN_VERSION-linux.tar.zst"
+          echo "$LEAN_SHA256  lean.tar.zst" | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          rm lean.tar.zst
+          echo "$RUNNER_TEMP/lean-$LEAN_VERSION-linux/bin" >> "$GITHUB_PATH"
+      - name: Check every file, failing on any error, warning or sorry
+        run: |
+          lean --version
+          failed=0
+          for file in docs/rules/lean/*.lean; do
+            echo "::group::$file"
+            start=$SECONDS
+            if ! lean "$file" > "$RUNNER_TEMP/out.txt" 2>&1; then
+              echo "::error file=$file::lean exited with an error"
+              failed=1
+            fi
+            cat "$RUNNER_TEMP/out.txt"
+            if grep -nE ': (error|warning)|sorry' "$RUNNER_TEMP/out.txt"; then
+              echo "::error file=$file::an error, warning or sorry"
+              failed=1
+            fi
+            echo "$((SECONDS - start)) s"
+            echo "::endgroup::"
+          done
+          exit "$failed"
