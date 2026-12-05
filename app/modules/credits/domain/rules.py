@@ -18,11 +18,11 @@ class BalanceRules:
 
     @staticmethod
     def check_names(names: Sequence[str]) -> None:
-        """1 to `MOST_ENTRIES` names, each 1 to `LONGEST_NAME` characters with no control characters."""
+        """1 to `MOST_ENTRIES` names, each 1 to `LONGEST_NAME` characters with no control or surrogate characters."""
         if isinstance(names, str) or not 1 <= len(names) <= MOST_ENTRIES:
             raise BalanceInvalid(f"Name 1 to {MOST_ENTRIES} balances at a time.")
         if not all(isinstance(name, str) and 1 <= len(name) <= LONGEST_NAME and not BalanceRules._controls(name) for name in names):
-            raise BalanceInvalid(f"A balance's name is 1 to {LONGEST_NAME} characters, with no control characters.")
+            raise BalanceInvalid(f"A balance's name is 1 to {LONGEST_NAME} characters, with no control or surrogate characters.")
 
     @staticmethod
     def check_settings(capacity: int, refill: Refill, start: int | None) -> None:
@@ -49,16 +49,16 @@ class BalanceRules:
 
     @staticmethod
     def check_key(key: str | None) -> None:
-        """No key, or one of 1 to `LONGEST_KEY` characters with no control characters, which the database would
+        """No key, or one of 1 to `LONGEST_KEY` characters with no control or surrogate characters, which the database would
         refuse."""
         if key is not None and not (isinstance(key, str) and 1 <= len(key) <= LONGEST_KEY and not BalanceRules._controls(key)):
-            raise BalanceInvalid(f"A key is 1 to {LONGEST_KEY} characters, with no control characters.")
+            raise BalanceInvalid(f"A key is 1 to {LONGEST_KEY} characters, with no control or surrogate characters.")
 
     @staticmethod
     def check_page(prefix: str, after: str | None) -> None:
-        """A prefix of up to `LONGEST_NAME` characters with no control characters, and `after`, if any, a name."""
+        """A prefix of up to `LONGEST_NAME` characters with no control or surrogate characters, and `after`, if any, a name."""
         if not isinstance(prefix, str) or len(prefix) > LONGEST_NAME or BalanceRules._controls(prefix):
-            raise BalanceInvalid(f"A prefix is up to {LONGEST_NAME} characters, with no control characters.")
+            raise BalanceInvalid(f"A prefix is up to {LONGEST_NAME} characters, with no control or surrogate characters.")
         if after is not None:
             BalanceRules.check_names((after,))
 
@@ -68,4 +68,5 @@ class BalanceRules:
 
     @staticmethod
     def _controls(text: str) -> bool:
-        return any(unicodedata.category(character) == "Cc" for character in text)
+        """A control character, or a lone surrogate, which no UTF-8 text can hold and the database would refuse."""
+        return any(unicodedata.category(character) in ("Cc", "Cs") for character in text)

@@ -75,14 +75,20 @@ from tests.modules.credits.builders import HOURLY_100, a_balance
         pytest.param(
             dict(balances=[a_balance()]),
             TakeCredits("billing", {"ai": 1}, key="k" * 101),
-            Rejected("A key is 1 to 100 characters, with no control characters."),
+            Rejected("A key is 1 to 100 characters, with no control or surrogate characters."),
             id="a key over 100 characters is refused",
         ),
         pytest.param(
             dict(balances=[a_balance()]),
             TakeCredits("billing", {"ai": 1}, key="a\x00b"),
-            Rejected("A key is 1 to 100 characters, with no control characters."),
+            Rejected("A key is 1 to 100 characters, with no control or surrogate characters."),
             id="a key with a null character is refused",
+        ),
+        pytest.param(
+            dict(balances=[a_balance()]),
+            TakeCredits("billing", {"a\ud800": 1}),
+            Rejected("A balance's name is 1 to 200 characters, with no control or surrogate characters."),
+            id="a name with a lone surrogate is refused",
         ),
         pytest.param(dict(down=True), TakeCredits("billing", {"ai": 1}), Unreachable(), id="the database is down"),
     ],

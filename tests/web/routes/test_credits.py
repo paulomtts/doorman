@@ -423,3 +423,54 @@ def test_a_name_given_twice_is_counted_and_sent_once(client):
     web.post("/credits/read", json={"names": ["ai", "ai", "gpu"]})
     credits.read.assert_called_once_with(ReadBalances("billing", ("ai", "gpu")))
     assert [call.args[0].amount for call in web.app.state.apps.throttle.call_args_list] == [1, 1, 1, 1]
+
+
+NOT_UNICODE = {"detail": "Text in the body must be valid Unicode, with no lone surrogates."}
+
+
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        pytest.param("put", "/credits", '{"names": ["a\\ud800"], "capacity": 10}', id="creating"),
+        pytest.param("post", "/credits/take", '{"amounts": {"a\\ud800": 1}}', id="taking"),
+        pytest.param("post", "/credits/give", '{"amounts": {"a\\udfff": 1}}', id="giving"),
+        pytest.param("post", "/credits/charge", '{"amounts": {"a\\ud800": 1}}', id="charging"),
+        pytest.param("post", "/credits/read", '{"names": ["a\\ud800"]}', id="reading"),
+        pytest.param("post", "/credits/delete", '{"names": ["ai", "a\\ud800"]}', id="deleting"),
+        pytest.param("post", "/credits/take", '{"amounts": {"ai": 1}, "key": "k\\ud800"}', id="a key"),
+    ],
+)
+def test_a_name_with_a_lone_surrogate_never_reaches_the_controller(client, method, path, body):
+    credits = Mock()
+    page = client(credits=credits).request(method.upper(), path, content=body, headers={"Content-Type": "application/json"})
+    assert shown(page) == NOT_UNICODE
+    assert credits.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "method, path, body, name, result, status",
+    [
+        pytest.param("put", "/credits", CREATE, "create", Created(), 204, id="created"),
+        pytest.param("put", "/credits", CREATE, "create", Rejected("No."), 422, id="create rejected"),
+        pytest.param("put", "/credits", CREATE, "create", Full(FULL), 422, id="full"),
+        pytest.param("put", "/credits", CREATE, "create", Unreachable(), 503, id="create unreachable"),
+        pytest.param("post", "/credits/take", MOVE, "take", Taken({"ai": 7}), 200, id="taken"),
+        pytest.param("post", "/credits/take", MOVE, "take", Short({"ai": 2}, 108), 200, id="short"),
+        pytest.param("post", "/credits/take", MOVE, "take", Missing(("ai",)), 404, id="take missing"),
+        pytest.param("post", "/credits/take", MOVE, "take", Rejected("No."), 422, id="take rejected"),
+        pytest.param("post", "/credits/take", MOVE, "take", Unreachable(), 503, id="take unreachable"),
+        pytest.param("post", "/credits/give", MOVE, "give", Given({"ai": 7}), 200, id="given"),
+        pytest.param("post", "/credits/give", MOVE, "give", Missing(("ai",)), 404, id="give missing"),
+        pytest.param("post", "/credits/charge", MOVE, "charge", Charged({"ai": -1}), 200, id="charged"),
+        pytest.param("post", "/credits/charge", MOVE, "charge", Missing(("ai",)), 404, id="charge missing"),
+        pytest.param("post", "/credits/read", NAMES, "read", BalancesRead((AI,)), 200, id="read"),
+        pytest.param("post", "/credits/read", NAMES, "read", Missing(("ai",)), 404, id="read missing"),
+        pytest.param("get", "/credits", None, "list", BalancesListed((), None), 200, id="listed"),
+        pytest.param("get", "/credits", None, "list", Rejected("No."), 422, id="list rejected"),
+        pytest.param("post", "/credits/delete", NAMES, "delete", Deleted(), 204, id="deleted"),
+        pytest.param("post", "/credits/delete", NAMES, "delete", Unreachable(), 503, id="delete unreachable"),
+    ],
+)
+def test_each_answer_has_its_status(client, method, path, body, name, result, status):
+    page = client(credits=Mock(**{f"{name}.return_value": result})).request(method.upper(), path, json=body)
+    assert page.status_code == status

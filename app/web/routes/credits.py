@@ -35,7 +35,29 @@ from app.modules.credits.contract import (
 )
 from app.web.dependencies import CREDITS_PER_ADDRESS, CREDITS_PER_APP, apps_controller, crediting_app, credits_controller, per_entry
 
-router = APIRouter()
+
+async def valid_text(request: Request) -> None:
+    """A JSON body may spell a lone surrogate (`"\\ud800"`), which is no Unicode text: no name, key or other text
+    holding one goes further, as neither the database nor an answer could carry it."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return
+    if not _encodable(body):
+        raise HTTPException(422, "Text in the body must be valid Unicode, with no lone surrogates.")
+
+
+def _encodable(value: object) -> bool:
+    if isinstance(value, str):
+        return not any(0xD800 <= ord(character) <= 0xDFFF for character in value)
+    if isinstance(value, dict):
+        return all(_encodable(key) and _encodable(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(_encodable(item) for item in value)
+    return True
+
+
+router = APIRouter(dependencies=[Depends(valid_text)])
 
 
 WHOLE = ("capacity", "start")

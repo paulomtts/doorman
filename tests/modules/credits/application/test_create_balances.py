@@ -7,7 +7,7 @@ from app.modules.credits.contract import CreateBalances, Created, Full, NewBalan
 from tests.modules.credits.application.helpers import billing_s, controller
 from tests.modules.credits.builders import HOURLY_100, NOW, a_balance, seconds_later
 
-NAME = "A balance's name is 1 to 200 characters, with no control characters."
+NAME = "A balance's name is 1 to 200 characters, with no control or surrogate characters."
 CAPACITY = "The capacity must be a whole number from 1 to 1000000000000."
 STEADY_BOUNDS = "A steady refill adds 1 to 1000000000000 credits every 1 to 31536000 seconds."
 
