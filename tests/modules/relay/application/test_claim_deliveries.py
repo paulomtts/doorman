@@ -7,8 +7,8 @@ import pytest
 
 from app.kernel.refill import STEADY, Refill
 from app.modules.relay.application.ports.outcomes import Outcomes
-from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EVENT, FAILED, LEASE, PENDING, Subscription
+from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Delivered, Unreachable
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, FAILED, LEASE, PENDING, Subscription
 from tests.fakes.clock import FakeClock
 from tests.fakes.relay import FakeCallbacks, FakeCallbackTokens, FakeQueue
 from tests.modules.relay.application.helpers import EVERY_30_S, PEERS, balance, controller, queued
@@ -458,17 +458,73 @@ def test_a_retry_takes_one_again():
     assert (first.number, second.number, queue.credits[HOOKS][0]) == (1, 2, 0)
 
 
-def test_deliveries_waiting_for_their_pace_do_not_starve_the_receiver_s_others():
-    """Twelve deliveries share a pace that gives one credit every 2 seconds; one to an endpoint without a pace was sent
-    after them. Claiming every second, those that waited come back behind it, so it is delivered within a few rounds."""
-    clock = FakeClock(NOW)
-    queue = FakeQueue(
-        queued=[*shop(*range(1, 13), due_at=NOW_S), *own_label(13, due_at=NOW_S)],
-        credits={HOOKS: balance(1, refill=Refill(STEADY, 1, 2))},
-    )
-    relay = controller(queue=queue, clock=clock, callbacks=FakeCallbacks({BILLING_URL: 204, JOBS_URL: 204}))
-    for _ in range(8):
+def rounds(relay, queue, clock, count, arriving=lambda second: ()):
+    """Claims and delivers once a second for `count` seconds; `arriving(second)` queues deliveries before each round.
+    The IDs in the order they were delivered."""
+    delivered = []
+    for second in range(count):
+        for entry in arriving(second):
+            queue.add(entry)
         for one in relay.claim(ClaimDeliveries(20)).attempts:
-            relay.deliver(DeliverAttempt(one))
+            if isinstance(relay.deliver(DeliverAttempt(one)), Delivered):
+                delivered.append(one.id)
         clock.advance(1)
-    assert queue.rows[an_id(13)].status == DELIVERED
+    return delivered
+
+
+def test_a_paced_backlog_does_not_starve_the_receiver_s_deliveries_to_an_endpoint_without_a_pace():
+    """Twelve paced deliveries, more than the places, and one credit every 2 seconds; one unpaced delivery arrives at
+    each round. Each unpaced one is delivered in the round it arrives or the next."""
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=shop(*range(1, 13)), credits={HOOKS: balance(1, refill=Refill(STEADY, 1, 2))})
+    relay = controller(queue=queue, clock=clock, callbacks=FakeCallbacks({BILLING_URL: 204, JOBS_URL: 204}))
+    arrived = {}
+
+    def arriving(second):
+        arrived[an_id(100 + second)] = second
+        return own_label(100 + second)
+
+    delivered = rounds(relay, queue, clock, 10, arriving)
+    labels = [id for id in delivered if id in arrived]
+    assert labels == list(arrived)
+    assert all(queue.delivered_at[id] - NOW_S - arrived[id] <= 1 for id in labels)
+
+
+def test_a_paced_route_is_served_first_in_first_out():
+    """Paced deliveries arrive faster than the pace pays for them: each is delivered in the order it was sent, none
+    overtaking an older one that waits."""
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=shop(1, 2, 3), credits={HOOKS: balance(1, refill=Refill(STEADY, 1, 3))})
+    relay = controller(queue=queue, clock=clock, callbacks=FakeCallbacks({BILLING_URL: 204}))
+    delivered = rounds(relay, queue, clock, 40, lambda second: shop(10 + second) if second < 8 else ())
+    assert delivered == [an_id(n) for n in (1, 2, 3, *range(10, 18))]
+
+
+def test_no_credit_is_taken_for_deliveries_made_to_wait():
+    queue = FakeQueue(queued=shop(1, 2, 3, 4), credits={HOOKS: balance(2)})
+    claimed = controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (len(claimed.attempts), queue.credits[HOOKS][0], queue.paced) == (2, 0, [("hooks", "hooks")])
+    assert [(queue.rows[an_id(n)].status, queue.rows[an_id(n)].attempts) for n in (3, 4)] == [(PENDING, 0)] * 2
+
+
+def test_a_short_pace_makes_every_due_delivery_of_its_route_wait_and_only_that_route():
+    queue = FakeQueue(
+        queued=[*shop(1, 2, 3, 4, 5, 6), *shop(7, sender="shop"), *shop(8, attempts=1, due_at=NOW_S + 300)],
+        credits={HOOKS: balance(0, refill=EVERY_30_S)},
+    )
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert [queue.due_at[an_id(n)] for n in range(1, 9)] == [NOW_S + 30] * 6 + [None, NOW_S + 300]
+    assert all(queue.rows[an_id(n)].attempts == 0 for n in range(1, 8))
+
+
+def test_a_route_is_made_to_wait_before_any_balance_is_locked():
+    """The route's rows are locked by the wait, so it comes before `paced`, which locks the balances last."""
+    queue = FakeQueue(queued=[*shop(1, 2), *shop(3, sender="shop", name="refund")], credits={HOOKS: balance(1)})
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.steps, queue.paced) == (["wait_route", "wait_route", "paced"], [("hooks",)])
+
+
+def test_a_full_balance_that_refills_makes_the_rest_wait_until_its_next_credit():
+    queue = FakeQueue(queued=shop(1, 2), credits={HOOKS: balance(1, capacity=1, refill=Refill(STEADY, 1, 2))})
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.due_at[an_id(2)]) == (DELIVERING, NOW_S + 2)

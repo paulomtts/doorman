@@ -151,18 +151,32 @@ class DispatchService:
 
     def _paced(self, claiming: Claiming, going: list[tuple[Waiting, str, str | None]], now: int) -> list[tuple[Waiting, str]]:
         """Each delivery about to be taken and its URL, but those whose endpoint has a pace that the receiver's balance
-        of that name cannot pay now: each of those stays `pending`, with no attempt counted, due once the balance would
-        hold a credit, or after `PACE_WAIT` when it never would by itself. One call takes every pace of the claim."""
-        paces = tuple(pace for _, _, pace in going if pace)
-        waits = iter(claiming.paced(paces) if paces else ())
-        ready = []
+        of that name cannot pay now. The balances are read first, without a lock, and shared out oldest first: a
+        delivery left short makes every due delivery of its route (kind, sender, name) wait, with no attempt counted,
+        until the balance would hold a credit, or `PACE_WAIT` when it never would by itself. Only then are the credits
+        of those going taken, in one call that locks the balances last; one found short there after all waits alone."""
+        held = claiming.paces(tuple(sorted({pace for _, _, pace in going if pace})))
+        left = {name: amount for name, (amount, _) in held.items()}
+        ready, short = [], {}
         for job, url, pace in going:
-            wait = next(waits) if pace else 0
+            if pace in left and left[pace] <= 0:
+                short.setdefault((job.kind, job.sender, job.name), held[pace][1])
+                continue
+            if pace in left:
+                left[pace] -= 1
+            ready.append((job, url, pace))
+        for (kind, sender, name), wait in short.items():
+            claiming.wait_route(kind, sender, name, now + (PACE_WAIT if wait is None else wait))
+        paying = tuple(pace for _, _, pace in ready if pace in held)
+        waits = iter(claiming.paced(paying) if paying else ())
+        taken = []
+        for job, url, pace in ready:
+            wait = next(waits) if pace in held else 0
             if wait == 0:
-                ready.append((job, url))
+                taken.append((job, url))
             else:
                 claiming.wait(job.id, now + (PACE_WAIT if wait is None else wait))
-        return ready
+        return taken
 
     def _endpoint(self, kind: str, sender: str, receiver: str, name: str, peers: dict[str, Peer | None]) -> str | None:
         """Where a delivery of this route goes now; for an event's copy, the receiver's subscription is read anew."""

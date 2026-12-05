@@ -1039,6 +1039,7 @@ async def the_features_meet(app: App, other: App, switch: object, run: str, pers
         expect("two jobs to a failing endpoint wait for their retries", bool(tried), True)
         old, client = held(), app.client()
         time.sleep(1 - time.time() % 1 + 0.05)
+        at_renewal = [attempts for _, attempts in read(*failing)]
         app.secret = switch(app, "secret").json()["client_secret"]
         client.use_secret(app.secret)
         sent = await status_of(client.jobs.send(other.name, "ok", {"marker": marker}))
@@ -1054,7 +1055,14 @@ async def the_features_meet(app: App, other: App, switch: object, run: str, pers
             app.call("POST", "/jobs", old, json={"to": app.name, "name": "fail"}).status_code,
             401,
         )
-        rose = until(lambda: all(status == "pending" and attempts >= 2 for status, attempts in read(*failing)), 45, 1)
+        rose = until(
+            lambda: all(
+                status == "pending" and attempts > then for (status, attempts), then in zip(read(*failing), at_renewal, strict=True)
+            ),
+            45,
+            1,
+        )
+        sys.stdout.write(f"     (attempts at the renewal {at_renewal}, after it {[attempts for _, attempts in read(*failing)]})\n")
         expect("the renewal cancels nothing: the waiting jobs are tried again", bool(rose), True)
         app.call("POST", "/deliveries/cancel", held(), json={"ids": failing})
 
@@ -1564,12 +1572,15 @@ async def main() -> None:
     expect("a disabled account is denied within 30 seconds", await client.items.can(ana, "invoice:view", "456"), False)
     expect("and lists nothing", allowed_page(billing, ana, "invoice:view").json(), {"resource_ids": [], "next": None})
 
+    operating = {"at": time.monotonic(), "token": operator}
+
     def switch(app: App, what: str) -> httpx.Response:
-        """An operator's change to the app, on an operator token fetched for it: the run outlasts one token."""
-        fresh = token(
-            {"grant_type": "password", "client_id": "doorman-operator", "username": "demo", "password": ENV["DEMO_USER_PASSWORD"]}
-        )
-        return httpx.post(f"{DOORMAN}/apps/{app.name}/{what}", headers={"Authorization": f"Bearer {fresh}"}, timeout=60)
+        """An operator's change to the app. The operator's token is kept, so a change starts at once, and fetched again
+        once it is 4 minutes old: it lasts 5, and the run outlasts it."""
+        if time.monotonic() - operating["at"] > 240:
+            form = {"grant_type": "password", "client_id": "doorman-operator", "username": "demo", "password": ENV["DEMO_USER_PASSWORD"]}
+            operating.update(at=time.monotonic(), token=token(form))
+        return httpx.post(f"{DOORMAN}/apps/{app.name}/{what}", headers={"Authorization": f"Bearer {operating['token']}"}, timeout=60)
 
     held = reports.token()
     expect("disable an app", switch(reports, "disable").status_code, 200)

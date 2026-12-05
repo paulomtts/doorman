@@ -46,13 +46,24 @@ class Claiming(Protocol):
 
     def candidates(self, limit: int) -> tuple[Waiting, ...]:
         """Up to `limit` of the receiver's `pending` rows whose retry time has passed and whose `expires_at` has not,
-        the one due longest first, then the oldest, locked (skipping rows another transaction holds) until the claim
-        ends. A row that waited for its pace or a retry is therefore behind those due before it, and rows that keep
-        waiting for a pace never hold back the others."""
+        oldest first, locked (skipping rows another transaction holds) until the claim ends."""
         ...
 
     def cancel(self, ids: tuple[str, ...]) -> tuple[Record, ...]:
         """Makes each of these rows that is still `pending` `cancelled`; returns those it changed."""
+        ...
+
+    def paces(self, balances: tuple[str, ...]) -> Mapping[str, tuple[int, int | None]]:
+        """For each of the receiver's balances of these names that exists, the whole credits it holds now (none below
+        0) and the seconds until it would hold 1 again once those are spent, None when it never would by itself. Locks
+        nothing."""
+        ...
+
+    def wait_route(self, kind: str, sender: str, name: str, until: int) -> None:
+        """Leaves every one of the receiver's `pending` rows of this route that is due now `pending`, its attempts as
+        they are, but due at `until`: a route short of its pace waits whole, so it never holds back the receiver's
+        other deliveries and its own rows stay in the order sent. Locks the rows it changes in ID order, passing over
+        any another transaction holds; call it before `paced`, which locks the balances last."""
         ...
 
     def paced(self, balances: tuple[str, ...]) -> tuple[int | None, ...]:
@@ -60,7 +71,7 @@ class Claiming(Protocol):
         receiver's balance of that name: 0 when it was taken or the receiver holds no such balance, else the seconds
         until it would hold 1, None when it never would by itself. What the claim made `failed` or `cancelled` so far is
         given back in the same step, so that every balance the claim changes is locked once, by app and then by name,
-        after its delivery rows: call it at most once, after `put_back` and `cancel`."""
+        after its delivery rows: call it at most once, after `put_back`, `cancel` and `wait_route`."""
         ...
 
     def wait(self, id: str, until: int) -> None:

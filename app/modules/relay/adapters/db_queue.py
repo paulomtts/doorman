@@ -5,7 +5,8 @@ from contextlib import contextmanager
 from sqlmodel import case, col, delete, exists, func, or_, select, union_all, update
 
 from app.kernel.errors import Unavailable
-from app.kernel.logic.refill import MICRO
+from app.kernel.logic.refill import MICRO, refilled, wait_for
+from app.kernel.refill import Refill
 from app.modules.relay.application.ports.queue import Accepted, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
@@ -31,6 +32,7 @@ from app.platform.sql import Engine, Session
 from app.platform.sql.balances import KEPT_FOR, forget_keys, give, take
 from app.platform.sql.locks import holding, try_xact_lock, xact_lock
 from app.platform.sql.tables.apps import AppRow
+from app.platform.sql.tables.credits import BalanceRow
 from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
 from app.platform.sql.transaction import transaction, written
 
@@ -440,7 +442,7 @@ class DbClaiming:
         statement = (
             select(D)
             .where(col(D.receiver) == self._receiver, col(D.status) == PENDING, col(D.due_at) <= self._now, col(D.expires_at) > self._now)
-            .order_by(col(D.due_at), col(D.accepted_at), col(D.id))
+            .order_by(col(D.accepted_at), col(D.id))
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
@@ -454,6 +456,21 @@ class DbClaiming:
         cancelled = self._queue._change(self._session, mine, _final(CANCELLED, self._now))
         self.final += cancelled
         return tuple(self._queue._record(row) for row in cancelled)
+
+    def paces(self, balances: tuple[str, ...]) -> Mapping[str, tuple[int, int | None]]:
+        """Read without locking a row, so no balance is locked before the routes are made to wait."""
+        statement = select(BalanceRow).where(col(BalanceRow.app) == self._receiver, col(BalanceRow.name).in_(balances))
+        now, found = self._now * MICRO, {}
+        for held in self._session.exec(statement):
+            refill = Refill(held.mode, held.refill_amount, held.refill_per)
+            found[held.name] = _shared(held.amount, held.capacity, refill, held.at, now)
+        return found
+
+    def wait_route(self, kind: str, sender: str, name: str, until: int) -> None:
+        """Rows another transaction holds are passed over, so the wait never waits on a lock; those are being changed."""
+        route = (col(D.receiver) == self._receiver, col(D.kind) == kind, col(D.sender) == sender, col(D.name) == name)
+        due = (*route, col(D.status) == PENDING, col(D.due_at) <= self._now)
+        self._session.exec(update(D).where(_free(D, *due), *due).values(due_at=until).execution_options(synchronize_session=False))
 
     def paced(self, balances: tuple[str, ...]) -> tuple[int | None, ...]:
         """One walk over every balance the claim changes, by app and then by name: what each app is owed by the rows
@@ -494,6 +511,19 @@ def _in_order(table: type[DeliveryRow] | type[PublicationRow], *conditions):
     """Rows of `table` that meet `conditions`, locked in ID order by the statement that names them, so two statements
     over the same rows never each hold one the other waits for."""
     return col(table.id).in_(select(table.id).where(*conditions).order_by(col(table.id)).with_for_update())
+
+
+def _shared(amount: int, capacity: int, refill: Refill, at: int, now: int) -> tuple[int, int | None]:
+    """The whole credits a balance holds at `now` (none below 0), and the seconds until it would hold 1 again once
+    those are spent, None when it never would by itself."""
+    held, clock = refilled(amount, capacity, refill, at, now)
+    whole = max(held, 0)
+    return whole, wait_for(held - whole, 1, capacity, refill, clock, now) if capacity >= 1 else None
+
+
+def _free(table: type[DeliveryRow], *conditions):
+    """As `_in_order`, passing over the rows another transaction holds, so the statement never waits for a lock."""
+    return col(table.id).in_(select(table.id).where(*conditions).order_by(col(table.id)).with_for_update(skip_locked=True))
 
 
 def _added(spent: list[tuple[str, dict]]) -> dict[str, dict[str, int]]:

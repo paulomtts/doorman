@@ -331,17 +331,38 @@ def test_a_claim_that_raises_changes_nothing():
     assert (row(queue, 1).status, row(queue, 1).attempts) == (PENDING, 0)
 
 
-def test_a_candidate_due_longer_comes_first_then_the_oldest():
-    """A row that waited for its pace or a retry is behind one due before it, however old it is."""
+def test_paces_reads_what_the_receiver_s_balances_hold_without_locking_them():
+    queue, statements = a_queue(), []
+    a_balance(queue, name="a", app="shop", amount=2, refill=Refill(STEADY, 1, 30))
+    a_balance(queue, name="b", app="shop", amount=-3, refill=Refill(STEADY, 1, 30))
+    a_balance(queue, name="c", app="shop", amount=4, capacity=4)
+    a_balance(queue, name="d", app="shop", amount=1, capacity=1, refill=Refill(STEADY, 1, 2))
+    a_balance(queue, name="a", app="billing", amount=9)
+    event.listen(queue._engine, "before_cursor_execute", lambda conn, cursor, statement, *rest: statements.append(statement))
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.paces(("a", "b", "c", "d", "gone")) == {"a": (2, 30), "b": (0, 120), "c": (4, None), "d": (1, 2)}
+    assert [statement for statement in statements if "FROM balances" in statement and "FOR UPDATE" in statement] == []
+    assert amounts(queue)[("shop", "a")] == 2
+
+
+def test_wait_route_waits_every_due_pending_row_of_that_route_to_the_receiver_only():
     queue = a_queue()
     put(
         queue,
-        dict(number=1, accepted_at=NOW_S - 9, due_at=NOW_S),
-        dict(number=2, accepted_at=NOW_S - 1, due_at=NOW_S - 1),
-        dict(number=3, accepted_at=NOW_S - 5, due_at=NOW_S),
+        dict(number=1, accepted_at=NOW_S - 9),
+        dict(number=2),
+        dict(number=3, attempts=1, due_at=NOW_S + 300),
+        dict(number=4, status=DELIVERING, attempts=1, lease_until=NOW_S + 60, due_at=None),
+        dict(number=5, sender="crm"),
+        dict(number=6, name="print-label"),
+        dict(number=7, receiver="crm"),
+        dict(number=8, kind=EVENT),
     )
     with queue.claiming("shop", NOW_S) as claiming:
-        assert [job.id for job in claiming.candidates(4)] == [an_id(2), an_id(1), an_id(3)]
+        claiming.candidates(1)
+        claiming.wait_route(JOB, "billing", "refund", NOW_S + 30)
+    assert [row(queue, n).due_at for n in range(1, 9)] == [NOW_S + 30, NOW_S + 30, NOW_S + 300, None] + [NOW_S] * 4
+    assert [(row(queue, n).status, row(queue, n).attempts) for n in (1, 2)] == [(PENDING, 0)] * 2
 
 
 def test_wait_leaves_a_candidate_pending_with_its_attempts_but_due_later():
