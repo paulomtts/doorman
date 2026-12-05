@@ -1,16 +1,18 @@
 """Use case: one dispatcher at a time expires what waited too long, cancels what lost its consent, and forgets what
 is old."""
 
+from dataclasses import fields, replace
 from unittest.mock import Mock
 
 import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
-from app.modules.relay.contract import Busy, SweepQueue, Swept, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EVENT, EXPIRED, FAILED, PENDING, Subscription
-from tests.fakes.relay import FakeQueue
-from tests.modules.relay.application.helpers import PEERS, balance, controller, queued
-from tests.modules.relay.builders import NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
+from app.modules.relay.contract import Attempt, Busy, ClaimDeliveries, Claimed, DeliverAttempt, SweepQueue, Swept, Unreachable
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EVENT, EXPIRED, FAILED, PENDING, Record, Subscription
+from tests.fakes.clock import FakeClock
+from tests.fakes.relay import FakeCallbacks, FakeQueue, FakeSubscriptions
+from tests.modules.relay.application.helpers import EVERY_30_S, PEERS, balance, controller, queued
+from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
 
 PAST = NOW_S
 """An expiry that has come."""
@@ -192,3 +194,83 @@ def test_a_publication_none_of_whose_copies_is_left_is_not_given_back():
     queue = FakeQueue(credits={LABELS: balance(5)}, paid={"p1": ("billing", PAID)})
     controller(queue=queue).sweep(SweepQueue())
     assert queue.credits[LABELS][0] == 5
+
+
+HOOKS = ("shop", "hooks")
+"""The receiver's balance that paces its endpoint `billing`, where `refund` from `billing` arrives."""
+
+
+def test_a_paced_delivery_that_waits_past_its_max_wait_expires():
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=[queued(1, expires_at=NOW_S + 20)], credits={HOOKS: balance(0, refill=EVERY_30_S)})
+    relay = controller(queue=queue, clock=clock)
+    assert relay.claim(ClaimDeliveries(20)) == Claimed(())
+    clock.advance(20)
+    assert (relay.sweep(SweepQueue()), relay.claim(ClaimDeliveries(20))) == (Swept(1, 0), Claimed(()))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (EXPIRED, 0)
+
+
+def test_a_disabled_sender_s_pending_deliveries_are_cancelled_and_refunded():
+    paid = [replace(one, spent=PAID) if one.status == PENDING and one.job.sender == "billing" else one for one in MIXED]
+    queue = FakeQueue(queued=paid, credits={LABELS: balance(2)})
+    assert controller(peers=BILLING_DISABLED, queue=queue).sweep(SweepQueue()) == Swept(0, 3)
+    assert [row.status for row in queue.rows.values()] == [CANCELLED, CANCELLED, CANCELLED, DELIVERING, PENDING]
+    assert queue.credits[LABELS][0] == 8
+
+
+def test_a_secret_renewal_cancels_nothing_a_delivery_accepted_before_the_cut_off_is_still_claimed():
+    renewed = (PEERS[0], a_peer("billing", cut_off=NOW_S, accepts={}), PEERS[2])
+    queue = FakeQueue(queued=[queued(1)])
+    relay = controller(peers=renewed, queue=queue)
+    assert relay.sweep(SweepQueue()) == Swept(0, 0)
+    assert [one.id for one in relay.claim(ClaimDeliveries(20)).attempts] == [an_id(1)]
+
+
+def test_a_disabled_receiver_s_deliveries_wait_and_expire_as_usual():
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=[queued(1, expires_at=NOW_S + 60)], disabled={"shop"})
+    relay = controller(peers=SHOP_DISABLED, queue=queue, clock=clock)
+    assert (relay.sweep(SweepQueue()), relay.claim(ClaimDeliveries(20))) == (Swept(0, 0), Claimed(()))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (PENDING, 0)
+    clock.advance(60)
+    assert relay.sweep(SweepQueue()) == Swept(1, 0)
+    assert queue.rows[an_id(1)].status == EXPIRED
+
+
+def test_a_disabled_app_s_balances_and_subscriptions_are_kept():
+    held = Subscription("crm", "refund", "shop", "jobs")
+    queue, subscriptions = FakeQueue(credits={HOOKS: balance(4)}, disabled={"shop"}), FakeSubscriptions([held])
+    relay = controller(peers=SHOP_DISABLED, queue=queue, subscriptions=subscriptions)
+    relay.sweep(SweepQueue())
+    relay.claim(ClaimDeliveries(20))
+    assert (queue.credits, subscriptions.of("shop")) == ({HOOKS: balance(4)}, (held,))
+
+
+def test_every_final_status_is_recorded_once_for_both_apps_and_never_the_payload():
+    """One delivery reaches each final status: delivered and failed by an attempt, expired and cancelled by the sweep.
+    Each is recorded once, as a `Record`, which has no field for the payload."""
+    secret = '{"marker": "never-logged"}'
+    queue = FakeQueue(
+        queued=[
+            queued(1, status=DELIVERING, attempts=1, lease=NOW_S + 30, payload=secret),
+            queued(2, status=DELIVERING, attempts=6, lease=NOW_S + 30, payload=secret),
+            queued(3, expires_at=PAST, payload=secret),
+            queued(4, sender="crm", payload=secret),
+        ]
+    )
+    outcomes = Mock(spec=Outcomes)
+    relay = controller(queue=queue, outcomes=outcomes, callbacks=FakeCallbacks({BILLING_URL: 204, JOBS_URL: 500}))
+    relay.deliver(DeliverAttempt(Attempt(an_id(1), "shop", 1, BILLING_URL, "token", secret)))
+    relay.deliver(DeliverAttempt(Attempt(an_id(2), "shop", 6, JOBS_URL, "token", secret)))
+    relay.sweep(SweepQueue())
+    calls = outcomes.record.call_args_list
+    assert [(call.args[0].id, call.args[0].status) for call in calls] == [
+        (an_id(1), DELIVERED),
+        (an_id(2), FAILED),
+        (an_id(3), EXPIRED),
+        (an_id(4), CANCELLED),
+    ]
+    assert all(len(call.args) == 1 and not call.kwargs and isinstance(call.args[0], Record) for call in calls)
+    assert [(call.args[0].sender, call.args[0].receiver) for call in calls] == [("billing", "shop")] * 3 + [("crm", "shop")]
+    assert "payload" not in {field.name for field in fields(Record)}
+    assert "never-logged" not in repr(calls)

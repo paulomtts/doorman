@@ -5,12 +5,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.kernel.refill import STEADY, Refill
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, FAILED, LEASE, PENDING, Subscription
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EVENT, FAILED, LEASE, PENDING, Subscription
 from tests.fakes.clock import FakeClock
-from tests.fakes.relay import FakeCallbackTokens, FakeQueue
-from tests.modules.relay.application.helpers import PEERS, controller, queued
+from tests.fakes.relay import FakeCallbacks, FakeCallbackTokens, FakeQueue
+from tests.modules.relay.application.helpers import EVERY_30_S, PEERS, balance, controller, queued
 from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
 
 PAYLOAD = '{"order": 42}'
@@ -54,6 +55,20 @@ def crm(*numbers, **fields):
 
 def desk(*numbers, **fields):
     return [queued(number, receiver="desk", **fields) for number in numbers]
+
+
+HOOKS = ("shop", "hooks")
+"""The receiver's balance that paces its endpoint `billing`, where `refund` from `billing` arrives."""
+
+
+def own_label(*numbers, **fields):
+    """`print-label` jobs `shop` sent itself, to its endpoint `jobs`, which has no pace."""
+    return [queued(number, sender="shop", name="print-label", **fields) for number in numbers]
+
+
+def label_attempt(number, attempt=1):
+    sent = f'{{"id":"{an_id(number)}","kind":"job","sender":"shop","name":"print-label","payload":{PAYLOAD},"attempt":{attempt}}}'
+    return Attempt(an_id(number), "shop", attempt, JOBS_URL, "token-for-shop", sent)
 
 
 @pytest.mark.parametrize(
@@ -214,6 +229,54 @@ def desk(*numbers, **fields):
             Claimed(()),
             id="a copy whose subscriber was taken off the publisher's list is cancelled",
         ),
+        pytest.param(
+            dict(queued=shop(1, 2), credits={HOOKS: balance(5)}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1), attempt(2))),
+            id="a paced endpoint with credit delivers and takes one for each attempt",
+        ),
+        pytest.param(
+            dict(queued=shop(1), credits={HOOKS: balance(0, refill=EVERY_30_S)}),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="a paced endpoint that is short waits, and that is not an attempt",
+        ),
+        pytest.param(
+            dict(queued=shop(1, 2), credits={HOOKS: balance(1)}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1),)),
+            id="a paced endpoint with one credit delivers one, and the next waits",
+        ),
+        pytest.param(
+            dict(queued=shop(1), credits={("billing", "hooks"): balance(5), ("shop", "other"): balance(5)}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1),)),
+            id="a pace that names no balance does not pace",
+        ),
+        pytest.param(
+            dict(queued=shop(1, attempts=1, due_at=NOW_S), credits={HOOKS: balance(1)}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1, 2),)),
+            id="a retry takes one again",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *own_label(2)], credits={HOOKS: balance(0)}),
+            ClaimDeliveries(20),
+            Claimed((label_attempt(2),)),
+            id="a delivery short of its pace does not hold back one to an endpoint without a pace",
+        ),
+        pytest.param(
+            dict(queued=shop(1), credits={HOOKS: balance(1)}, tokens=FakeCallbackTokens(none_for=("shop",))),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="with no token nothing is paced",
+        ),
+        pytest.param(
+            dict(queued=shop(1), credits={HOOKS: balance(1)}, failing={"commit:shop"}),
+            ClaimDeliveries(20),
+            Unreachable(),
+            id="a paced claim whose commit fails hands out nothing",
+        ),
     ],
 )
 def test_claim_deliveries(given, when, then):
@@ -357,3 +420,55 @@ def test_an_event_copy_that_lost_its_consent_is_cancelled_and_recorded(peers, su
     controller(peers=peers, queue=queue, outcomes=outcomes, subscribed=subscribed).claim(ClaimDeliveries(20))
     assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (CANCELLED, 0)
     outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+
+
+def test_each_paced_attempt_takes_one_from_the_receiver_s_balance_only():
+    queue = FakeQueue(queued=shop(1, 2), credits={HOOKS: balance(5), ("billing", "hooks"): balance(5)})
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.credits[HOOKS][0], queue.credits["billing", "hooks"][0]) == (3, 5)
+
+
+@pytest.mark.parametrize(
+    "refill, due_at",
+    [
+        pytest.param(EVERY_30_S, NOW_S + 30, id="until the balance would hold one"),
+        pytest.param(Refill(), NOW_S + 60, id="60 seconds when it never refills by itself"),
+    ],
+)
+def test_a_delivery_short_of_its_pace_waits_with_no_attempt_counted(refill, due_at):
+    queue = FakeQueue(queued=shop(1), credits={HOOKS: balance(0, refill=refill)})
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts, queue.due_at[an_id(1)], queue.leases[an_id(1)]) == (
+        PENDING,
+        0,
+        due_at,
+        None,
+    )
+    assert queue.credits[HOOKS][0] == 0
+
+
+def test_a_retry_takes_one_again():
+    clock = FakeClock(NOW)
+    queue = FakeQueue(queued=shop(1), credits={HOOKS: balance(2)})
+    relay = controller(queue=queue, clock=clock, callbacks=FakeCallbacks({BILLING_URL: 500}))
+    (first,) = relay.claim(ClaimDeliveries(20)).attempts
+    relay.deliver(DeliverAttempt(first))
+    clock.advance(10)
+    (second,) = relay.claim(ClaimDeliveries(20)).attempts
+    assert (first.number, second.number, queue.credits[HOOKS][0]) == (1, 2, 0)
+
+
+def test_deliveries_waiting_for_their_pace_do_not_starve_the_receiver_s_others():
+    """Twelve deliveries share a pace that gives one credit every 2 seconds; one to an endpoint without a pace was sent
+    after them. Claiming every second, those that waited come back behind it, so it is delivered within a few rounds."""
+    clock = FakeClock(NOW)
+    queue = FakeQueue(
+        queued=[*shop(*range(1, 13), due_at=NOW_S), *own_label(13, due_at=NOW_S)],
+        credits={HOOKS: balance(1, refill=Refill(STEADY, 1, 2))},
+    )
+    relay = controller(queue=queue, clock=clock, callbacks=FakeCallbacks({BILLING_URL: 204, JOBS_URL: 204}))
+    for _ in range(8):
+        for one in relay.claim(ClaimDeliveries(20)).attempts:
+            relay.deliver(DeliverAttempt(one))
+        clock.advance(1)
+    assert queue.rows[an_id(13)].status == DELIVERED

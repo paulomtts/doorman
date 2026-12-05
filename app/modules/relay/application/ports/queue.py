@@ -32,7 +32,7 @@ class Publication:
 class Claiming(Protocol):
     """One receiver's deliveries, while this dispatcher alone claims for it: every call is in one transaction that
     holds the receiver's claim lock, committed when the claim ends. What each job the claim made `failed` or
-    `cancelled` spent is given back as the claim ends, in that transaction."""
+    `cancelled` spent is given back in that transaction, by `paced` or else as the claim ends."""
 
     def put_back(self) -> tuple[Record, ...]:
         """Makes each of the receiver's `delivering` rows whose lease has run out `pending` again, due at once, its
@@ -46,20 +46,25 @@ class Claiming(Protocol):
 
     def candidates(self, limit: int) -> tuple[Waiting, ...]:
         """Up to `limit` of the receiver's `pending` rows whose retry time has passed and whose `expires_at` has not,
-        oldest first, locked (skipping rows another transaction holds) until the claim ends."""
+        the one due longest first, then the oldest, locked (skipping rows another transaction holds) until the claim
+        ends. A row that waited for its pace or a retry is therefore behind those due before it, and rows that keep
+        waiting for a pace never hold back the others."""
         ...
 
     def cancel(self, ids: tuple[str, ...]) -> tuple[Record, ...]:
         """Makes each of these rows that is still `pending` `cancelled`; returns those it changed."""
         ...
 
-    def paced(self, balance: str) -> int | None:
-        """Takes 1 from the receiver's balance of this name; None when it was taken or there is no such balance, else
-        the seconds until it would be there."""
+    def paced(self, balances: tuple[str, ...]) -> tuple[int | None, ...]:
+        """For each name in turn, one for each delivery about to be taken whose endpoint is paced, takes 1 from the
+        receiver's balance of that name: 0 when it was taken or the receiver holds no such balance, else the seconds
+        until it would hold 1, None when it never would by itself. What the claim made `failed` or `cancelled` so far is
+        given back in the same step, so that every balance the claim changes is locked once, by app and then by name,
+        after its delivery rows: call it at most once, after `put_back` and `cancel`."""
         ...
 
     def wait(self, id: str, until: int) -> None:
-        """Leaves a `pending` row as it is but due at `until`; no attempt is counted."""
+        """Leaves one of the candidates `pending`, its attempts as they are, but due at `until`."""
         ...
 
     def take(self, ids: tuple[str, ...], now: int) -> Mapping[str, int]:

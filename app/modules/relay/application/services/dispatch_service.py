@@ -7,7 +7,17 @@ from app.modules.relay.application.ports.peers import Peers
 from app.modules.relay.application.ports.queue import Claiming, Queue
 from app.modules.relay.application.ports.subscriptions import Subscriptions
 from app.modules.relay.contract import Attempt
-from app.modules.relay.domain.delivery import DELIVERED, EVENT, MOST_IN_FLIGHT, RECEIVERS_A_ROUND, DeliveryRules, Record, Subscription
+from app.modules.relay.domain.delivery import (
+    DELIVERED,
+    EVENT,
+    MOST_IN_FLIGHT,
+    PACE_WAIT,
+    RECEIVERS_A_ROUND,
+    DeliveryRules,
+    Record,
+    Subscription,
+    Waiting,
+)
 from app.modules.relay.domain.peer import Peer
 
 
@@ -33,7 +43,7 @@ class DispatchService:
         turn, oldest first, until the room is used. The callback token of a receiver that exists and is enabled is
         fetched before its claim begins, so no lock waits on Keycloak; time is read after it. Under the claim, lapsed
         leases are put back and deliveries that lost their consent cancelled whatever the token; with no token nothing
-        is taken. A receiver whose claim another dispatcher holds is passed over. A claim's attempts are handed out, and
+        is taken, and no pace paid. A receiver whose claim another dispatcher holds is passed over. A claim's attempts are handed out, and
         what it made final recorded, only once its transaction has committed. When the database fails, what was already
         committed is handed out; with nothing, the failure is raised. Reading an app counts as the database.
         `Outcomes.record` never raises, and the token comes back None rather than raise."""
@@ -110,31 +120,49 @@ class DispatchService:
         final: list[Record],
     ) -> list[Attempt]:
         """Under the receiver's claim: lost leases put back, then its due deliveries that still have consent taken, up
-        to its free places and `room`, when there is a token; those that lost it cancelled. A disabled receiver gets
-        nothing, and its deliveries wait. Every delivery made final is added to `final`."""
+        to its free places and `room`, when there is a token and their pace, if any, is paid; those that lost it
+        cancelled, and those whose pace is short left to wait. A disabled receiver gets nothing, and its deliveries
+        wait. Every delivery made final is added to `final`."""
         final += claiming.put_back()
         to = self._peer(receiver, peers)
         places = min(MOST_IN_FLIGHT - claiming.in_flight(), room)
         if (to is not None and to.disabled) or places <= 0:
             return []
-        going, refused = [], []
+        going: list[tuple[Waiting, str, str | None]] = []
+        refused = []
         for job in claiming.candidates(places):
             endpoint = self._endpoint(job.kind, job.sender, receiver, job.name, peers)
             address = None if endpoint is None or to is None else to.address(endpoint)
             if address is None:
                 refused.append(job.id)
             else:
-                going.append((job, address[0]))
+                going.append((job, *address))
         if refused:
             final += claiming.cancel(tuple(refused))
         if not going or token is None:
             return []
-        taken = claiming.take(tuple(job.id for job, _ in going), now)
+        ready = self._paced(claiming, going, now)
+        taken = claiming.take(tuple(job.id for job, _ in ready), now) if ready else {}
         return [
             Attempt(job.id, receiver, taken[job.id], url, token, DeliveryRules.body(job, taken[job.id]))
-            for job, url in going
+            for job, url in ready
             if job.id in taken
         ]
+
+    def _paced(self, claiming: Claiming, going: list[tuple[Waiting, str, str | None]], now: int) -> list[tuple[Waiting, str]]:
+        """Each delivery about to be taken and its URL, but those whose endpoint has a pace that the receiver's balance
+        of that name cannot pay now: each of those stays `pending`, with no attempt counted, due once the balance would
+        hold a credit, or after `PACE_WAIT` when it never would by itself. One call takes every pace of the claim."""
+        paces = tuple(pace for _, _, pace in going if pace)
+        waits = iter(claiming.paced(paces) if paces else ())
+        ready = []
+        for job, url, pace in going:
+            wait = next(waits) if pace else 0
+            if wait == 0:
+                ready.append((job, url))
+            else:
+                claiming.wait(job.id, now + (PACE_WAIT if wait is None else wait))
+        return ready
 
     def _endpoint(self, kind: str, sender: str, receiver: str, name: str, peers: dict[str, Peer | None]) -> str | None:
         """Where a delivery of this route goes now; for an event's copy, the receiver's subscription is read anew."""

@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
@@ -53,8 +54,8 @@ class DbQueue:
     Every transaction takes its locks in one order: advisory locks first (a send's or a publish's key, then each
     receiver's `queue:` lock in name order; a claim's `claim:` lock and the sweep's `relay:sweep`, taken without
     waiting), then publication rows by ID, then delivery rows by ID, then balance rows by app and name, all of them at
-    once and last. `forget` alone locks publication rows after delivery rows; it holds nothing another transaction
-    waits on while it does."""
+    once and last: a claim gives back what it made final and takes its receiver's paces in one walk. `forget` alone
+    locks publication rows after delivery rows; it holds nothing another transaction waits on while it does."""
 
     def __init__(self, engine: Engine):
         self._engine = engine
@@ -213,7 +214,7 @@ class DbQueue:
                     .values(refunded=True)
                     .execution_options(synchronize_session=False)
                 )
-                self._give_back(session, [(publisher, spent) for _, publisher, spent in owed], now)
+                self._give_back(session, _added([(publisher, spent) for _, publisher, spent in owed]), now)
         return len(owed)
 
     def forget(self, now: int) -> None:
@@ -392,20 +393,20 @@ class DbQueue:
     def _refund(self, session: Session, rows: list[DeliveryRow], now: int) -> None:
         """Gives back what each of these jobs, just made failed, expired or cancelled, spent, and marks it given back.
         An event's copy gives back nothing on its own: its publication does, once all its copies are final."""
-        owed = [row for row in rows if row.kind == JOB and row.status in GIVEN_BACK and row.spent and not row.refunded]
-        if not owed:
-            return
-        ids = [row.id for row in owed]
-        session.exec(update(D).where(col(D.id).in_(ids)).values(refunded=True).execution_options(synchronize_session=False))
-        self._give_back(session, [(row.sender, row.spent) for row in owed], now)
+        self._give_back(session, self._owed(session, rows), now)
 
-    def _give_back(self, session: Session, spent: list[tuple[str, dict]], now: int) -> None:
+    def _owed(self, session: Session, rows: list[DeliveryRow]) -> dict[str, dict[str, int]]:
+        """Marks given back each of these jobs, just made failed, expired or cancelled, that spent something and was not
+        yet given back; what they spent, added up by app and by balance."""
+        owed = [row for row in rows if row.kind == JOB and row.status in GIVEN_BACK and row.spent and not row.refunded]
+        if owed:
+            ids = [row.id for row in owed]
+            session.exec(update(D).where(col(D.id).in_(ids)).values(refunded=True).execution_options(synchronize_session=False))
+        return _added([(row.sender, row.spent) for row in owed])
+
+    def _give_back(self, session: Session, owed: dict[str, dict[str, int]], now: int) -> None:
         """Gives each app what it is owed, never above a capacity, dropping what a deleted balance would get: app by app
         in name order, and each app's balances in name order, so balances are locked in one order."""
-        owed: dict[str, dict[str, int]] = {}
-        for app, amounts in spent:
-            for name, amount in amounts.items():
-                owed.setdefault(app, {})[name] = owed.get(app, {}).get(name, 0) + amount
         for app in sorted(owed):
             give(session, app, dict(sorted(owed[app].items())), now * MICRO, skip_missing=True)
 
@@ -439,7 +440,7 @@ class DbClaiming:
         statement = (
             select(D)
             .where(col(D.receiver) == self._receiver, col(D.status) == PENDING, col(D.due_at) <= self._now, col(D.expires_at) > self._now)
-            .order_by(col(D.accepted_at), col(D.id))
+            .order_by(col(D.due_at), col(D.accepted_at), col(D.id))
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
@@ -454,11 +455,32 @@ class DbClaiming:
         self.final += cancelled
         return tuple(self._queue._record(row) for row in cancelled)
 
-    def paced(self, balance: str) -> int | None:
-        raise NotImplementedError("Pacing is built in Task 16.")
+    def paced(self, balances: tuple[str, ...]) -> tuple[int | None, ...]:
+        """One walk over every balance the claim changes, by app and then by name: what each app is owed by the rows
+        this claim made final, and the receiver's paces, one name at a time where the two meet, so no balance is
+        locked after one that sorts later. Its delivery rows are all locked by then."""
+        owed, self.final = self._queue._owed(self._session, self.final), []
+        wanted = Counter(balances)
+        found: dict[str, list[int | None]] = {}
+        for app in sorted(owed.keys() | {self._receiver}):
+            given = owed.get(app, {})
+            if app != self._receiver:
+                give(self._session, app, dict(sorted(given.items())), self._now * MICRO, skip_missing=True)
+                continue
+            for name in sorted(given.keys() | wanted.keys()):
+                if name in given:
+                    give(self._session, app, {name: given[name]}, self._now * MICRO, skip_missing=True)
+                found[name] = [self._take_one(name) for _ in range(wanted[name])]
+        return tuple(found[name].pop(0) for name in balances)
 
     def wait(self, id: str, until: int) -> None:
-        raise NotImplementedError("Pacing is built in Task 16.")
+        mine = (col(D.receiver) == self._receiver, col(D.id) == id, col(D.status) == PENDING)
+        self._session.exec(update(D).where(*mine).values(due_at=until).execution_options(synchronize_session=False))
+
+    def _take_one(self, name: str) -> int | None:
+        """1 from the receiver's balance `name`: 0 when taken or there is none, else the seconds until it holds 1."""
+        moved = take(self._session, self._receiver, {name: 1}, self._now * MICRO, skip_missing=True)
+        return 0 if moved.ok else moved.retry_after
 
     def take(self, ids: tuple[str, ...], now: int) -> Mapping[str, int]:
         mine = (col(D.receiver) == self._receiver, col(D.id).in_(ids), col(D.status) == PENDING, col(D.expires_at) > now)
@@ -472,6 +494,15 @@ def _in_order(table: type[DeliveryRow] | type[PublicationRow], *conditions):
     """Rows of `table` that meet `conditions`, locked in ID order by the statement that names them, so two statements
     over the same rows never each hold one the other waits for."""
     return col(table.id).in_(select(table.id).where(*conditions).order_by(col(table.id)).with_for_update())
+
+
+def _added(spent: list[tuple[str, dict]]) -> dict[str, dict[str, int]]:
+    """What each app spent, added up by balance."""
+    owed: dict[str, dict[str, int]] = {}
+    for app, amounts in spent:
+        for name, amount in amounts.items():
+            owed.setdefault(app, {})[name] = owed.get(app, {}).get(name, 0) + amount
+    return owed
 
 
 def _final(status: str, now: int) -> dict:

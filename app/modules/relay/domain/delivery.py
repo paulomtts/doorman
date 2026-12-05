@@ -22,6 +22,8 @@ MOST_SUBSCRIPTIONS = 200
 """Subscriptions one app holds."""
 RECEIVERS_A_ROUND = 100
 """Receivers a claim lists to visit, oldest first, until its room is used."""
+PACE_WAIT = 60
+"""Seconds a delivery short of its receiver's pace waits when the balance would never hold a credit by itself."""
 LONGEST_ID = 100
 """Characters of an ID a caller names."""
 MOST_SPENT, LONGEST_BALANCE, MOST_CREDITS = 100, 200, 10**12

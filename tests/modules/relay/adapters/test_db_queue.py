@@ -2,6 +2,7 @@ from contextlib import contextmanager
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlmodel import SQLModel, insert, select
 
 from app.kernel.errors import Unavailable
@@ -330,13 +331,124 @@ def test_a_claim_that_raises_changes_nothing():
     assert (row(queue, 1).status, row(queue, 1).attempts) == (PENDING, 0)
 
 
-def test_pacing_is_not_built_yet():
+def test_a_candidate_due_longer_comes_first_then_the_oldest():
+    """A row that waited for its pace or a retry is behind one due before it, however old it is."""
     queue = a_queue()
+    put(
+        queue,
+        dict(number=1, accepted_at=NOW_S - 9, due_at=NOW_S),
+        dict(number=2, accepted_at=NOW_S - 1, due_at=NOW_S - 1),
+        dict(number=3, accepted_at=NOW_S - 5, due_at=NOW_S),
+    )
     with queue.claiming("shop", NOW_S) as claiming:
-        with pytest.raises(NotImplementedError):
-            claiming.paced("hooks")
-        with pytest.raises(NotImplementedError):
-            claiming.wait(an_id(1), NOW_S)
+        assert [job.id for job in claiming.candidates(4)] == [an_id(2), an_id(1), an_id(3)]
+
+
+def test_wait_leaves_a_candidate_pending_with_its_attempts_but_due_later():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1, attempts=2, due_at=NOW_S - 5),
+        dict(number=2, receiver="crm"),
+        dict(number=3, status=CANCELLED, finished_at=NOW_S),
+    )
+    with queue.claiming("shop", NOW_S) as claiming:
+        claiming.candidates(4)
+        for number in (1, 2, 3):
+            claiming.wait(an_id(number), NOW_S + 30)
+    waited = row(queue, 1)
+    assert (waited.status, waited.attempts, waited.due_at, waited.lease_until, waited.finished_at) == (PENDING, 2, NOW_S + 30, None, None)
+    assert (row(queue, 2).due_at, row(queue, 3).due_at) == (NOW_S, None)
+
+
+@pytest.mark.parametrize(
+    "balances, names, waits, left",
+    [
+        pytest.param([dict(amount=2)], ("hooks", "hooks"), (0, 0), 0, id="one is taken for each name"),
+        pytest.param(
+            [dict(amount=2, refill=Refill(STEADY, 1, 30))], ("hooks",) * 3, (0, 0, 30), 0, id="short: the seconds until it holds one"
+        ),
+        pytest.param([dict(amount=0)], ("hooks",), (None,), 0, id="short, never refilling"),
+        pytest.param([dict(amount=4, capacity=4)], ("other",), (0,), 4, id="no such balance: no pacing"),
+    ],
+)
+def test_paced_takes_one_for_each_name_from_the_receiver_s_own_balance(balances, names, waits, left):
+    queue = a_queue()
+    for held in balances:
+        a_balance(queue, **{"name": "hooks", "app": "shop"} | held)
+    a_balance(queue, name="hooks", app="billing", amount=5)
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.paced(names) == waits
+    assert amounts(queue) == {("shop", "hooks"): left, ("billing", "hooks"): 5}
+
+
+def test_a_claim_locks_its_balances_once_by_app_and_name_its_own_refunds_among_them(monkeypatch):
+    """What the claim made final is given back, and the paces taken, in one walk by app and then name: every balance
+    is locked once, and none after one that sorts later. Nothing more is given as the claim ends."""
+    queue, done = a_queue(), []
+    for app, name, amount in (("billing", "z", 0), ("crm", "a", 0), ("shop", "b", 1), ("shop", "m", 0), ("shop", "x", 1)):
+        a_balance(queue, name=name, app=app, amount=amount)
+    put(
+        queue,
+        dict(number=1, sender="billing", spent={"z": 1}, **IN_FLIGHT),
+        dict(number=2, sender="crm", spent={"a": 1}),
+        dict(number=3, sender="shop", spent={"m": 1}),
+        dict(number=4),
+    )
+    real_take, real_give = db_queue.take, db_queue.give
+
+    def take(session, app, wanted, now, skip_missing):
+        done.append(("take", app, tuple(wanted)))
+        return real_take(session, app, wanted, now, skip_missing=skip_missing)
+
+    def give(session, app, owed, now, skip_missing):
+        done.append(("give", app, tuple(owed)))
+        return real_give(session, app, owed, now, skip_missing=skip_missing)
+
+    monkeypatch.setattr(db_queue, "take", take)
+    monkeypatch.setattr(db_queue, "give", give)
+    with queue.claiming("shop", NOW_S + 1) as claiming:
+        claiming.put_back()
+        claiming.candidates(4)
+        claiming.cancel((an_id(2), an_id(3)))
+        assert claiming.paced(("x", "b", "x")) == (0, 0, None)
+    assert done == [
+        ("give", "billing", ("z",)),
+        ("give", "crm", ("a",)),
+        ("take", "shop", ("b",)),
+        ("give", "shop", ("m",)),
+        ("take", "shop", ("x",)),
+        ("take", "shop", ("x",)),
+    ]
+    assert amounts(queue) == {("billing", "z"): 1, ("crm", "a"): 1, ("shop", "b"): 0, ("shop", "m"): 1, ("shop", "x"): 0}
+    assert [row(queue, n).refunded for n in (1, 2, 3)] == [True, True, True]
+
+
+def test_a_paced_claim_whose_commit_fails_takes_no_credit_and_changes_nothing(monkeypatch):
+    queue = a_queue()
+    a_balance(queue, name="hooks", app="shop", amount=1)
+    a_balance(queue, amount=3)
+    put(queue, dict(number=1), dict(number=2, spent={"labels": 2}))
+
+    def refused(session):
+        raise OperationalError("COMMIT", {}, Exception("gone"))
+
+    seen = []
+
+    def claim_paced():
+        with queue.claiming("shop", NOW_S) as claiming:
+            claiming.candidates(4)
+            claiming.cancel((an_id(2),))
+            seen.append(claiming.paced(("hooks", "hooks")))
+            claiming.take((an_id(1),), NOW_S)
+
+    monkeypatch.setattr(Session, "commit", refused)
+    with pytest.raises(Unavailable):
+        claim_paced()
+    monkeypatch.undo()
+    assert seen == [(0, None)]
+    assert amounts(queue) == {("shop", "hooks"): 1, ("billing", "labels"): 3}
+    assert [(row(queue, n).status, row(queue, n).attempts, row(queue, n).refunded) for n in (1, 2)] == [(PENDING, 0, False)] * 2
 
 
 @pytest.mark.parametrize(

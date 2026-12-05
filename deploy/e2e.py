@@ -113,6 +113,20 @@ def remove_by_hand(app: "App", user: str, role: str) -> None:
     httpx.request("DELETE", f"{base}/users/{user}/role-mappings/clients/{client}", json=mapping, headers=headers).raise_for_status()
 
 
+REGISTRATIONS_A_MINUTE = 10
+"""What doorman allows `POST /apps` from one address, in windows that start on the minute."""
+registered: list[int] = []
+"""The minute of each `POST /apps` this run made."""
+
+
+def registering() -> None:
+    """Called before each `POST /apps`: once this run has made 10 in the current minute, or the minute is about to
+    turn, it waits for the next minute, so the limit is never reached however fast the run goes."""
+    if time.time() % 60 > 59 or registered.count(int(time.time()) // 60) >= REGISTRATIONS_A_MINUTE:
+        time.sleep(60 - time.time() % 60 + 0.5)
+    registered.append(int(time.time()) // 60)
+
+
 def past_the_cut_off() -> None:
     """Tokens issued in the same second as a cut-off are refused, so wait for the next second."""
     time.sleep(1.1)
@@ -290,6 +304,7 @@ def scope_events(since: int) -> list[tuple[str, str]]:
 
 async def failed_registration_leaves_no_scope(registration_token: str, name: str) -> None:
     """With OpenFGA stopped, a registration fails after its client and callback scope are made: both are removed."""
+    registering()
     since = int(time.time() * 1000) - 1000
     compose("stop", "openfga")
     try:
@@ -942,6 +957,185 @@ async def events_reach_subscribers(publisher: App, subscriber: App, third: App, 
         expect("the app's definition is put back", app.call("PUT", "/apps/self", json=own[app.name]).status_code, 204)
 
 
+STATUS_PROBE = """
+import os, sys
+from sqlalchemy import create_engine, text
+
+engine = create_engine(os.environ["DATABASE_URL"])
+with engine.connect() as connection:
+    found = connection.execute(text("SELECT status FROM deliveries WHERE id = ANY(:ids)"), {"ids": sys.argv[1:]}).scalars()
+    print(" ".join(sorted(found)))
+"""
+
+
+def statuses_inside(ids: list[str]) -> list[str]:
+    """The deliveries' statuses as the database holds them, read inside doorman's container: an app that is disabled
+    cannot read its own."""
+    command = ["docker", "compose", "exec", "-T", "doorman", "/srv/.venv/bin/python", "-c", STATUS_PROBE, *ids]
+    return subprocess.run(command, capture_output=True, text=True, check=False, timeout=90).stdout.split()
+
+
+async def the_features_meet(app: App, other: App, switch: object, run: str, person: tuple[str, str, str]) -> None:
+    """Where pace, disable, secret renewal and the log lines meet the queue, live: a paced endpoint delivers one job
+    for each credit and the rest wait with no attempt; a renewed secret cancels nothing already accepted; a disabled
+    sender's waiting jobs are cancelled and give their credits back; a disabled receiver's job waits, and is
+    delivered once it is enabled; a delivery's final status is one line in each app's log, without its payload; and
+    signing in and checking a permission answer as before while 200 jobs wait. `person` is someone in `app`: user ID,
+    e-mail and password."""
+    before = {one.name: one.call("GET", "/apps/self").json() for one in (app, other)}
+    pace, spent, marker = f"hooks:{run}", f"spent:{run}", f"meet-payload-{run}"
+    endpoints = {
+        "paced": {"url": "http://doorman:9200/ok", "pace": pace},
+        "fail": {"url": "http://doorman:9200/fail"},
+        "slow": {"url": "http://doorman:9200/slow"},
+    }
+    mine = {"endpoints": endpoints, "accepts": {name: {"endpoint": name} for name in endpoints}}
+    expect("the app declares a paced endpoint", app.call("PUT", "/apps/self", json=before[app.name] | mine).status_code, 204)
+    theirs = {"endpoints": {"ok": {"url": "http://doorman:9200/ok"}}, "accepts": {"ok": {"endpoint": "ok", "from_apps": [app.name]}}}
+    expect("the other app takes a job from it", other.call("PUT", "/apps/self", json=before[other.name] | theirs).status_code, 204)
+    kept = {"at": 0.0, "token": ""}
+
+    def held() -> str:
+        """The app's token, fetched again every two minutes, and at once after `kept["at"]` is cleared."""
+        if time.monotonic() - kept["at"] > 120:
+            kept.update(at=time.monotonic(), token=app.token())
+        return kept["token"]
+
+    def send(name: str, to: str = "", **more: object) -> str:
+        body = {"to": to or app.name, "name": name, "payload": {"marker": marker}, **more}
+        return app.call("POST", "/jobs", held(), json=body).json()["ids"][to or app.name]
+
+    def read(*ids: str) -> list[tuple[str, int]]:
+        seen = deliveries_of(app, list(ids), held())
+        return [(seen[id]["status"], seen[id]["attempts"]) for id in ids]
+
+    with Receiver() as receiver:
+        credits = app.client().credits
+        await credits.create(pace, capacity=1, refill=Never())
+        paced = [send("paced"), send("paced")]
+        one = until(lambda: ("delivered", 1) in read(*paced), 30)
+        time.sleep(5)
+        expect(
+            "a paced endpoint with a balance of 1: one job is delivered, the other waits with no attempt",
+            (bool(one), sorted(read(*paced))),
+            (True, [("delivered", 1), ("pending", 0)]),
+        )
+        waiting = next((id for id in paced if read(id) == [("pending", 0)]), paced[1])
+        expect(
+            "and the receiver got only the one",
+            (len(receiver.of(waiting)), len(receiver.of(next(i for i in paced if i != waiting)))),
+            (0, 1),
+        )
+        await credits.give(pace, 1)
+        given = time.monotonic()
+        delivered = until(lambda: read(waiting) == [("delivered", 1)], 75, 1)
+        sys.stdout.write(f"     (the waiting paced job was delivered {time.monotonic() - given:.1f} s after the credit was given)\n")
+        expect(
+            "given a credit, the waiting one is delivered, and spends it", (bool(delivered), (await credits.read(pace)).amount), (True, 0)
+        )
+
+        failing = [send("fail"), send("fail")]
+        tried = until(lambda: all(status == "pending" and attempts >= 1 for status, attempts in read(*failing)), 30)
+        expect("two jobs to a failing endpoint wait for their retries", bool(tried), True)
+        old, client = held(), app.client()
+        time.sleep(1 - time.time() % 1 + 0.05)
+        app.secret = switch(app, "secret").json()["client_secret"]
+        client.use_secret(app.secret)
+        sent = await status_of(client.jobs.send(other.name, "ok", {"marker": marker}))
+        past_the_cut_off()
+        kept["at"] = 0.0
+        expect(
+            "after a secret renewal the SDK's send, on a token it fetches anew, is accepted",
+            read(sent.id)[0][0] in ("pending", "delivering", "delivered") if hasattr(sent, "id") else sent,
+            True,
+        )
+        expect(
+            "a send on a token from before the renewal is refused",
+            app.call("POST", "/jobs", old, json={"to": app.name, "name": "fail"}).status_code,
+            401,
+        )
+        rose = until(lambda: all(status == "pending" and attempts >= 2 for status, attempts in read(*failing)), 45, 1)
+        expect("the renewal cancels nothing: the waiting jobs are tried again", bool(rose), True)
+        app.call("POST", "/deliveries/cancel", held(), json={"ids": failing})
+
+        credits = client.credits
+        await credits.create(spent, capacity=5, refill=Never())
+        paid = [send("fail", spend={spent: 1}), send("fail", spend={spent: 1})]
+        expect("two paid jobs take 2 credits of 5", (await credits.read(spent)).amount, 3)
+        old = held()
+        expect("disable the sender", switch(app, "disable").status_code, 200)
+        expect(
+            "a disabled sender's send is refused", app.call("POST", "/jobs", old, json={"to": app.name, "name": "fail"}).status_code, 401
+        )
+        disabled = time.monotonic()
+        gone = until(lambda: statuses_inside(paid) == ["cancelled", "cancelled"], 45, 1)
+        sys.stdout.write(f"     (the disabled sender's jobs were cancelled {time.monotonic() - disabled:.1f} s after the disable)\n")
+        expect("enable the sender again", switch(app, "enable").status_code, 200)
+        past_the_cut_off()
+        kept["at"] = 0.0
+        expect(
+            "within 45 seconds its waiting jobs are cancelled, as it reads once enabled",
+            (bool(gone), [status for status, _ in read(*paid)]),
+            (True, ["cancelled", "cancelled"]),
+        )
+        expect("and their credits are back", (await app.client().credits.read(spent)).amount, 5)
+
+        expect("disable the receiver", switch(other, "disable").status_code, 200)
+        meeting = send("ok", other.name)
+        time.sleep(8)
+        expect("a job sent to a disabled receiver waits with no attempt", read(meeting), [("pending", 0)])
+        expect("enable the receiver", switch(other, "enable").status_code, 200)
+        expect("once it is enabled, the job is delivered", bool(until(lambda: read(meeting) == [("delivered", 1)], 30, 1)), True)
+
+        lines = {}
+        for one in (app, other):
+            found = until(lambda one=one: in_loki(f'{{app="{one.name}"}} |= "{meeting}"'), 30, 2) or []
+            lines[one.name] = [json.loads(line) for stream in found for _, line in stream["values"] if is_json(line)]
+        expect(
+            "the sender's and the receiver's logs each hold one line for the delivery, delivered",
+            {name: [(line.get("id"), line.get("status")) for line in found] for name, found in lines.items()},
+            {one.name: [(meeting, "delivered")] for one in (app, other)},
+        )
+        expect(
+            "no line in either log holds the payload", [in_loki(f'{{app="{one.name}"}} |= "{marker}"') for one in (app, other)], [[], []]
+        )
+
+        user, email, password = person
+        account = f"{KEYCLOAK}/admin/realms/doorman/users/{user}"
+        httpx.put(account, json={"enabled": True}, headers=admin_headers()).raise_for_status()
+        try:
+            checks = app.client().items
+
+            async def answers() -> tuple[tuple[bool, bool], float]:
+                began = time.monotonic()
+                signed = bool(sign_in(app.name, app.secret, email, password))
+                return (signed, await checks.can(user, "invoice:view", "456")), time.monotonic() - began
+
+            for _ in range(15):
+                usual, took = await answers()
+                if usual == (True, True):
+                    break
+                await asyncio.sleep(3)
+            expect("the person signs in and holds the permission", usual, (True, True))
+            held_up = [send("slow") for _ in range(200)]
+            busy, busy_took = await answers()
+            queued = [status for status, _ in read(*held_up[-100:])]
+            expect(
+                "while 200 jobs wait for a slow endpoint, signing in and checking a permission answer as before",
+                (busy, queued.count("pending") > 50),
+                (usual, True),
+            )
+            expect("and as fast: under 5 seconds", busy_took < 5, True)
+            sys.stdout.write(f"     (sign-in and check took {took:.2f} s before and {busy_took:.2f} s with 200 jobs waiting)\n")
+            for page in (held_up[:100], held_up[100:]):
+                app.call("POST", "/deliveries/cancel", held(), json={"ids": page})
+        finally:
+            httpx.put(account, json={"enabled": False}, headers=admin_headers()).raise_for_status()
+        await app.client().credits.delete([pace, spent])
+    for one in (app, other):
+        expect("the app's definition is put back", one.call("PUT", "/apps/self", json=before[one.name]).status_code, 204)
+
+
 def containers_reach_the_logs(run: str) -> None:
     """A labelled container outside this project shows in Loki; one without the label does not."""
     names = {f"e2e-labelled-{run}": ["--label", "doorman.logs=true"], f"e2e-unlabelled-{run}": []}
@@ -1138,11 +1332,14 @@ async def main() -> None:
     for kind in ("billing", "reports"):
         issued = issue(f"{kind}-{run}").json()["token"]
         headers = {"Authorization": f"Bearer {issued}"}
+        registering()
         elsewhere = httpx.post(f"{DOORMAN}/apps", json=definition(f"other-{run}"), headers=headers, timeout=30)
         expect("a registration token registers no other name", elsewhere.status_code, 401)
+        registering()
         response = httpx.post(f"{DOORMAN}/apps", json=definition(f"{kind}-{run}"), headers=headers, timeout=30)
         expect(f"register {kind}, with the token the other name did not use up", response.status_code, 201)
         apps.append(App(response.json()["client_id"], response.json()["client_secret"]))
+        registering()
         again = httpx.post(f"{DOORMAN}/apps", json=definition(f"{kind}-{run}"), headers=headers, timeout=30)
         expect("a registration token works once", again.status_code, 401)
     billing, reports = apps
@@ -1256,6 +1453,7 @@ async def main() -> None:
     clash = definition(reports.name) | {"branding": {"title": billing.name.upper()}}
     expect("another app cannot take its name as a title", reports.call("PUT", "/apps/self", json=clash).status_code, 422)
     probe = definition(f"probe-{run}") | {"branding": {"title": billing.name}}
+    registering()
     unknown = httpx.post(f"{DOORMAN}/apps", json=probe, headers={"Authorization": "Bearer x"}, timeout=30)
     expect("without a registration token nobody learns which names and titles exist", unknown.status_code, 401)
     ledger = definition(reports.name) | {"branding": {"title": f"ledger-{run}"}}
@@ -1367,7 +1565,11 @@ async def main() -> None:
     expect("and lists nothing", allowed_page(billing, ana, "invoice:view").json(), {"resource_ids": [], "next": None})
 
     def switch(app: App, what: str) -> httpx.Response:
-        return httpx.post(f"{DOORMAN}/apps/{app.name}/{what}", headers=as_operator, timeout=60)
+        """An operator's change to the app, on an operator token fetched for it: the run outlasts one token."""
+        fresh = token(
+            {"grant_type": "password", "client_id": "doorman-operator", "username": "demo", "password": ENV["DEMO_USER_PASSWORD"]}
+        )
+        return httpx.post(f"{DOORMAN}/apps/{app.name}/{what}", headers={"Authorization": f"Bearer {fresh}"}, timeout=60)
 
     held = reports.token()
     expect("disable an app", switch(reports, "disable").status_code, 200)
@@ -1418,6 +1620,7 @@ async def main() -> None:
 
     spare = issue(f"awkward-{run}").json()["token"]
     awkward = definition(f"awkward-{run}") | {"resource_types": {"self": ["view"]}, "roles": {}}
+    registering()
     response = httpx.post(f"{DOORMAN}/apps", json=awkward, headers={"Authorization": f"Bearer {spare}"}, timeout=60)
     expect("a type name the permission store reserves is explained", response.status_code, 422)
     await failed_registration_leaves_no_scope(issue(f"stranded-{run}").json()["token"], f"stranded-{run}")
@@ -1425,11 +1628,13 @@ async def main() -> None:
     expect("no token is issued for a name already registered", issue(billing.name).status_code, 409)
     twins, twin = [issue(f"twin-{run}").json()["token"] for _ in range(2)], None
     for number, (issued, wanted) in enumerate(zip(twins, (201, 409), strict=True)):
+        registering()
         answer = httpx.post(f"{DOORMAN}/apps", json=definition(f"twin-{run}"), headers={"Authorization": f"Bearer {issued}"}, timeout=30)
         expect(f"a name taken after its token was issued is refused at registration ({number + 1})", answer.status_code, wanted)
         if answer.status_code == 201:
             twin = App(answer.json()["client_id"], answer.json()["client_secret"])
 
+    registering()
     garbled = httpx.post(f"{DOORMAN}/apps", content=b"\xff\xfe", headers={"Content-Type": "text/plain", **as_operator})
     expect("a body that is not text is explained", garbled.status_code, 422)
     expect("the real lock holds", inside_doorman(LOCK_PROBE), "waited=True other=False refused=True again=True")
@@ -1447,6 +1652,7 @@ async def main() -> None:
         expect("a third app is at hand for the events", None, "twin")
     else:
         await events_reach_subscribers(billing, reports, twin, run)
+    await the_features_meet(billing, reports, switch, run, (ana, email, password))
     try:
         httpx.get("http://localhost:3100/ready", timeout=3)
         expect("Loki is not published", "reachable", "unreachable")

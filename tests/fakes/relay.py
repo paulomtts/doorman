@@ -107,8 +107,8 @@ class FakeQueue:
     it back, as `refund_publications` does a publication none of whose copies is left or was delivered, each once,
     never above capacity. `steps` lists the sweep's steps in the order run.
     `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
-    receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
-    seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran. `failing` names calls
+    receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; a claim paces from
+    the receiver's own `credits`. `forgotten` lists each time `forget` ran. `failing` names calls
     that raise `Unavailable`: a method's name, `claim:<receiver>` for the start of one receiver's claim, or
     `commit:<receiver>` for its commit (the fake's changes are not undone)."""
 
@@ -123,7 +123,6 @@ class FakeQueue:
         disabled=(),
         claimed=(),
         sweep_busy=False,
-        balances=None,
         failing=(),
         keys=None,
         publications=None,
@@ -136,7 +135,7 @@ class FakeQueue:
         self.credits = {held: list(row) for held, row in (credits or {}).items()}
         self.spent, self.paid, self.refunded, self.steps = {}, dict(paid or {}), set(), []
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
-        self.balances, self.forgotten, self.failing = dict(balances or {}), [], set(failing)
+        self.forgotten, self.failing = [], set(failing)
         for entry in queued:
             job = entry.job
             self.jobs[job.id] = job
@@ -332,6 +331,18 @@ class FakeQueue:
             self.credits[app, name] = [now_held[name][0] - wanted[name], capacity, refill, now_held[name][1]]
         return {name: spend[name] for name in held}
 
+    def _pace(self, app, name, now):
+        """0 when 1 was taken from `app`'s balance `name`, or there is none; else the seconds until it would hold 1,
+        None when it never would by itself."""
+        if (app, name) not in self.credits:
+            return 0
+        amount, capacity, refill, at = self.credits[app, name]
+        held, refilled_at = refilled(amount, capacity, refill, at, now * MICRO)
+        if capacity < 1 or held < 1:
+            return None if capacity < 1 else wait_for(amount, 1, capacity, refill, at, now * MICRO)
+        self.credits[app, name] = [held - 1, capacity, refill, refilled_at]
+        return 0
+
     def _give_back(self, rows, now):
         """What each job made failed, expired or cancelled spent, given back once."""
         for row in rows:
@@ -375,17 +386,21 @@ class FakeClaiming:
         return sum(row.status == DELIVERING for row in self._mine())
 
     def candidates(self, limit):
+        """The one due longest first: a row with no retry time was due when it was queued, taken as now; ties in the
+        order queued."""
         self.queue._answer()
-        return tuple(self.queue.jobs[row.id] for row in self._mine() if self.queue._due(row, self.now))[:limit]
+        due = [row for row in self._mine() if self.queue._due(row, self.now)]
+        due.sort(key=lambda row: self.now if self.queue.due_at.get(row.id) is None else self.queue.due_at[row.id])
+        return tuple(self.queue.jobs[row.id] for row in due)[:limit]
 
     def cancel(self, ids):
         self.queue._answer()
         return self.queue._change((row for row in self._mine() if row.id in ids and row.status == PENDING), CANCELLED, self.now)
 
-    def paced(self, balance):
+    def paced(self, balances):
+        """Takes 1 for each name in turn from the receiver's balance of that name, as `credits` holds it."""
         self.queue._answer()
-        wait = self.queue.balances.get(balance)
-        return None if not wait else wait
+        return tuple(self.queue._pace(self.receiver, name, self.now) for name in balances)
 
     def wait(self, id, until):
         self.queue._answer()
