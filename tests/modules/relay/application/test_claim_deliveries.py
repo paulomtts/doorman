@@ -178,6 +178,13 @@ def desk(*numbers, **fields):
         pytest.param(
             dict(queued=shop(1), failing={"commit:shop"}), ClaimDeliveries(20), Unreachable(), id="the only claim fails to commit"
         ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], unreadable={"crm"}),
+            ClaimDeliveries(20),
+            Claimed((attempt(1),)),
+            id="what was claimed before a receiver could not be read is handed out",
+        ),
+        pytest.param(dict(queued=shop(1), unreadable={"shop"}), ClaimDeliveries(20), Unreachable(), id="the first receiver cannot be read"),
         pytest.param(dict(queued=shop(1), down=True), ClaimDeliveries(20), Unreachable(), id="the database is down"),
     ],
 )

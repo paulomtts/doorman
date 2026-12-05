@@ -17,9 +17,12 @@ PEERS = (
 """`shop` takes `refund` from `billing`, and so does `crm`; `billing` takes nothing."""
 
 
-def controller(peers=PEERS, records=(), queue=None, outcomes=None, now=NOW, tokens=None, callbacks=None, clock=None, **settings):
+def controller(
+    peers=PEERS, records=(), queue=None, outcomes=None, now=NOW, tokens=None, callbacks=None, clock=None, unreadable=(), **settings
+):
     """`queue`, when given, is a `FakeQueue` to share between calls; otherwise one holding `records`, with `settings`
-    (`down`, `short`, the caps, `queued`, ...). `clock`, when given, is used instead of one stopped at `now`. Unless
+    (`down`, `short`, the caps, `queued`, ...). `clock`, when given, is used instead of one stopped at `now`; reading a peer
+    named in `unreadable` fails. Unless
     `settings` say otherwise, `due` passes over the disabled peers, as the database does."""
     if queue is None:
         settings.setdefault("disabled", {peer.name for peer in peers if peer.disabled})
@@ -29,8 +32,8 @@ def controller(peers=PEERS, records=(), queue=None, outcomes=None, now=NOW, toke
     callbacks = callbacks if callbacks is not None else FakeCallbacks()
     clock = clock if clock is not None else FakeClock(now)
     return RelayController(
-        SendingService(FakePeers(peers), queue, outcomes, clock),
-        DispatchService(FakePeers(peers), queue, tokens, callbacks, outcomes, clock),
+        SendingService(FakePeers(peers, unreadable), queue, outcomes, clock),
+        DispatchService(FakePeers(peers, unreadable), queue, tokens, callbacks, outcomes, clock),
     )
 
 

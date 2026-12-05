@@ -25,7 +25,8 @@ class DispatchService:
         leases are put back and deliveries that lost their consent cancelled whatever the token; with no token nothing
         is taken. A receiver whose claim another dispatcher holds is passed over. A claim's attempts are handed out, and
         what it made final recorded, only once its transaction has committed. When the database fails, what was already
-        committed is handed out; with nothing, the failure is raised."""
+        committed is handed out; with nothing, the failure is raised. Reading an app counts as the database.
+        `Outcomes.record` never raises, and the token comes back None rather than raise."""
         if room <= 0:
             return ()
         attempts: list[Attempt] = []
@@ -33,11 +34,11 @@ class DispatchService:
         for receiver in self._queue.due(self._now(), RECEIVERS_A_ROUND):
             if len(attempts) >= room:
                 break
-            to = self._peer(receiver, peers)
-            token = self._tokens.token_for(receiver) if to is not None and not to.disabled else None
             claimed: list[Attempt] = []
             final: list[Record] = []
             try:
+                to = self._peer(receiver, peers)
+                token = self._tokens.token_for(receiver) if to is not None and not to.disabled else None
                 now = self._now()
                 with self._queue.claiming(receiver, now) as claiming:
                     if claiming is not None:

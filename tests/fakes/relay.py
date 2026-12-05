@@ -24,12 +24,15 @@ DAY = 24 * 60 * 60
 
 
 class FakePeers:
-    """The apps the relay can see, by name; any other does not exist."""
+    """The apps the relay can see, by name; any other does not exist. Reading one named in `unreadable` raises
+    `Unavailable`, as a database that fails would."""
 
-    def __init__(self, peers=()):
-        self.peers = {peer.name: peer for peer in peers}
+    def __init__(self, peers=(), unreadable=()):
+        self.peers, self.unreadable = {peer.name: peer for peer in peers}, set(unreadable)
 
     def get(self, name):
+        if name in self.unreadable:
+            raise Unavailable()
         return self.peers.get(name)
 
 
