@@ -1,6 +1,6 @@
 """Use case: an app deletes several items of one type in one call."""
 
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 
 import pytest
 
@@ -50,6 +50,18 @@ class RecordsThatFailToRemove(FakeRecords):
         ),
         pytest.param(dict(**GIVEN, locks=FakeLocks(busy=True)), BOTH, Unreachable(), id="the app's lock cannot be had"),
         pytest.param(
+            dict(**GIVEN, catalogs=[a_catalog(disabled=True)]),
+            DeleteResources("billing", "invoice", ()),
+            Rejected("The app is disabled."),
+            id="an empty list for a disabled app",
+        ),
+        pytest.param(
+            dict(**GIVEN, catalogs=[a_catalog(cut_off=CUT_OFF)]),
+            DeleteResources("billing", "invoice", (), issued_at=CUT_OFF),
+            Rejected("The caller's token was issued before the app's last cut-off: fetch a new token."),
+            id="an empty list with a token from before the cut-off",
+        ),
+        pytest.param(
             dict(**GIVEN, relations=FakeRelations(down=True)),
             BOTH,
             PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
@@ -84,16 +96,16 @@ def test_a_call_with_lists_does_what_the_single_deletions_do(ids):
 
 
 @pytest.mark.parametrize(
-    "records, relations, raised",
+    "records, relations",
     [
-        pytest.param(FakeRecords, FakeRelations(GRANTS, down=True), nullcontext(), id="the permission store"),
-        pytest.param(RecordsThatFailToRemove, FakeRelations(GRANTS), pytest.raises(RuntimeError), id="the database, after the store acted"),
+        pytest.param(FakeRecords, FakeRelations(GRANTS, down=True), id="the permission store"),
+        pytest.param(RecordsThatFailToRemove, FakeRelations(GRANTS), id="the database, after the store acted"),
     ],
 )
-def test_a_failure_leaves_every_item_registered_and_every_grant_on_record_so_the_call_can_be_sent_again(records, relations, raised):
+def test_a_failure_leaves_every_item_registered_and_every_grant_on_record_so_the_call_can_be_sent_again(records, relations):
     records = records([ONE, TWO, THREE], GRANTS)
-    with raised:
-        controller(records=records, relations=relations).delete_resources(BOTH)
+    stopped = controller(records=records, relations=relations).delete_resources(BOTH)
+    assert stopped == PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ())
     assert records.resources == {("billing", item) for item in (ONE, TWO, THREE)}
     assert records.grants == {("billing", grant) for grant in GRANTS}
     healthy = FakeRecords([ONE, TWO, THREE], GRANTS)
@@ -149,3 +161,10 @@ def test_another_apps_items_are_untouched():
     access = controller(records=records, catalogs=[a_catalog(), a_catalog("reports")])
     assert access.delete_resources(DeleteResources("reports", "invoice", ("1",))) == Done()
     assert (records.resources, records.grants) == ({("billing", ONE)}, {("billing", a_grant(ONE))})
+
+
+def test_an_empty_list_changes_nothing_and_takes_no_lock():
+    world = World(**GIVEN, locks=FakeLocks(busy=True))
+    before = world.state()
+    assert world.access.delete_resources(DeleteResources("billing", "invoice", ())) == Done()
+    assert (world.state(), world.locks.taken) == (before, [])

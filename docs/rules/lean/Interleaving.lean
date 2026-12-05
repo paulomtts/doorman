@@ -15,6 +15,9 @@
     app/modules/apps/application/services/registration_service.py · update, _apply (as "a change")
     app/modules/access/application/logic/catalogs.py · open_to (as "a change")
     app/modules/access/application/services/{grants,membership}_service.py · every method under `locks.hold` (as "a change")
+    …/grants_service.py · register_each (_turn), grant_each;  …/membership_service.py · invite_each, remove_each: a call
+      with lists takes the lock once for each entry, on the one token it was admitted on (the step `cNext`), and reads
+      the flag and the cut-off again under every hold (P-06). What each entry writes is in Lists.lean.
     app/modules/logs/application/services/intake_service.py · push;  app/modules/logs/domain/sender.py · require_current
     app/platform/sql/locks.py · DbLocks.hold (mutual exclusion only; waiting, the queue of 10 and the 30 s timeout
       appear as the step `abort`, which a thread may take at any point)
@@ -200,8 +203,10 @@ structure Cfg where
   enableCut : Bool
   /-- A renewal sets the cut-off again once Keycloak has answered. -/
   finalCut : Bool
+  /-- A call with lists re-reads the flag and the cut-off under every hold of the lock, not only the first. -/
+  listRecheck : Bool
 
-def Cfg.real : Cfg := ⟨true, true, true, true, true, true, true⟩
+def Cfg.real : Cfg := ⟨true, true, true, true, true, true, true, true⟩
 
 def setCut (c : Cfg) (cur : Option Nat) (t : Nat) : Option Nat := if c.cutMono then raise cur t else some t
 
@@ -231,7 +236,7 @@ inductive TAct where
   | eCasOk (b a : Nat) (wd : Bool) (tk : Nat) | eCasFail (b a : Nat) (wd : Bool) (tk : Nat) | eOff (eff : Bool)
   | rStart | rCut1 (t0 at' : Nat) | rLock | rKc (eff : Bool) | rCut2 (tk at' : Nat)
   | cStart (iat ver : Nat) | cLock (iat : Nat) | cCheckOk (iat : Nat) | cCheckNo (iat : Nat)
-  | cWrite (iat : Nat) | cDone (iat : Nat)
+  | cWrite (iat : Nat) | cDone (iat : Nat) | cNext (iat : Nat) | cLockSkip (iat : Nat)
   | pStart (iat ver : Nat) | pCheckOk (iat : Nat) | pCheckNo (iat : Nat) | pSend (iat v : Nat)
 
 /-- A step: a second passes, Keycloak issues a token, or request `t` takes its next step. -/
@@ -315,6 +320,13 @@ def next (c : Cfg) (s : State) : Act → Option State
   | .th t (.cWrite iat) => guard (s.procs t = .cWrite iat) { s with writes := s.writes + 1 }
   | .th t (.cDone iat) => guard (s.procs t = .cWrite iat)
       (relIf (c.lock = true) { s with procs := upd s.procs t .idle })
+  -- A call with lists (`register_each`, `grant_each`, `invite_each`, `remove_each`): one entry's writes are made, the
+  -- lock is released, and the same request, on the same token, asks for the lock again for its next entry.
+  | .th t (.cNext iat) => guard (s.procs t = .cWrite iat)
+      (relIf (c.lock = true) { s with procs := upd s.procs t (.cLock iat) })
+  -- Only with the safeguard off: a later entry takes the lock and writes without reading the flag and the cut-off again.
+  | .th t (.cLockSkip iat) => guard (s.procs t = .cLock iat ∧ c.listRecheck = false ∧ (c.lock = true → s.lock = none))
+      { s with lock := if c.lock then some t else s.lock, procs := upd s.procs t (.cWrite iat) }
   -- A LOG PUSH. The gate, as for a change.
   | .th t (.pStart iat ver) => guard (s.procs t = .idle ∧ (iat, ver) ∈ s.tokens ∧ current s iat) { s with procs := upd s.procs t (.pCheck iat) }
   -- `senders.get(app)` and `sender.require_current(issued_at)`, after the body was read. No lock.
@@ -1311,6 +1323,26 @@ theorem mutant_no_recheck_disable : ∃ s, Reach { Cfg.real with recheck := fals
     (s.writes == 1 && s.retDisable == some 1 && s.lastEnable == none && s.db.disabled) = true :=
   witness _ ([issue, th 1 (cStart 0 0)] ++ disableRun.tail ++ [th 1 (cLock 0), th 1 (cCheckOk 0), th 1 (cWrite 0)]) _ (by decide)
 
+/-- **P-06**: a call with lists writes its first entry; a renewal runs to its end between two entries; under its
+next hold the call reads the cut-off again and is refused. The first entry's write stays. -/
+theorem reach_list_stopped_by_renewal : ∃ s, Reach .real s ∧
+    (s.writes == 1 && s.retCut == some 0 && decide (s.procs 1 = .idle) && s.lock.isNone) = true :=
+  witness .real ([issue, th 1 (cStart 0 0), th 1 (cLock 0), th 1 (cCheckOk 0), th 1 (cWrite 0), th 1 (cNext 0)] ++
+    renewRun ++ [th 1 (cLock 0), th 1 (cCheckNo 0)]) _ (by decide)
+
+/-- The same for a disable between two entries. -/
+theorem reach_list_stopped_by_disable : ∃ s, Reach .real s ∧
+    (s.writes == 1 && s.retDisable == some 1 && decide (s.procs 1 = .idle) && s.lock.isNone) = true :=
+  witness .real ([issue, th 1 (cStart 0 0), th 1 (cLock 0), th 1 (cCheckOk 0), th 1 (cWrite 0), th 1 (cNext 0)] ++
+    disableRun.tail ++ [th 1 (cLock 0), th 1 (cCheckNo 0)]) _ (by decide)
+
+/-- A list whose later entries did not read the app again (only the first hold tests): the second entry writes after
+a renewal has returned, on a token issued at the cut-off's second. INV-10 fails for lists (P-06). -/
+theorem mutant_list_checks_once : ∃ s, Reach { Cfg.real with listRecheck := false } s ∧
+    (s.writes == 2 && s.retCut == some 0 && decide (s.procs 1 = .cWrite 0)) = true :=
+  witness _ ([issue, th 1 (cStart 0 0), th 1 (cLock 0), th 1 (cCheckOk 0), th 1 (cWrite 0), th 1 (cNext 0)] ++
+    renewRun ++ [th 1 (cLockSkip 0), th 1 (cWrite 0)]) _ (by decide)
+
 /-- Without the lock for changes: a change tests, a whole renewal runs, and the change then writes. INV-10 fails. -/
 theorem mutant_no_lock : ∃ s, Reach { Cfg.real with lock := false } s ∧
     (s.writes == 1 && s.retCut == some 0 && decide (s.procs 1 = .cWrite 0)) = true :=
@@ -1373,6 +1405,9 @@ theorem mutant_no_final_cut_off : ∃ s, Reach { Cfg.real with finalCut := false
 #print axioms rs2_renewal_without_lock_admits_token
 #print axioms rs3_old_secret_still_works
 #print axioms late_cut_off_write_admits_new_second
+#print axioms reach_list_stopped_by_renewal
+#print axioms reach_list_stopped_by_disable
+#print axioms mutant_list_checks_once
 #print axioms mutant_no_count
 #print axioms mutant_no_recheck
 #print axioms mutant_no_lock

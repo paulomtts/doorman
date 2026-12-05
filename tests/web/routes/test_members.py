@@ -118,7 +118,7 @@ BO = "00000000-0000-0000-0000-00000000000b"
         pytest.param(
             f"/users/{USER}/roles/remove",
             {"roles": ["editor"]},
-            "remove_roles",
+            "remove_roles_each",
             RemoveRoles("billing", UserId(USER), ("editor",)),
             1,
             id="removing roles",

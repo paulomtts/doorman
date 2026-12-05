@@ -223,14 +223,14 @@ inductive TAct where
   | claim (t : Tok) (n : Name) (row : TokRow)   -- the definition is valid and the token is claimed
   | getFree (t : Tok) (n : Name)                -- no app of that name
   | getTaken (t : Tok) (n : Name)               -- RG-3
-  | getFail (t : Tok) (n : Name)                -- Postgres fails
+  | getFail (t : Tok) (n : Name)                -- Postgres fails, or the name or title is refused (RG-10; Names.lean)
   | kcCreate (t : Tok) (n : Name)               -- the client is made
   | kcConflict (t : Tok) (n : Name)             -- RG-4
   | kcFail (t : Tok) (n : Name)                 -- RG-5: nothing made, or made and removed again
   | kcLost (t : Tok) (n : Name)                 -- A7: the client is made, and doorman is told it failed
   | fgaFail (t : Tok) (n : Name)                -- RG-6
   | save (t : Tok) (n : Name)                   -- RG-9
-  | saveFail (t : Tok) (n : Name)               -- RG-7
+  | saveFail (t : Tok) (n : Name)               -- RG-7; or the shared lock is not had, or RG-10 under it (Names.lean)
   | undoOk (t : Tok) (n : Name)                 -- the client is deleted
   | undoFail (t : Tok) (n : Name)               -- RG-8
   | release (t : Tok) (n : Name)
@@ -243,7 +243,10 @@ inductive Act where
   | th (x : Thread) (a : TAct)
 
 def next (c : Cfg) (s : State) : Act → Option State
-  | .issue t n => guard (s.tokens t = none ∧ c.reserved n = false) { s with tokens := upd s.tokens t (some ⟨n, false, false, none⟩) }
+  -- `issue_token`: none for a reserved name, nor for a name doorman already has an app for (IT-4). That no app holds
+  -- the name as its title (IT-6) is in Names.lean.
+  | .issue t n => guard (s.tokens t = none ∧ c.reserved n = false ∧ s.apps n = none)
+      { s with tokens := upd s.tokens t (some ⟨n, false, false, none⟩) }
   | .expire t => some { s with tokens := upd s.tokens t ((s.tokens t).map (fun r => { r with expired := true })) }
   | .th x a =>
     match a with
@@ -468,7 +471,13 @@ theorem inv28 {res : Name → Bool} {s : State} (h : Reach (.real res) s) (n : N
 theorem inv28_issue {res : Name → Bool} {s s' : State} {t : Tok} {n : Name} (h : next (.real res) s (.issue t n) = some s') :
     res n = false := by
   simp only [next, guard_eq_some] at h
-  exact h.1.2
+  exact h.1.2.1
+
+/-- **INV-05**, tokens: none is issued for a name doorman already has an app for. A name taken later is still found
+taken at registration (`name_taken_happens`). -/
+theorem inv05_issue {c : Cfg} {s s' : State} {t : Tok} {n : Name} (h : next c s (.issue t n) = some s') : s.apps n = none := by
+  simp only [next, guard_eq_some] at h
+  exact h.1.2.2
 
 /-! ## 3. One registration that fails, taken alone -/
 
@@ -587,9 +596,11 @@ theorem name_held_by_keycloak_happens : ∃ s, Reach (.real res0) s ∧ (s.kc 3 
   witness _ [issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcLost 1 3), th 0 (release 1 3),
     th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcConflict 1 3), th 0 (release 1 3)] _ (by decide)
 
-/-- and RG-3, with a second token for a name already registered (IT-4). -/
-theorem name_taken_happens : ∃ s, Reach (.real res0) s ∧ (s.apps 3 == some 1 && usedOf s 2 == some false) = true :=
-  witness _ (issue 1 3 :: registerRun 0 1 ++ [issue 2 3, th 4 (claim 2 3 row3), th 4 (getTaken 2 3), th 4 (release 2 3)]) _ (by decide)
+/-- and RG-3, with a second token issued before the name was taken; once it is taken, no further token is issued for
+it (IT-4). -/
+theorem name_taken_happens : ∃ s, Reach (.real res0) s ∧
+    (s.apps 3 == some 1 && usedOf s 2 == some false && (next (.real res0) s (issue 5 3)).isNone) = true :=
+  witness _ (issue 1 3 :: issue 2 3 :: registerRun 0 1 ++ [th 4 (claim 2 3 row3), th 4 (getTaken 2 3), th 4 (release 2 3)]) _ (by decide)
 
 /-- INV-05's and INV-28's case: two tokens for one name, used at once. Keycloak lets one through; the other ends
 unused, and the app row is written once. -/
@@ -670,6 +681,8 @@ theorem mutant_kc_not_unique : ∃ s, Reach { Cfg.real res0 with kcUnique := fal
 #print axioms inv05
 #print axioms inv05_claim
 #print axioms inv05_other_name
+#print axioms inv05_issue
+#print axioms name_taken_happens
 #print axioms inv06
 #print axioms inv28
 #print axioms reach_registered

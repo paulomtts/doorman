@@ -76,6 +76,8 @@ class Sessions:
     ):
         self._connection, self._keys, self._client_id = connection, keys, client_id
         self._credentials, self._home_url, self._store = credentials, home_url, store
+        if not callable(getattr(store, "replace", None)):
+            raise TypeError(f"The store {type(store).__name__} has no replace: a Store needs get, set, delete and replace.")
         self._listed = tuple(redirect_uris)
         if redirect_uri is not None and self._listed and redirect_uri not in self._listed:
             raise ValueError(f"The redirect address {redirect_uri!r} is not one of the definition's redirect_uris.")
@@ -170,7 +172,9 @@ class Sessions:
     async def end(self, headers: Headers) -> Redirect:
         """Signs the person out: forgets the session, ends Keycloak's, and returns Keycloak's sign-out address to send
         the browser to, with the `Set-Cookie` value that clears the cookie. Keycloak then sends the browser to the
-        definition's `home_url`, when it has one. Never fails for want of a session."""
+        definition's `home_url`, when it has one. Never fails for want of a session or of Keycloak: when this process
+        has not yet learned Keycloak's issuer and cannot reach it, the address is `home_url`, else the root of the
+        app's own origin, else `/`, since Keycloak's sign-out page cannot be named."""
         query = {"client_id": self._client_id}
         if self._home_url:
             query["post_logout_redirect_uri"] = self._home_url
@@ -184,7 +188,11 @@ class Sessions:
                 await self._store.delete(key)
             if record is not None:
                 await self._end_at_keycloak(record["refresh_token"])
-        url = f"{await self._keys.issuer()}/protocol/openid-connect/logout?{urlencode(query)}"
+        try:
+            url = f"{await self._keys.issuer()}/protocol/openid-connect/logout?{urlencode(query)}"
+        except DoormanError as error:
+            logger.warning("Keycloak's sign-out address is not known: %s", error.detail)
+            url = self._home_url or (f"{self._origin}/" if self._origin else "/")
         return Redirect(url, f"{self._name}=; Max-Age=0; {self._attributes}")
 
     def _require_redirect(self) -> str:
@@ -218,8 +226,9 @@ class Sessions:
         """One renewal of a session at a time: a request that waited finds the tokens another just renewed. Sessions
         wait only for themselves, so one slow answer from Keycloak holds up no other person. `end` takes the same lock.
 
-        The store is read again once Keycloak answers, for another process sharing it: renewed tokens are not written
-        back for a session that ended meanwhile, and a refusal leaves alone tokens another process has just renewed."""
+        Once Keycloak answers, renewed tokens are written back with the store's `replace`, which keeps them only if the
+        session is still there, so a session another process sharing the store ended meanwhile stays ended; and a
+        refusal reads the store again and leaves alone tokens another process has just renewed."""
         async with self._one_at_a_time(key):
             record = await self._record(key)
             if record["expires_at"] - RENEW_EARLY > time.time():
@@ -233,10 +242,11 @@ class Sessions:
                     return now
                 await self._store.delete(key)
                 raise
-            if await self._kept(key) is None:
-                raise Unauthenticated("The session has ended: sign in again.")
             tokens.setdefault("refresh_token", record["refresh_token"])
-            return await self._keep(key, tokens)
+            renewed = await self._keep(key, tokens, only_if_kept=True)
+            if renewed is None:
+                raise Unauthenticated("The session has ended: sign in again.")
+            return renewed
 
     @asynccontextmanager
     async def _one_at_a_time(self, key: str) -> AsyncIterator[None]:
@@ -277,15 +287,19 @@ class Sessions:
             raise DoormanError(response.status_code, "Keycloak did not answer with tokens.")
         return tokens
 
-    async def _keep(self, key: str, tokens: dict) -> dict:
-        """Kept for as long as Keycloak's session may still be renewed, or the access token lasts when it does not say."""
+    async def _keep(self, key: str, tokens: dict, only_if_kept: bool = False) -> dict | None:
+        """Kept for as long as Keycloak's session may still be renewed, or the access token lasts when it does not say.
+        With `only_if_kept`, kept with the store's `replace`, only if the session is still there: else `None`."""
         lasts = _seconds(tokens.get("expires_in"), 60)
         record = {
             "access_token": tokens["access_token"],
             "refresh_token": tokens.get("refresh_token") or "",
             "expires_at": time.time() + lasts,
         }
-        await self._store.set(key, json.dumps(record), _seconds(tokens.get("refresh_expires_in"), lasts))
+        seconds = _seconds(tokens.get("refresh_expires_in"), lasts)
+        if only_if_kept:
+            return record if await self._store.replace(key, json.dumps(record), seconds) else None
+        await self._store.set(key, json.dumps(record), seconds)
         return record
 
     async def _end_at_keycloak(self, refresh_token: str) -> None:

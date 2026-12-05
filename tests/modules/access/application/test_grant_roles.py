@@ -6,7 +6,7 @@ from app.modules.access.contract import Done, GrantRole, GrantRoles, PartlyDone,
 from app.modules.access.domain.errors import PART_WAY
 from tests.fakes.access import FakeDirectory, FakeRecords, FakeRelations
 from tests.fakes.locks import FakeLocks
-from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller
+from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller, outcome
 from tests.modules.access.builders import ANA, BO, INVOICE, a_catalog, a_grant, a_person
 
 GIVEN = dict(people=[a_person(), a_person(BO)], resources=[INVOICE])
@@ -176,3 +176,22 @@ def test_another_apps_grants_are_untouched():
     assert access.grant_roles(GrantRoles("reports", INVOICE, (ANA,), ("viewer",))) == Done()
     assert {grant for app, grant in records.grants if app == "billing"} == set()
     assert {grant for app, grant in records.grants if app == "reports"} == {a_grant(user=BO), a_grant(role="viewer")}
+
+
+@pytest.mark.parametrize(
+    "records, then",
+    [
+        pytest.param(
+            FailsAfter(FakeRecords([INVOICE]), "add_grant", 1, RuntimeError),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="the database at the first person's second role",
+        ),
+        pytest.param(
+            FailsAfter(FakeRecords([INVOICE]), "has_resource", 1, RuntimeError),
+            RuntimeError,
+            id="the database reading the item again for the first person, before any write",
+        ),
+    ],
+)
+def test_a_failure_in_the_first_person_says_some_changes_may_have_been_made_once_a_write_was_begun(records, then):
+    assert outcome(lambda: controller(people=GIVEN["people"], records=records).grant_roles(BOTH)) == then

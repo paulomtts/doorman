@@ -16,7 +16,7 @@ from app.modules.access.contract import (
 from app.modules.access.domain.errors import PART_WAY
 from tests.fakes.access import FakeDirectory, FakeRecords, FakeRelations
 from tests.fakes.locks import FakeLocks
-from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller
+from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller, outcome
 from tests.modules.access.builders import ANA, BO, a_catalog, a_grant, a_person
 
 ONE, TWO = Resource("invoice", "1"), Resource("invoice", "2")
@@ -196,3 +196,28 @@ def test_another_apps_items_are_untouched():
     access = controller(records=records, catalogs=[a_catalog(), a_catalog("reports")])
     access.register_resources(RegisterResources("reports", "invoice", ("1",)))
     assert records.resources == {("reports", ONE)}
+
+
+@pytest.mark.parametrize(
+    "records, then",
+    [
+        pytest.param(
+            FailsAfter(FakeRecords(), "add_grant", 0, RuntimeError),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="the database at the first item's grant, after the item was stored",
+        ),
+        pytest.param(
+            FailsAfter(FakeRecords(), "grants_on", 2, RuntimeError),
+            RuntimeError,
+            id="the database reading the first item again, before any write",
+        ),
+    ],
+)
+def test_a_failure_in_the_first_item_says_some_changes_may_have_been_made_once_a_write_was_begun(records, then):
+    assert outcome(lambda: controller(people=[a_person()], records=records).register_resources(OWNED)) == then
+
+
+def test_an_unexpected_error_that_stops_a_call_part_way_is_still_logged_with_its_cause(caplog):
+    records = FailsAfter(FakeRecords(), "add_grant", 0, RuntimeError)
+    controller(people=[a_person()], records=records).register_resources(OWNED)
+    assert [record.exc_info[0] for record in caplog.records if record.exc_info] == [RuntimeError]

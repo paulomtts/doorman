@@ -105,7 +105,7 @@ def remove_roles(
     person from the app."""
     roles = tuple(dict.fromkeys(body.roles))
     per_change(request, apps, caller.app, len(roles))
-    return done(access.remove_roles(RemoveRoles(caller.app, UserId(str(user_id)), roles, caller.issued_at)))
+    return done(access.remove_roles_each(RemoveRoles(caller.app, UserId(str(user_id)), roles, caller.issued_at)))
 
 
 @router.post("/members/remove", status_code=204)

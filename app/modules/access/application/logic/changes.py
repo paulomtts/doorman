@@ -13,12 +13,17 @@ def bounded(changes: int) -> None:
 
 
 @contextmanager
-def part_way(done: list[str]) -> Iterator[None]:
+def part_way(done: list[str] | None, writing: bool = False) -> Iterator[None]:
     """Wraps the changing part of a call with lists, after every check has passed. A failure there becomes
     `Interrupted`, which says that some changes may have been made, whenever that can be so: a dependency that failed
-    may have acted first, and once an entry is in `done` its change was made. A refusal before any change, such as the
-    app being disabled while the call waited, stays as it is: nothing was changed. So does any other error before an
-    entry is done, which the caller reports as it always does."""
+    may have acted first, once an entry is in `done` its change was made, and with `writing` the wrapped steps begin
+    with a write, so whatever fails in them may come after one. A refusal before any change, such as the app being
+    disabled while the call waited, stays as it is: nothing was changed. So does any other error before any write,
+    which the caller reports as it always does. With no list (`None`) the steps belong to a call without lists, and
+    every error is left as it is."""
+    if done is None:
+        yield
+        return
     try:
         yield
     except Interrupted:
@@ -26,10 +31,10 @@ def part_way(done: list[str]) -> Iterator[None]:
     except Unavailable as error:
         raise Interrupted(error, tuple(done)) from error
     except DomainError as error:
-        if done:
+        if done or writing:
             raise Interrupted(error, tuple(done)) from error
         raise
     except Exception as error:
-        if done:
+        if done or writing:
             raise Interrupted(Unavailable(), tuple(done)) from error
         raise

@@ -63,10 +63,11 @@ class WritesLocked:
 
 
 class FailsAfter:
-    """A fake whose call `name` succeeds `times` times, then fails as a dependency that is down."""
+    """A fake whose call `name` succeeds `times` times, then fails as a dependency that is down, or with `error`: a
+    `RuntimeError` stands for Postgres failing, or any error doorman does not expect."""
 
-    def __init__(self, inner, name, times):
-        self._inner, self._name, self._left = inner, name, times
+    def __init__(self, inner, name, times, error=Unavailable):
+        self._inner, self._name, self._left, self._error = inner, name, times, error
 
     def __getattr__(self, name):
         method = getattr(self._inner, name)
@@ -75,7 +76,7 @@ class FailsAfter:
 
         def call(*args, **kwargs):
             if self._left == 0:
-                raise Unavailable()
+                raise self._error()
             self._left -= 1
             return method(*args, **kwargs)
 
@@ -94,3 +95,12 @@ class ChangesOnTake(FakeLocks):
         if len(self.taken) + 1 == self._take:
             self._change(self._catalog)
         return super().hold(key)
+
+
+def outcome(call):
+    """What a call answers: its result, or `RuntimeError` when that error leaves the controller, as Postgres failing
+    does, and the route answers 500."""
+    try:
+        return call()
+    except RuntimeError:
+        return RuntimeError

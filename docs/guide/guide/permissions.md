@@ -75,5 +75,6 @@ await doorman.members.remove([ana, bo])
 - doorman checks every entry first: one it would refuse refuses the whole call, and nothing changes.
 - At most 100 changes a call; each counts against the [limits](../reference/python-client.md#limits) as a single
   call would.
-- If Keycloak, OpenFGA or the mail fails part-way, the `DoormanError` says "stopped part-way": some changes may have
-  been made, and sending the same call again is safe.
+- An empty list changes nothing.
+- If Keycloak, OpenFGA, the mail or doorman's own database fails part-way, the `DoormanError` says "stopped
+  part-way": some changes may have been made, and sending the same call again is safe.

@@ -467,6 +467,33 @@ async def test_end_works_when_keycloak_cannot_be_reached(doorman, keycloak, serv
     assert "sign-out" in caplog.text
 
 
+WELL_KNOWN = "/realms/doorman/.well-known/openid-configuration"
+HOME = Definition("billing", [CALLBACK], DEFINITION.resources, DEFINITION.roles, "https://billing.example.com/home")
+
+
+def unreachable(request):
+    raise httpx.ConnectError("down")
+
+
+@pytest.mark.parametrize(
+    "definition, address",
+    [
+        pytest.param(HOME, "https://billing.example.com/home", id="to the home address"),
+        pytest.param(DEFINITION, f"{ORIGIN}/", id="to the app's own origin without one"),
+    ],
+)
+async def test_end_works_when_the_issuer_is_not_yet_known_and_keycloak_cannot_be_reached(
+    server, store, keycloak, no_wait, caplog, definition, address
+):
+    cookie = await signed_in(make(server, store, definition), keycloak)
+    restarted = make(server, store, definition)
+    server.on("GET", WELL_KNOWN, unreachable)
+    server.on("POST", LOGOUT, unreachable)
+    end = await restarted.sessions.end({"cookie": cookie})
+    assert (end.url, end.cookie.startswith(f"{NAME}=;"), store.size) == (address, True, 0)
+    assert "sign-out" in caplog.text
+
+
 async def test_the_store_given_is_used_and_holds_no_session_id_as_its_key(server, keycloak, no_wait):
     kept: dict[str, tuple[str, int]] = {}
 
@@ -479,6 +506,12 @@ async def test_the_store_given_is_used_and_holds_no_session_id_as_its_key(server
 
         async def delete(self, key):
             kept.pop(key, None)
+
+        async def replace(self, key, value, seconds):
+            if key not in kept:
+                return False
+            kept[key] = (value, seconds)
+            return True
 
     doorman = make(server, Shared())
     cookie = await signed_in(doorman, keycloak)
@@ -708,3 +741,62 @@ async def test_the_memory_store_drops_what_expired_before_anything_still_good(la
     later[0] = 11
     await store.set("c", "3", 100)
     assert (await store.get("a"), await store.get("c"), store.size) == ("1", "3", 2)
+
+
+class Shared(MemoryStore):
+    """One store shared by two processes of the app. `meanwhile`, when set, runs once, just before the next write: what
+    another process does between a renewal's last read and its write."""
+
+    meanwhile = None
+
+    async def _first(self):
+        step, self.meanwhile = self.meanwhile, None
+        if step is not None:
+            await step()
+
+    async def set(self, key, value, seconds):
+        await self._first()
+        await super().set(key, value, seconds)
+
+    async def replace(self, key, value, seconds):
+        await self._first()
+        return await super().replace(key, value, seconds)
+
+
+async def test_a_session_another_process_ends_during_a_renewal_is_not_written_back(server, keycloak, no_wait, later):
+    store = Shared()
+    renewing, ending = make(server, store), make(server, store)
+    cookie = await signed_in(renewing, keycloak)
+    store.meanwhile = lambda: ending.sessions.end({"cookie": cookie})
+    later[0] = 400
+    with pytest.raises(Unauthenticated):
+        await renewing.sessions.user("GET", {"cookie": cookie})
+    assert (store.meanwhile, store.size) == (None, 0)
+    with pytest.raises(Unauthenticated):
+        await renewing.sessions.user("GET", {"cookie": cookie})
+
+
+async def test_the_memory_store_replaces_only_a_value_it_still_holds(later):
+    store = MemoryStore(most=2)
+    await store.set("a", "1", 10)
+    await store.set("b", "2", 100)
+    assert (await store.replace("a", "one", 200), await store.replace("c", "3", 100)) == (True, False)
+    later[0] = 50
+    assert (await store.get("a"), await store.get("c"), store.size) == ("one", None, 2)
+    later[0] = 101
+    assert (await store.replace("b", "two", 100), await store.get("b"), store.size) == (False, None, 1)
+
+
+def test_a_store_without_replace_is_refused_when_the_client_is_made(server, no_wait):
+    class Old:
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, seconds):
+            pass
+
+        async def delete(self, key):
+            pass
+
+    with pytest.raises(TypeError, match="replace"):
+        make(server, Old())

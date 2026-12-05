@@ -15,5 +15,6 @@ wheels/
 # MkDocs output
 /site/
 
-# xarch cache
-.xarch/
+# xarch cache and review output (accepted.json is committed)
+.xarch/cache/
+.xarch/review.json

@@ -1,6 +1,7 @@
+import logging
 from collections.abc import Callable
 
-from app.kernel.errors import Unavailable
+from app.kernel.errors import DomainError, Unavailable
 from app.modules.access.application.services.grants_service import GrantsService
 from app.modules.access.application.services.membership_service import MembershipService
 from app.modules.access.contract import (
@@ -48,6 +49,7 @@ from app.modules.access.contract import (
     RemoveMembers,
     RemoveMembersResult,
     RemoveRoles,
+    RemoveRolesEachResult,
     RemoveRolesResult,
     RevokeResult,
     RevokeRole,
@@ -57,6 +59,8 @@ from app.modules.access.contract import (
 )
 from app.modules.access.domain.errors import Interrupted, ItemTaken, Rejection, TooManyInvitations
 from app.modules.access.domain.page import Page
+
+logger = logging.getLogger(__name__)
 
 
 class AccessController:
@@ -127,6 +131,19 @@ class AccessController:
     def remove_roles(self, command: RemoveRoles) -> RemoveRolesResult:
         try:
             self._membership.remove_roles(command.app, command.user, command.roles, command.issued_at)
+        except Rejection as error:
+            return Rejected(error.reason)
+        except Unavailable:
+            return Unreachable()
+        return Done()
+
+    def remove_roles_each(self, command: RemoveRoles) -> RemoveRolesEachResult:
+        """The list form: with `member` among the roles, a failure once the person's grants began to go says that some
+        changes may have been made."""
+        try:
+            self._membership.remove_roles(command.app, command.user, command.roles, command.issued_at, [])
+        except Interrupted as stopped:
+            return _partly(stopped)
         except Rejection as error:
             return Rejected(error.reason)
         except Unavailable:
@@ -230,4 +247,9 @@ def _each(change: Callable[[], None]) -> Done | Rejected | Unreachable | PartlyD
 
 
 def _partly(stopped: Interrupted) -> PartlyDone:
+    """An error doorman did not expect, such as Postgres failing, is answered as a dependency's failure; it is logged
+    with its traceback, as the server logs one that answers 500."""
+    cause = stopped.__cause__
+    if cause is not None and not isinstance(cause, DomainError):
+        logger.error("A call with lists stopped part-way on an unexpected error.", exc_info=cause)
     return PartlyDone(stopped.reason, isinstance(stopped.cause, Unavailable), stopped.done)

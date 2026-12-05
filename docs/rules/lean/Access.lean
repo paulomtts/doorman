@@ -7,22 +7,34 @@
   app has at most one change in progress: `pc` says how far it is. Every external call is one step. A change may stop
   after any step (`abort`): a call that failed without effect, a call that took effect but whose answer was lost
   (take the step, then `abort`), or the process dying. Changes of different apps interleave freely.
+  Reading (the check, several permissions in one check, the list of allowed items) takes no lock and is a function
+  of the state it reads.
 
   Code modelled (file · function):
-    app/modules/access/application/services/grants_service.py · register, delete_resource, grant, revoke, allows, _registered
-    app/modules/access/application/services/membership_service.py · invite, add_roles, remove_roles, _drop_grants, _send_setup
-    app/modules/access/domain/catalog.py · require_type, require_roles, require_item_role, declared, action_of, is_granted_by_some_role
+    app/modules/access/application/services/grants_service.py · register, delete_resource, grant, revoke, allows,
+      allows_each, allowed, _registered, _member, _write
+    app/modules/access/application/services/membership_service.py · _invite (the steps of `invite`), add_roles,
+      remove_roles, _drop_grants, _send_setup, _person
+    app/modules/access/domain/catalog.py · require_type, require_roles, require_item_role, declared, action_of,
+      is_granted_by_some_role, roles_granting
     app/modules/access/domain/person.py · may_act, awaits_setup, require_member
+    app/modules/access/domain/page.py · wanted, cut
     app/modules/access/application/logic/catalogs.py · known
-    app/modules/access/adapters/openfga_relations.py · write, delete, allows
+    app/modules/access/adapters/openfga_relations.py · write, delete, allows, allowed_actions, allowed_among
+    app/modules/access/adapters/db_records.py · items, granted_items (what they select; `sortIds` is their ORDER BY)
     app/modules/apps/adapters/openfga_permission_model.py · _item, _via (what a check evaluates)
     app/modules/access/adapters/keycloak_directory.py · person, add_roles, remove_roles, create, send_setup
-    app/modules/apps/application/services/registration_service.py · _apply (the update's test and its writes)
+    app/modules/apps/application/services/registration_service.py · _apply (the update's test, its writes, and the
+      give-back of the old definition to Keycloak when the save fails or is refused)
     app/modules/apps/application/logic/removals.py · removed_roles, still_in_use
     app/kernel/logic/roles.py · MEMBER, permits_on
     app/modules/apps/adapters/keycloak_identity.py · update, held_roles
 
-  Not here: the cut-off and the token (Interleaving.lean), limits, address and definition syntax, HTTP.
+  Not here: the cut-off and the token (Interleaving.lean); the calls with lists that change things (Lists.lean); the
+  shared lock on names and titles and the title comparison of an update (it refuses before anything is written, or
+  under the shared lock, which is the step `updSaveFail`); limits, the invitation caps, address and definition syntax,
+  HTTP. `add_roles` and `remove_roles` with no role at all change nothing and are not a step. Roles and permissions
+  given twice are done once in the code; here a list with a repeat has the same effect as without.
   Core Lean 4 only. No `sorry`, no axioms beyond Lean's own.
 -/
 
@@ -112,6 +124,8 @@ inductive Pc where
   | updFga (d' : Def)
   | updKc (d' : Def)
   | updSave (d' : Def)
+  /-- The save failed or was refused: Keycloak is being given back the old definition. -/
+  | updBack (d' : Def)
   deriving DecidableEq
 
 /-- One app. -/
@@ -193,6 +207,7 @@ inductive TAct where
   | invMailFail (u : User) (R : List Role) (added : List Role) (fresh : Bool)
   | invBack (u : User) (R : List Role) (added : List Role) (fresh : Bool)
   | updStart (d d' : Def) | updFga (d' : Def) | updKcDrop (d' : Def) (r : Role) | updKcDone (d' : Def) | updSave (d' : Def)
+  | updSaveFail (d' : Def) | updBackDrop (d' : Def) (r : Role) | updBackDone (d' : Def)
 
 /-- One step of one app, on the shared accounts and the app's own state. -/
 def nextA (c : Cfg) (ac : Accts) (st : AppSt) : TAct → Option (Accts × AppSt)
@@ -279,6 +294,14 @@ def nextA (c : Cfg) (ac : Accts) (st : AppSt) : TAct → Option (Accts × AppSt)
   | .updKcDone d' => guard (st.pc = .updKc d' ∧ st.roles.all (fun p => p.2 == member || hasRole d' p.2) = true)
       (ac, { st with pc := .updSave d' })
   | .updSave d' => guard (st.pc = .updSave d') (ac, { st with defn := some d', pc := .idle })
+  -- The save fails or is refused (the title was taken meanwhile; the shared lock or Postgres failed): nothing is
+  -- saved, and `identity.update(client, before)` gives Keycloak back the old definition. That deletes the client roles
+  -- only the new definition declared, one by one, and with them their mappings (the old ones are made again first).
+  | .updSaveFail d' => guard (st.pc = .updSave d') (ac, { st with pc := .updBack d' })
+  | .updBackDrop d' r => guard (st.pc = .updBack d' ∧ r ≠ member ∧ hasRole d' r = true ∧
+        st.defn.map (fun d => hasRole d r) = some false)
+      (ac, { st with roles := st.roles.filter (fun p => p.2 != r) })
+  | .updBackDone d' => guard (st.pc = .updBack d') (ac, { st with pc := .idle })
 
 /-- One step: app `A` takes its next step. The app is a parameter of the step, never of what the step reads. -/
 def next (c : Cfg) (s : State) (A : App) (a : TAct) : Option State :=
@@ -547,6 +570,7 @@ theorem appInv_step {ac ac' : Accts} {st st' : AppSt} {a : TAct} (I : AppInv ac 
     case rmAll u0 hg => intro u r hmem; exact J2 u r (List.mem_filter.mp hmem).1
     case invBack u0 R added fresh hg => intro u r hmem; exact J2 u r (List.mem_filter.mp hmem).1
     case updKcDrop d' r0 hg => intro u r hmem; exact J2 u r (List.mem_filter.mp hmem).1
+    case updBackDrop d' r0 hg => intro u r hmem; exact J2 u r (List.mem_filter.mp hmem).1
     case invClear u0 R aw hg =>
       intro u r hmem
       simp [Cfg.real] at hmem
@@ -801,6 +825,7 @@ theorem inv19_order {s s' : State} {A : App} {a : TAct} {u : User} (h : Reach .r
   case invAddMail u0 R fresh => exact absurd (List.mem_append_right _ hm) hm'
   case rmPlain d u0 R => exact absurd (List.mem_filter.mpr ⟨hm, by simp [hg.2.2.2]⟩) hm'
   case updKcDrop d' r => exact absurd (List.mem_filter.mpr ⟨hm, by simp [Ne.symm hg.2.1]⟩) hm'
+  case updBackDrop d' r => exact absurd (List.mem_filter.mpr ⟨hm, by simp [Ne.symm hg.2.1]⟩) hm'
   case rmAll u0 =>
     by_cases e : u = u0
     · subst e; exact I.removing u hg
@@ -844,6 +869,7 @@ theorem inv22 {s s' : State} {A : App} {a : TAct} {u : User} (hn : next .real s 
   case rmAll u0 => exact Or.inl (List.mem_filter.mp hm').1
   case invBack u0 R added fresh => exact Or.inl (List.mem_filter.mp hm').1
   case updKcDrop d' r => exact Or.inl (List.mem_filter.mp hm').1
+  case updBackDrop d' r => exact Or.inl (List.mem_filter.mp hm').1
   case invClear u0 R aw => simp [Cfg.real, List.mem_filter] at hm'; exact Or.inl hm'.1
   case addRoles d u0 R =>
     rcases List.mem_append.mp hm' with h1 | h1
@@ -935,6 +961,7 @@ theorem inv24 {s s' : State} {A : App} {a : TAct} {u : User} {r : Role} (h : Rea
   case rmAll u0 => exact Or.inl (List.mem_filter.mp hr).1
   case invBack u0 R added fresh => exact Or.inl (List.mem_filter.mp hr).1
   case updKcDrop d' r0 => exact Or.inl (List.mem_filter.mp hr).1
+  case updBackDrop d' r0 => exact Or.inl (List.mem_filter.mp hr).1
   case invClear u0 R aw => simp [Cfg.real, List.mem_filter] at hr; exact Or.inl hr.1
   case addRoles d u0 R =>
     rcases List.mem_append.mp hr with h1 | h1
@@ -989,6 +1016,25 @@ theorem inv25_drop {s s' : State} {A : App} {d' : Def} {r : Role} (h : Reach .re
     cases hx : hasRole d r with
     | false => rfl
     | true => have := h3 (u, r) hu hx; simp [hg.2.2] at this
+  · intro p hp
+    simp [List.mem_filter, hp]
+
+/-- **INV-25, an update whose save fails or is refused.** Giving Keycloak back the old definition removes only
+mappings of a role that the definition still saved does not declare (a role the refused definition would have added,
+so held only through a hand edit), never `member`, and nothing else: the definition, the items and the grants stay. -/
+theorem inv25_back {s s' : State} {A : App} {d' : Def} {r : Role} (hn : next .real s A (.updBackDrop d' r) = some s') :
+    (∃ d, (s.apps A).defn = some d ∧ hasRole d r = false) ∧ r ≠ member ∧
+    (∀ p, p.2 ≠ r → (p ∈ (s'.apps A).roles ↔ p ∈ (s.apps A).roles)) ∧
+    (s'.apps A).defn = (s.apps A).defn ∧ (s'.apps A).items = (s.apps A).items ∧
+    (s'.apps A).recs = (s.apps A).recs ∧ (s'.apps A).tuples = (s.apps A).tuples := by
+  obtain ⟨ac', st', hstep, hac, hA, hf⟩ := next_eq hn
+  simp only [nextA, guard_eq_some, Prod.mk.injEq] at hstep
+  obtain ⟨hg, rfl, rfl⟩ := hstep
+  rw [hA]
+  refine ⟨?_, hg.2.1, ?_, rfl, rfl, rfl, rfl⟩
+  · cases hx : (s.apps A).defn with
+    | none => simp [hx] at hg
+    | some d => exact ⟨d, rfl, by simpa [hx] using hg.2.2.2⟩
   · intro p hp
     simp [List.mem_filter, hp]
 
@@ -1199,6 +1245,664 @@ theorem mutant_update_in_use : ∃ s, Reach { Cfg.real with inUse := false } s �
   witness _ ((0, register d0) :: inviteRun [] ++ grantRun ++
     [(0, updStart d0 dNone), (0, updFga dNone), (0, updKcDone dNone), (0, updSave dNone)]) _ (by decide)
 
+/-- INV-25's other case: the save of an update fails or is refused (its title was taken meanwhile). Keycloak is given
+back the old definition; the definition saved is still the old one, and the mapping of role 6, which only the refused
+definition declared and person 7 held by a hand edit, is gone with the role. `member` stays. -/
+theorem reach_update_given_back : ∃ s, Reach .real s ∧
+    (decide ((s.apps 0).defn = some d0) && (s.apps 0).roles == [(7, member)] && decide ((s.apps 0).pc = .idle)) = true :=
+  witness .real ((0, register d0) :: inviteRun [] ++
+    [(0, hand [(7, member), (7, 6)]), (0, updStart d0 d1), (0, updFga d1), (0, updKcDone d1), (0, updSaveFail d1),
+     (0, updBackDrop d1 6), (0, updBackDone d1)]) _ (by decide)
+
+
+/-! ## Reading: several permissions in one check, and the list of allowed items (P-11, P-12) -/
+
+/-- `dict.fromkeys`: each entry once, in the order first given. -/
+def dedupe {α : Type} [DecidableEq α] : List α → List α
+  | [] => []
+  | x :: xs => x :: (dedupe xs).filter (fun y => y != x)
+
+theorem mem_dedupe {α : Type} [DecidableEq α] {l : List α} {x : α} : x ∈ dedupe l ↔ x ∈ l := by
+  induction l with
+  | nil => simp [dedupe]
+  | cons y ys ih =>
+    simp only [dedupe, List.mem_cons, List.mem_filter, ih]
+    by_cases e : x = y <;> simp [e]
+
+theorem nodup_dedupe {α : Type} [DecidableEq α] (l : List α) : (dedupe l).Nodup := by
+  induction l with
+  | nil => simp [dedupe]
+  | cons y ys ih =>
+    simp only [dedupe, List.nodup_cons, List.mem_filter]
+    exact ⟨by simp, ih.sublist List.filter_sublist⟩
+
+/-- A permission as it is sent, `type:action`. -/
+abbrev Perm := Kind × Action
+
+/-- `GrantsService.allows` for a permission as sent: `action_of` refuses one that names another type than the item's. -/
+def checkPerm (st : AppSt) (p : Option Person) (kcDown fgaDown : Bool) (u : User) (q : Perm) (k : Kind) (i : Item) : Answer :=
+  if q.1 = k then check st p kcDown fgaDown u k q.2 i else .error
+
+/-- `GrantsService.allows_each`. `none`: the call is refused or fails, and gives no answer for any permission.
+`fgaDown`: the one batch question to OpenFGA fails, or leaves an action unanswered. -/
+def checkEach (st : AppSt) (p : Option Person) (kcDown fgaDown : Bool) (u : User) (P : List Perm) (k : Kind) (i : Item) :
+    Option (List (Perm × Bool)) :=
+  let asked := dedupe P
+  if asked.length = 0 ∨ 20 < asked.length then none
+  else match st.defn with
+  | none => none
+  | some d =>
+    if st.disabled then none
+    else if !hasKind d k then none
+    else if !st.items.contains (k, i) then none
+    else if !asked.all (fun q => q.1 == k && hasAction d k q.2) then none
+    else if kcDown then none
+    else match p with
+      | none => some (asked.map (fun q => (q, false)))
+      | some pp =>
+        if !(pp.enabled && pp.roles.contains member) then some (asked.map (fun q => (q, false)))
+        else
+          let askable := asked.filter (fun q => grantedBySome d q.1 q.2)
+          if askable.isEmpty then some (asked.map (fun q => (q, false)))
+          else if fgaDown then none
+          else some (asked.map (fun q => (q, askable.contains q && fgaAllows d (declared d pp.roles) st.tuples u k q.2 i)))
+
+/-- **P-11, the answers.** When the call answers, it answers each permission asked, once, in the order given, and each
+answer is the single check's: "yes" exactly when `allows` says allowed, and no single check would have been refused
+or failed. -/
+theorem p11_answers {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {P : List Perm} {k : Kind} {i : Item}
+    {L : List (Perm × Bool)} (h : checkEach st p kc fga u P k i = some L) :
+    L.map Prod.fst = dedupe P ∧
+    ∀ q b, (q, b) ∈ L → checkPerm st p kc fga u q k i = (if b then .allowed else .denied) := by
+  unfold checkEach at h
+  simp only at h
+  split at h; · simp at h
+  split at h; · simp at h
+  rename_i d hd
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  rename_i h1 h2 h3 h4 h5 h6
+  have hact : ∀ q, q ∈ dedupe P → q.1 = k ∧ hasAction d k q.2 = true := by
+    intro q hq
+    have h5' := h5
+    simp at h5'
+    exact h5' q.1 q.2 hq
+  split at h
+  · simp at h; subst h
+    refine ⟨by simp [List.map_map, Function.comp_def], ?_⟩
+    intro q b hqb
+    obtain ⟨q', hq', e⟩ := List.mem_map.mp hqb
+    cases e
+    obtain ⟨e1, e2⟩ := hact q hq'
+    simp_all [checkPerm, check]
+  · rename_i pp
+    split at h
+    · simp at h; subst h
+      refine ⟨by simp [List.map_map, Function.comp_def], ?_⟩
+      intro q b hqb
+      obtain ⟨q', hq', e⟩ := List.mem_map.mp hqb
+      cases e
+      obtain ⟨e1, e2⟩ := hact q hq'
+      simp_all [checkPerm, check]
+    · split at h
+      · rename_i hempty
+        simp at h; subst h
+        refine ⟨by simp [List.map_map, Function.comp_def], ?_⟩
+        intro q b hqb
+        obtain ⟨q', hq', e⟩ := List.mem_map.mp hqb
+        cases e
+        obtain ⟨e1, e2⟩ := hact q hq'
+        have hng : grantedBySome d q.1 q.2 = false := by
+          cases hx : grantedBySome d q.1 q.2 with
+          | false => rfl
+          | true =>
+            simp [List.isEmpty_iff] at hempty
+            have := hempty q.1 q.2 hq'
+            simp [hx] at this
+        rw [e1] at hng
+        simp_all [checkPerm, check]
+      · split at h; · simp at h
+        rename_i hfga
+        simp at h; subst h
+        refine ⟨by simp [List.map_map, Function.comp_def], ?_⟩
+        intro q b hqb
+        obtain ⟨q', hq', e⟩ := List.mem_map.mp hqb
+        cases e
+        obtain ⟨e1, e2⟩ := hact q hq'
+        have hfa : fgaAllows d (declared d pp.roles) st.tuples u k q.2 i = true → grantedBySome d k q.2 = true := by
+          intro hx
+          simp only [fgaAllows, List.any_eq_true, Bool.and_eq_true] at hx
+          obtain ⟨r, hr, hc, _⟩ := hx
+          simp only [grantedBySome, List.any_eq_true]
+          exact ⟨r, hr, hc⟩
+        have hk : grantedBySome d q.fst q.snd = grantedBySome d k q.snd := by rw [e1]
+        rw [hk]
+        cases hx : grantedBySome d k q.2 <;> cases hy : fgaAllows d (declared d pp.roles) st.tuples u k q.2 i <;>
+          simp_all [checkPerm, check]
+
+/-- **P-11, one refusal refuses all; a failure gives no answer.** With 1 to 20 different permissions asked, the call
+gives no answer exactly when some single check would have been refused or would have failed. -/
+theorem p11_refused {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {P : List Perm} {k : Kind} {i : Item}
+    (hn : 0 < (dedupe P).length ∧ (dedupe P).length ≤ 20) :
+    checkEach st p kc fga u P k i = none ↔ ∃ q, q ∈ dedupe P ∧ checkPerm st p kc fga u q k i = .error := by
+  constructor
+  · intro h
+    obtain ⟨q0, hq0⟩ : ∃ q0, q0 ∈ dedupe P := by
+      cases hl : dedupe P with
+      | nil => simp [hl] at hn
+      | cons q0 _ => exact ⟨q0, by simp⟩
+    have any : ∀ q, (q.1 = k → check st p kc fga u k q.2 i = .error) → checkPerm st p kc fga u q k i = .error := by
+      intro q hq; unfold checkPerm; split
+      · rename_i e; exact hq e
+      · rfl
+    unfold checkEach at h
+    simp only at h
+    split at h; · rename_i hbad; omega
+    split at h
+    · rename_i hd; exact ⟨q0, hq0, any q0 (fun _ => by simp [check, hd])⟩
+    rename_i d hd
+    split at h; · rename_i hx; exact ⟨q0, hq0, any q0 (fun _ => by simp [check, hd, hx])⟩
+    split at h; · rename_i _ hx; exact ⟨q0, hq0, any q0 (fun _ => by simp_all [check])⟩
+    split at h; · rename_i _ _ hx; exact ⟨q0, hq0, any q0 (fun _ => by simp_all [check])⟩
+    split at h
+    · rename_i _ _ _ hx
+      simp at hx
+      obtain ⟨a, b, hmem, hbad⟩ := hx
+      refine ⟨(a, b), hmem, any (a, b) (fun e => ?_)⟩
+      simp at e
+      have := hbad e
+      simp_all [check]
+    split at h; · rename_i _ _ _ _ hx; exact ⟨q0, hq0, any q0 (fun _ => by simp_all [check])⟩
+    rename_i h2 h3 h4 h5 h6
+    have h5' := h5
+    simp at h5'
+    split at h; · simp at h
+    rename_i pp
+    split at h; · simp at h
+    split at h; · simp at h
+    rename_i hmay hne
+    split at h
+    · rename_i hfga
+      simp [List.isEmpty_iff] at hne
+      obtain ⟨a, b, hmem, hgr⟩ := hne
+      obtain ⟨e1, e2⟩ := h5' a b hmem
+      subst e1
+      refine ⟨(a, b), hmem, ?_⟩
+      simp_all [checkPerm, check]
+    · simp at h
+  · intro ⟨q, hq, herr⟩
+    cases hc : checkEach st p kc fga u P k i with
+    | none => rfl
+    | some L =>
+      obtain ⟨h1, h2⟩ := p11_answers hc
+      have : q ∈ L.map Prod.fst := h1 ▸ hq
+      obtain ⟨⟨q', b⟩, hmem, e⟩ := List.mem_map.mp this
+      simp at e; subst e
+      have := h2 q' b hmem
+      rw [herr] at this
+      cases b <;> simp at this
+
+/-- **INV-16 for several permissions.** Keycloak down: no answer at all. OpenFGA down: no "yes". -/
+theorem inv16_each (st : AppSt) (p : Option Person) (kc fga : Bool) (u : User) (P : List Perm) (k : Kind) (i : Item) :
+    (kc = true → checkEach st p kc fga u P k i = none) ∧
+    (fga = true → ∀ L, checkEach st p kc fga u P k i = some L → ∀ q b, (q, b) ∈ L → b = false) := by
+  constructor
+  · intro h; subst h
+    unfold checkEach; simp only
+    (repeat' split) <;> simp_all
+  · intro h L hL q b hqb
+    have := (p11_answers hL).2 q b hqb
+    cases b with
+    | false => rfl
+    | true =>
+      simp only [checkPerm] at this
+      split at this
+      · exact absurd this (inv16 st p kc fga u k q.2 i (Or.inr h))
+      · simp at this
+
+/-- **INV-15 for several permissions.** A "yes" for one of them means what a single "allowed" means. -/
+theorem inv15_each {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {P : List Perm} {k : Kind} {i : Item}
+    {L : List (Perm × Bool)} {q : Perm} (h : checkEach st p kc fga u P k i = some L) (hq : (q, true) ∈ L) :
+    q.1 = k ∧ check st p kc fga u k q.2 i = .allowed := by
+  have := (p11_answers h).2 q true hq
+  simp only [checkPerm] at this
+  split at this
+  · rename_i e; exact ⟨e, by simpa using this⟩
+  · simp at this
+
+/-- **INV-17 and INV-32 for several permissions.** Someone who is not a member gets "no" for every permission, and the
+whole answer is the same whether or not the account exists. -/
+theorem inv32_each (st : AppSt) (pp : Person) (kc fga : Bool) (u : User) (P : List Perm) (k : Kind) (i : Item)
+    (h : member ∉ pp.roles) :
+    checkEach st (some pp) kc fga u P k i = checkEach st none kc fga u P k i ∧
+    ∀ L, checkEach st (some pp) kc fga u P k i = some L → ∀ q b, (q, b) ∈ L → b = false := by
+  have e : checkEach st (some pp) kc fga u P k i = checkEach st none kc fga u P k i := by
+    unfold checkEach; simp only
+    (repeat' split) <;> simp_all
+  refine ⟨e, ?_⟩
+  intro L hL q b hqb
+  rw [e] at hL
+  have := (p11_answers hL).2 q b hqb
+  cases b with
+  | false => rfl
+  | true =>
+    simp only [checkPerm] at this
+    split at this
+    · exact absurd this (inv17 st none kc fga u k q.2 i (fun pp h => by cases h))
+    · simp at this
+
+/-! ### The list of allowed items -/
+
+/-- `ORDER BY resource_id`, with `DISTINCT`: the IDs in increasing order, each once. -/
+def insertId (x : Item) : List Item → List Item
+  | [] => [x]
+  | y :: ys => if x < y then x :: y :: ys else if x = y then y :: ys else y :: insertId x ys
+
+def sortIds (l : List Item) : List Item := l.foldr insertId []
+
+theorem mem_insertId {x y : Item} {l : List Item} : y ∈ insertId x l ↔ y = x ∨ y ∈ l := by
+  induction l with
+  | nil => simp [insertId]
+  | cons z zs ih =>
+    simp only [insertId]
+    split
+    · simp
+    · split
+      · rename_i e; subst e; simp
+      · simp only [List.mem_cons, ih]
+        constructor
+        · rintro (h | h | h) <;> simp [h]
+        · rintro (h | h | h) <;> simp [h]
+
+theorem mem_sortIds {y : Item} {l : List Item} : y ∈ sortIds l ↔ y ∈ l := by
+  induction l with
+  | nil => simp [sortIds]
+  | cons z zs ih =>
+    have : sortIds (z :: zs) = insertId z (sortIds zs) := rfl
+    rw [this, mem_insertId, ih]; simp
+
+theorem sorted_insertId {x : Item} {l : List Item} (h : l.Pairwise (· < ·)) : (insertId x l).Pairwise (· < ·) := by
+  induction l with
+  | nil => simp [insertId]
+  | cons z zs ih =>
+    rw [List.pairwise_cons] at h
+    simp only [insertId]
+    split
+    · rename_i hlt
+      refine List.pairwise_cons.mpr ⟨?_, List.pairwise_cons.mpr h⟩
+      intro a ha
+      rcases List.mem_cons.mp ha with e | e
+      · subst e; exact hlt
+      · exact Nat.lt_trans hlt (h.1 a e)
+    · split
+      · exact List.pairwise_cons.mpr h
+      · refine List.pairwise_cons.mpr ⟨?_, ih h.2⟩
+        intro a ha
+        rcases mem_insertId.mp ha with e | e
+        · subst e; rename_i h1 h2; exact Nat.lt_of_le_of_ne (Nat.le_of_not_lt h1) (fun e => h2 e.symm)
+        · exact h.1 a e
+
+theorem sorted_sortIds (l : List Item) : (sortIds l).Pairwise (· < ·) := by
+  induction l with
+  | nil => simp [sortIds]
+  | cons z zs ih => exact sorted_insertId ih
+
+/-- `Catalog.roles_granting`: the declared roles that include the permission. -/
+def granting (d : Def) (k : Kind) (a : Action) : List Role := (d.roles.filter (fun p => p.2.contains (k, a))).map (fun p => p.1)
+
+/-- Where the items to ask about are found, in doorman's record: every registered item of the type for someone who
+holds, app-wide, a role that includes the permission (`Records.items`); otherwise the registered items on which a
+grant record gives them such a role (`Records.granted_items`, the grants joined to the items). -/
+def candidates (d : Def) (st : AppSt) (held : List Role) (u : User) (k : Kind) (a : Action) : List Item :=
+  if (granting d k a).any (fun r => held.contains r) then (st.items.filter (fun p => p.1 == k)).map (fun p => p.2)
+  else (st.recs.filter (fun g => g.user == u && g.kind == k && (granting d k a).contains g.role && st.items.contains (k, g.item))).map
+    (fun g => g.item)
+
+/-- `WHERE resource_id > after`. -/
+def isAfter (after : Option Item) (x : Item) : Bool :=
+  match after with
+  | none => true
+  | some a => decide (a < x)
+
+/-- What the query returns: the candidates after `after`, in order, `limit + 1` of them at most (`Page.wanted`). -/
+def found (cands : List Item) (after : Option Item) (limit : Nat) : List Item :=
+  ((sortIds cands).filter (isAfter after)).take (limit + 1)
+
+structure Listing where
+  ids : List Item
+  following : Option Item
+  deriving DecidableEq
+
+/-- `GrantsService.allowed`. `none`: refused or failed, no list. `fgaDown`: a question to OpenFGA fails or is left
+unanswered (none is asked for an empty page). The form of `after` (an item ID) is syntax and is not modelled. -/
+def listAllowed (st : AppSt) (p : Option Person) (kcDown fgaDown : Bool) (u : User) (q : Perm) (k : Kind)
+    (after : Option Item) (limit : Nat) : Option Listing :=
+  match st.defn with
+  | none => none
+  | some d =>
+    if st.disabled then none
+    else if !hasKind d k then none
+    else if !(q.1 == k && hasAction d k q.2) then none
+    else if limit = 0 ∨ 100 < limit then none
+    else if kcDown then none
+    else match p with
+      | none => some ⟨[], none⟩
+      | some pp =>
+        if !(pp.enabled && pp.roles.contains member) || !grantedBySome d k q.2 then some ⟨[], none⟩
+        else
+          let held := declared d pp.roles
+          let fnd := found (candidates d st held u k q.2) after limit
+          let page := fnd.take limit
+          if fgaDown && !page.isEmpty then none
+          else some ⟨page.filter (fun i => fgaAllows d held st.tuples u k q.2 i),
+                     if limit < fnd.length then page.getLast? else none⟩
+
+/-- The page a listing was cut from: the first `limit` candidates after `after`. -/
+def pageOf (d : Def) (st : AppSt) (pp : Person) (u : User) (k : Kind) (a : Action) (after : Option Item) (limit : Nat) : List Item :=
+  (found (candidates d st (declared d pp.roles) u k a) after limit).take limit
+
+theorem candidate_registered {d : Def} {st : AppSt} {held : List Role} {u : User} {k : Kind} {a : Action} {i : Item}
+    (h : i ∈ candidates d st held u k a) : (k, i) ∈ st.items := by
+  unfold candidates at h
+  split at h
+  · simp only [List.mem_map, List.mem_filter] at h
+    obtain ⟨⟨k', i'⟩, ⟨hm, hk⟩, e⟩ := h
+    simp at hk e; subst hk; subst e; exact hm
+  · simp only [List.mem_map, List.mem_filter] at h
+    obtain ⟨g, ⟨_, hg⟩, e⟩ := h
+    simp at hg; subst e; exact hg.2
+
+theorem mem_pageOf {d : Def} {st : AppSt} {pp : Person} {u : User} {k : Kind} {a : Action} {after : Option Item} {limit : Nat}
+    {i : Item} (h : i ∈ pageOf d st pp u k a after limit) :
+    i ∈ candidates d st (declared d pp.roles) u k a ∧ isAfter after i = true := by
+  unfold pageOf found at h
+  have h1 := List.mem_of_mem_take (List.mem_of_mem_take h)
+  rw [List.mem_filter, mem_sortIds] at h1
+  exact h1
+
+/-- **P-12, the list holds exactly what a check allows.** When the call answers, an item is listed exactly when it is on
+the page (one of the first `limit` items after `after` that doorman's record offers) and a check for that person,
+permission and item says "allowed". -/
+theorem p12_listed {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {q : Perm} {k : Kind} {after : Option Item}
+    {limit : Nat} {L : Listing} (h : listAllowed st p kc fga u q k after limit = some L) (i : Item) :
+    i ∈ L.ids ↔ ∃ d pp, st.defn = some d ∧ p = some pp ∧ i ∈ pageOf d st pp u k q.2 after limit ∧
+      checkPerm st p kc false u q k i = .allowed := by
+  unfold listAllowed at h
+  split at h; · simp at h
+  rename_i d hd
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  rename_i h2 h3 h4 h5 h6
+  simp at h4
+  split at h
+  · simp at h; subst h; simp
+  · rename_i pp
+    split at h
+    · rename_i hno
+      simp at h; subst h
+      simp only [List.not_mem_nil, false_iff]
+      rintro ⟨d', pp', hd', hp', _, hc⟩
+      cases hp'
+      simp_all [checkPerm, check]
+      split at hc <;> simp at hc
+    · rename_i hyes
+      simp only at h
+      split at h; · simp at h
+      simp at h; subst h
+      simp only [List.mem_filter]
+      constructor
+      · rintro ⟨hpage, hfga⟩
+        refine ⟨d, pp, hd, rfl, hpage, ?_⟩
+        have hreg := candidate_registered (mem_pageOf hpage).1
+        simp_all [checkPerm, check]
+      · rintro ⟨d', pp', hd', hp', hpage, hc⟩
+        cases hp'
+        rw [hd] at hd'; cases hd'
+        refine ⟨hpage, ?_⟩
+        have hreg := candidate_registered (mem_pageOf hpage).1
+        simp_all [checkPerm, check]
+
+/-- What an answer is made of: nothing for someone no check would allow anything; otherwise the page, less the items
+OpenFGA does not allow, and the page's last item as the place the next page starts when more was found. -/
+theorem listAllowed_shape {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {q : Perm} {k : Kind}
+    {after : Option Item} {limit : Nat} {L : Listing} (h : listAllowed st p kc fga u q k after limit = some L) :
+    (L = ⟨[], none⟩ ∧ ∀ i, checkPerm st p kc false u q k i ≠ .allowed) ∨
+    ∃ d pp, st.defn = some d ∧ p = some pp ∧ 0 < limit ∧ limit ≤ 100 ∧
+      L.ids = (pageOf d st pp u k q.2 after limit).filter (fun i => fgaAllows d (declared d pp.roles) st.tuples u k q.2 i) ∧
+      L.following = (if limit < (found (candidates d st (declared d pp.roles) u k q.2) after limit).length
+        then (pageOf d st pp u k q.2 after limit).getLast? else none) := by
+  unfold listAllowed at h
+  split at h; · simp at h
+  rename_i d hd
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  split at h; · simp at h
+  rename_i h2 h3 h4 h5 h6
+  split at h
+  · simp at h; subst h
+    exact Or.inl ⟨rfl, fun i => by unfold checkPerm; split <;> simp [inv17]⟩
+  · rename_i pp
+    split at h
+    · rename_i hno
+      simp at h; subst h
+      refine Or.inl ⟨rfl, fun i hc => ?_⟩
+      simp_all [checkPerm, check]
+      split at hc <;> simp at hc
+    · simp only at h
+      split at h; · simp at h
+      simp at h; subst h
+      exact Or.inr ⟨d, pp, hd, rfl, by omega, by omega, rfl, rfl⟩
+
+/-- A check that says "allowed" is about an item doorman's record offers as a candidate, **provided every grant in
+OpenFGA has its record** (INV-20): an item reached only through a grant is found through that grant's record. -/
+theorem allowed_is_candidate {st : AppSt} {d : Def} {pp : Person} {kc fga : Bool} {u : User} {k : Kind} {a : Action} {i : Item}
+    (hrec : ∀ g, g ∈ st.tuples → g ∈ st.recs) (hd : st.defn = some d)
+    (h : check st (some pp) kc fga u k a i = .allowed) : i ∈ candidates d st (declared d pp.roles) u k a := by
+  obtain ⟨d', hd', _, hitem, _, pp', hp, _, _, r, perms, hmem, hperm, hheld⟩ := inv15 h
+  rw [hd] at hd'; cases hd'; cases hp
+  have hgr : r ∈ granting d k a := by
+    simp only [granting, List.mem_map, List.mem_filter]
+    exact ⟨(r, perms), ⟨hmem, by simpa using hperm⟩, rfl⟩
+  have hrole : hasRole d r = true := by
+    simp only [hasRole, List.any_eq_true]; exact ⟨(r, perms), hmem, by simp⟩
+  unfold candidates
+  split
+  · simp only [List.mem_map, List.mem_filter]
+    exact ⟨(k, i), ⟨hitem, by simp⟩, rfl⟩
+  · rename_i hnot
+    rcases hheld with h1 | h1
+    · exfalso; apply hnot
+      simp only [List.any_eq_true]
+      exact ⟨r, hgr, by simp [declared, List.mem_filter, h1, hrole]⟩
+    · simp only [List.mem_map, List.mem_filter]
+      exact ⟨⟨u, r, k, i⟩, ⟨hrec _ h1, by simp [hgr, hitem]⟩, rfl⟩
+
+/-- In a list in increasing order, cut to its first `n`: whatever is no greater than the last one kept was kept. -/
+theorem take_complete {F : List Item} (hs : F.Pairwise (· < ·)) {n : Nat} (hn : 0 < n) {i : Item} (hi : i ∈ F)
+    (hrange : ∀ m, (if n < (F.take (n + 1)).length then (F.take n).getLast? else none) = some m → i ≤ m) : i ∈ F.take n := by
+  by_cases hlen : n < F.length
+  · have hl : n < (F.take (n + 1)).length := by rw [List.length_take]; omega
+    simp only [hl, ↓reduceIte] at hrange
+    rw [← List.take_append_drop n F] at hi hs
+    rcases List.mem_append.mp hi with h1 | h1
+    · exact h1
+    · cases hlast : (F.take n).getLast? with
+      | none =>
+        rw [List.getLast?_eq_none_iff, List.take_eq_nil_iff] at hlast
+        rcases hlast with e | e
+        · omega
+        · subst e; simp at hlen
+      | some m =>
+        have hm := List.mem_of_getLast? hlast
+        have hlt := (List.pairwise_append.mp hs).2.2 m hm i h1
+        have hle := hrange m hlast
+        exact absurd hlt (Nat.not_lt.mpr hle)
+  · rw [List.take_of_length_le (Nat.le_of_not_lt hlen)]; exact hi
+
+theorem pageOf_eq (d : Def) (st : AppSt) (pp : Person) (u : User) (k : Kind) (a : Action) (after : Option Item) (limit : Nat) :
+    pageOf d st pp u k a after limit = ((sortIds (candidates d st (declared d pp.roles) u k a)).filter (isAfter after)).take limit := by
+  unfold pageOf found
+  rw [List.take_take]
+  congr 1; omega
+
+/-- **P-12, nothing allowed is missed (needs INV-20).** In every reachable state: when the call answers, every item
+after `after` for which a check says "allowed", up to the place the answer gives for the next page (or any at all when
+it gives none), is listed. -/
+theorem p12_complete {s : State} (hr : Reach .real s) (A : App) {p : Option Person} {kc fga : Bool} {u : User} {q : Perm}
+    {k : Kind} {after : Option Item} {limit : Nat} {L : Listing}
+    (h : listAllowed (s.apps A) p kc fga u q k after limit = some L) {i : Item}
+    (hc : checkPerm (s.apps A) p kc false u q k i = .allowed) (ha : isAfter after i = true)
+    (hrange : ∀ n, L.following = some n → i ≤ n) : i ∈ L.ids := by
+  rcases listAllowed_shape h with ⟨_, hno⟩ | ⟨d, pp, hd, hp, hpos, _, hids, hfol⟩
+  · exact absurd hc (hno i)
+  · subst hp
+    refine (p12_listed h i).mpr ⟨d, pp, hd, rfl, ?_, hc⟩
+    have hck : check (s.apps A) (some pp) kc false u k q.2 i = .allowed := by
+      unfold checkPerm at hc; split at hc
+      · exact hc
+      · simp at hc
+    have hcand := allowed_is_candidate (inv hr A).recorded hd hck
+    rw [pageOf_eq]
+    have hsorted : ((sortIds (candidates d (s.apps A) (declared d pp.roles) u k q.2)).filter (isAfter after)).Pairwise (· < ·) :=
+      (sorted_sortIds _).sublist List.filter_sublist
+    apply take_complete hsorted hpos (List.mem_filter.mpr ⟨mem_sortIds.mpr hcand, ha⟩)
+    intro m hm
+    apply hrange m
+    rw [hfol, pageOf_eq]
+    exact hm
+
+/-- **P-12, the page.** The items come in increasing order of ID, each once, at most `limit` of them (1 to 100), all
+after `after`; and the place given for the next page is an item of this page that none listed comes after. -/
+theorem p12_page {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {q : Perm} {k : Kind} {after : Option Item}
+    {limit : Nat} {L : Listing} (h : listAllowed st p kc fga u q k after limit = some L) :
+    L.ids.Pairwise (· < ·) ∧ L.ids.length ≤ limit ∧ limit ≤ 100 ∧ (∀ i, i ∈ L.ids → isAfter after i = true) ∧
+    ∀ n, L.following = some n → isAfter after n = true ∧ ∀ i, i ∈ L.ids → i ≤ n := by
+  have hlim : 0 < limit ∧ limit ≤ 100 := by
+    unfold listAllowed at h
+    split at h; · simp at h
+    split at h; · simp at h
+    split at h; · simp at h
+    split at h; · simp at h
+    split at h; · simp at h
+    omega
+  rcases listAllowed_shape h with ⟨rfl, _⟩ | ⟨d, pp, hd, hp, hpos, hle, hids, hfol⟩
+  · simp [hlim.2]
+  · have hsorted : (pageOf d st pp u k q.2 after limit).Pairwise (· < ·) := by
+      rw [pageOf_eq]
+      exact ((sorted_sortIds _).sublist List.filter_sublist).sublist (List.take_sublist _ _)
+    have hsub : L.ids.Sublist (pageOf d st pp u k q.2 after limit) := hids ▸ List.filter_sublist
+    refine ⟨hsorted.sublist hsub, ?_, hle, fun i hi => (mem_pageOf (hsub.subset hi)).2, ?_⟩
+    · have := hsub.length_le
+      rw [pageOf_eq] at this
+      exact Nat.le_trans this (List.length_take_le _ _)
+    · intro n hn
+      rw [hfol] at hn
+      split at hn
+      · have hmem := List.mem_of_getLast? hn
+        refine ⟨(mem_pageOf hmem).2, fun i hi => ?_⟩
+        obtain ⟨ys, hys⟩ := List.getLast?_eq_some_iff.mp hn
+        have hi' := hsub.subset hi
+        rw [hys] at hi' hsorted
+        rcases List.mem_append.mp hi' with h1 | h1
+        · exact Nat.le_of_lt ((List.pairwise_append.mp hsorted).2.2 i h1 n (by simp))
+        · simp at h1; exact Nat.le_of_eq h1
+      · simp at hn
+
+/-- **INV-15 for the list.** A listed item meets everything "allowed" means. -/
+theorem inv15_list {st : AppSt} {p : Option Person} {kc fga : Bool} {u : User} {q : Perm} {k : Kind} {after : Option Item}
+    {limit : Nat} {L : Listing} (h : listAllowed st p kc fga u q k after limit = some L) {i : Item} (hi : i ∈ L.ids) :
+    q.1 = k ∧ check st p kc false u k q.2 i = .allowed := by
+  obtain ⟨_, _, _, _, _, hc⟩ := (p12_listed h i).mp hi
+  unfold checkPerm at hc; split at hc
+  · rename_i e; exact ⟨e, hc⟩
+  · simp at hc
+
+/-- **INV-17 and INV-32 for the list.** Someone who is not a member, a disabled account and an unknown account get the
+same answer, and it lists nothing. -/
+theorem inv32_list (st : AppSt) (pp : Person) (kc fga : Bool) (u : User) (q : Perm) (k : Kind) (after : Option Item) (limit : Nat)
+    (h : member ∉ pp.roles ∨ pp.enabled = false) :
+    listAllowed st (some pp) kc fga u q k after limit = listAllowed st none kc fga u q k after limit ∧
+    ∀ L, listAllowed st none kc fga u q k after limit = some L → L = ⟨[], none⟩ := by
+  constructor
+  · unfold listAllowed
+    rcases h with h | h <;> (repeat' split) <;> simp_all
+  · intro L hL
+    unfold listAllowed at hL
+    (repeat' split at hL) <;> simp_all
+
+/-- **INV-16 for the list.** Keycloak down: no list. OpenFGA down: no item is listed. -/
+theorem inv16_list (st : AppSt) (p : Option Person) (kc fga : Bool) (u : User) (q : Perm) (k : Kind) (after : Option Item) (limit : Nat) :
+    (kc = true → listAllowed st p kc fga u q k after limit = none) ∧
+    (fga = true → ∀ L, listAllowed st p kc fga u q k after limit = some L → L.ids = []) := by
+  constructor
+  · intro h; subst h
+    unfold listAllowed
+    (repeat' split) <;> simp_all
+  · intro h L hL
+    subst h
+    unfold listAllowed at hL
+    (repeat' split at hL) <;> simp_all
+    all_goals (first | (obtain ⟨_, rfl⟩ := hL; rfl) | (subst hL; simp_all))
+
+/-- **INV-24 for the list.** A role the app did not declare (made by hand in Keycloak) changes no list. -/
+theorem inv24_list (st : AppSt) (d : Def) (pp : Person) (r : Role) (kc fga : Bool) (u : User) (q : Perm) (k : Kind)
+    (after : Option Item) (limit : Nat) (hd : st.defn = some d) (hr : hasRole d r = false) (hm : r ≠ member) :
+    listAllowed st (some { pp with roles := r :: pp.roles }) kc fga u q k after limit =
+      listAllowed st (some pp) kc fga u q k after limit := by
+  have h1 : declared d (r :: pp.roles) = declared d pp.roles := by
+    simp [declared, List.filter_cons, hr, hm]
+  have h2 : (r :: pp.roles).contains member = pp.roles.contains member := by
+    simp [List.contains_cons, hm, Ne.symm hm]
+  unfold listAllowed
+  simp only [hd, h1, h2]
+
+/-- **INV-08 for the list.** A step of app `A` changes no list of another app `B`: `B`'s lists hold `B`'s items only,
+found in `B`'s own record. -/
+theorem inv08_lists {s s' : State} {A B : App} {a : TAct} (h : Reach .real s) (hn : next .real s A a = some s') (hB : B ≠ A)
+    (kc fga : Bool) (u : User) (q : Perm) (k : Kind) (after : Option Item) (limit : Nat) :
+    listAllowed (s'.apps B) (personOf s' B u) kc fga u q k after limit =
+      listAllowed (s.apps B) (personOf s B u) kc fga u q k after limit := by
+  rw [frame hn hB]
+  unfold personOf
+  rw [frame hn hB]
+  rcases inv30 hn u with e | ⟨hnone, hsome, _⟩
+  · rw [e]
+  · rw [hnone, hsome]
+    simp only [Option.map]
+    refine (inv32_list _ _ kc fga u q k after limit (Or.inl ?_)).1
+    intro hm
+    have := (inv h B).accounts u member (mem_rolesOf.mp hm)
+    simp [hnone] at this
+
+/-- P-12's case: person 7, a member, holds role 5 on item 9 only (not app-wide); items 9 and 10 are registered. The
+list holds item 9 and not item 10, and several permissions in one check answer as the single check does. -/
+theorem reach_listed : ∃ s, Reach .real s ∧
+    (decide (listAllowed (s.apps 0) (personOf s 0 7) false false 7 (1, 1) 1 none 100 = some ⟨[9], none⟩) &&
+     decide (checkEach (s.apps 0) (personOf s 0 7) false false 7 [(1, 1), (1, 1)] 1 9 = some [((1, 1), true)]) &&
+     decide (checkEach (s.apps 0) (personOf s 0 7) false false 7 [(1, 1)] 1 10 = some [((1, 1), false)])) = true :=
+  witness .real ((0, register d0) :: inviteRun [] ++ grantRun ++ [(0, addItem d0 1 10)]) _ (by decide)
+
+/-- A page of one: the first page holds item 9 and says the next starts after it; the page after 9 is the last. -/
+theorem reach_pages : ∃ s, Reach .real s ∧
+    (decide (listAllowed (s.apps 0) (personOf s 0 7) false false 7 (1, 1) 1 none 1 = some ⟨[9], some 9⟩) &&
+     decide (listAllowed (s.apps 0) (personOf s 0 7) false false 7 (1, 1) 1 (some 9) 1 = some ⟨[10], none⟩)) = true :=
+  witness .real ((0, register d0) :: inviteRun [5] ++ [(0, addItem d0 1 10), (0, addItem d0 1 9)]) _ (by decide)
+
+/-- **Why P-12 needs INV-20.** Without "record first", a grant that stops half-way is in force in OpenFGA with no
+record: a check allows the person the item, and the list, which looks for candidates in the record, misses it. -/
+theorem mutant_unrecorded_grant_not_listed : ∃ s, Reach { Cfg.real with recordFirst := false } s ∧
+    (decide (check (s.apps 0) (personOf s 0 7) false false 7 1 1 9 = .allowed) &&
+     decide (listAllowed (s.apps 0) (personOf s 0 7) false false 7 (1, 1) 1 none 100 = some ⟨[], none⟩)) = true :=
+  witness _ ((0, register d0) :: inviteRun [] ++ [(0, addItem d0 1 9), (0, grantRec d0 g0), (0, abort)]) _ (by decide)
+
 /-! ## What the proofs rest on -/
 
 #print axioms inv15
@@ -1234,5 +1938,23 @@ theorem mutant_update_in_use : ∃ s, Reach { Cfg.real with inUse := false } s �
 #print axioms mutant_invite_keeps_grants
 #print axioms mutant_invite_keeps_roles
 #print axioms mutant_update_in_use
+#print axioms inv25_back
+#print axioms reach_update_given_back
+#print axioms p11_answers
+#print axioms p11_refused
+#print axioms inv15_each
+#print axioms inv16_each
+#print axioms inv32_each
+#print axioms p12_listed
+#print axioms p12_complete
+#print axioms p12_page
+#print axioms inv15_list
+#print axioms inv16_list
+#print axioms inv24_list
+#print axioms inv32_list
+#print axioms inv08_lists
+#print axioms reach_listed
+#print axioms reach_pages
+#print axioms mutant_unrecorded_grant_not_listed
 
 end Access

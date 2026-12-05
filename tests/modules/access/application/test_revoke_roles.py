@@ -6,7 +6,7 @@ from app.modules.access.contract import Done, PartlyDone, Rejected, Resource, Re
 from app.modules.access.domain.errors import PART_WAY
 from tests.fakes.access import FakeRecords, FakeRelations
 from tests.fakes.locks import FakeLocks
-from tests.modules.access.application.helpers import World, WritesLocked, controller
+from tests.modules.access.application.helpers import FailsAfter, World, WritesLocked, controller, outcome
 from tests.modules.access.builders import ANA, BO, INVOICE, a_catalog, a_grant, a_person
 
 GRANTS = [a_grant(user=user, role=role) for user in (ANA, BO) for role in ("editor", "viewer")]
@@ -122,3 +122,30 @@ def test_another_apps_grants_are_untouched():
     access = controller(records=records, catalogs=[a_catalog(), a_catalog("reports")])
     assert access.revoke_roles(RevokeRoles("reports", Resource("invoice", "123"), (ANA, BO), ("editor", "viewer"))) == Done()
     assert records.grants == {("billing", grant) for grant in GRANTS}
+
+
+@pytest.mark.parametrize(
+    "records, then",
+    [
+        pytest.param(
+            RecordsFailingAfter(0, [INVOICE], GRANTS),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="the database at the first record, after the store acted",
+        ),
+        pytest.param(
+            FailsAfter(FakeRecords([INVOICE], GRANTS), "has_resource", 0, RuntimeError),
+            RuntimeError,
+            id="the database reading the item, before any write",
+        ),
+    ],
+)
+def test_a_failure_before_any_record_is_removed_says_some_changes_may_have_been_made_once_a_write_was_begun(records, then):
+    assert outcome(lambda: controller(people=GIVEN["people"], records=records).revoke_roles(BOTH)) == then
+
+
+def test_empty_lists_change_nothing_and_take_no_lock():
+    world = World(**GIVEN, locks=FakeLocks(busy=True))
+    before = world.state()
+    assert world.access.revoke_roles(RevokeRoles("billing", INVOICE, (), ("editor",))) == Done()
+    assert world.access.revoke_roles(RevokeRoles("billing", INVOICE, (ANA,), ())) == Done()
+    assert (world.state(), world.locks.taken) == (before, [])

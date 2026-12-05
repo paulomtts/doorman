@@ -1,12 +1,13 @@
 # Decision matrices
 
 Step 1 of 2: the rules as the code decides them (working tree, 2026-12-04, after the owner's rule decisions of the
-same day). Nothing here is proven yet. Derived from the services, domain and adapters, not from docstrings or the
+same day). Nothing is proved on this page: the proofs are in `lean/` (`lean/README.md`). Derived from the services, domain and adapters, not from docstrings or the
 README. Where the code and a document disagree, the code is what is written down, and `invariants.md` says so.
 
 **Changed 2026-12-05.** Section 7 is new: the paths built since (calls with lists, several permissions in one check,
 the list of allowed items, reading the definition, the body limit, branding, members-only sign-in, the Python
-client's sessions). Its rules are proposed, not approved: `proposed.md`. Rows of the earlier sections changed only
+client's sessions). Its rules, P-01 to P-33, were approved by the owner on 2026-12-05 and are in `invariants.md`
+(sections H to M); what is still open is in `proposed.md`. Rows of the earlier sections changed only
 where the code now behaves differently; each says "Changed 2026-12-05" or "New 2026-12-05".
 
 ## How to read this
@@ -559,9 +560,13 @@ that call. doorman sends a batch whole or not at all; Loki keeps the accepted li
 
 ## 7. New paths (2026-12-05)
 
-**Everything in this section is new.** It maps code built after the approved rules; the rules these rows would
-uphold are **proposed, not approved** (`proposed.md`, P-01 to P-33) and nothing here is proved. Rows are read top to
-bottom as elsewhere. H-1 to H-9 are the holes listed in `proposed.md`.
+**Everything in this section is new.** It maps code built after the rules of 2026-12-04; the rules these rows
+uphold, P-01 to P-33, were **approved by the owner on 2026-12-05** and are in `invariants.md` (sections H to M),
+which names the Lean proof of each, where there is one (`lean/README.md`). Rows are read top to bottom as elsewhere.
+H-1 to H-14 are the holes listed in `proposed.md`: H-4 and H-5 were decided on 2026-12-05 (kept as they are); H-10
+to H-13 were four places where the code did less than an approved rule says, and the code was changed for each the
+same day (the rows say "Changed 2026-12-05": LS-4, LS-7, LS-9, LS-D0, LS-D5, LS-V0, LS-V4, RL-4 to RL-6, SS-15,
+SS-17, SS-18).
 
 ### 7.1 Routes and their gates
 
@@ -606,10 +611,11 @@ Checked after the gate (G-01 to G-07), before the form's own rows.
 | LS-1 | The call would make *n* changes, 2 ≤ *n* ≤ 100, and *n* − 1 more would pass `app:<app>` (600) or `ip:<address>` (1200). *n* is: different IDs; people × roles; roles; address spellings given; people | 429 with `Retry-After`; the operation does not run | PG: the addition is not kept for the key that refused; if the app's key passed first, its addition stays | web/routes/test_resources · test_a_limit_counted_per_change_refuses_the_whole_call() |
 | LS-2 | The call would make more than 100 changes (only people × roles can, the lists being capped at 100) | `Rejected` 422; LS-1 is skipped | PG: the gate's one count | access/application/logic · test_a_call_makes_at_most_a_hundred_changes() |
 | LS-3 | An entry is given twice | Counted and done once | | each form's "duplicates count once" case |
-| LS-4 | The form's checks passed, and then a dependency fails (lock, Keycloak, OpenFGA, mail), or Postgres fails after at least one entry was done | `PartlyDone` 503 "The call stopped part-way: some of its changes may have been made. Sending the same call again is safe." | The entries done stay done; the failing entry is left as the single call's failure leaves it | logic · test_a_failure_part_way_says_some_changes_may_have_been_made(), test_the_reason_keeps_the_cause_and_an_interruption_is_not_wrapped_twice(); web/routes/test_resources · test_a_call_with_lists_says_why_not_and_when_it_stopped_part_way() |
+| LS-4 | The form's checks passed, and then a dependency fails (lock, Keycloak, OpenFGA, mail); or, **changed 2026-12-05 (H-10)**, Postgres or anything unexpected fails once an entry was done **or once the current entry's writes have begun** (`part_way(done, writing=True)`); such an unexpected cause is logged with its traceback (`_partly`) | `PartlyDone` 503 "The call stopped part-way: some of its changes may have been made. Sending the same call again is safe." | The entries done stay done; the failing entry is left as the single call's failure leaves it | logic · test_a_failure_part_way_says_some_changes_may_have_been_made(), test_the_reason_keeps_the_cause_and_an_interruption_is_not_wrapped_twice(); web/routes/test_resources · test_a_call_with_lists_says_why_not_and_when_it_stopped_part_way() |
 | LS-5 | The checks passed, at least one entry is done, and a later entry is refused under its own hold (the app was disabled, the token cut off, a person removed, an item deleted or taken meanwhile) | `PartlyDone` 422, the same words after the reason | The entries done stay done; the rest untouched | test_grant_roles · test_each_person_is_checked_again_under_the_lock_and_a_refusal_part_way_says_some_were_made(); test_invite_each, test_remove_members · test_a_disable_that_lands_part_way_stops_the_rest_and_says_some_were_made() |
 | LS-6 | As LS-5, but the **first** entry is the one refused | The plain refusal (422, or 409 for LS-R6) | None | test_register_resources · test_a_disable_while_waiting_lands_nothing() |
-| LS-7 | Postgres fails before any entry is done | 500 | As the single call's Postgres row | test_delete_resources · "the database, after the store acted" |
+| LS-7 | **Changed 2026-12-05 (H-10).** Postgres (or anything unexpected) fails before any entry is done **and before the first entry's first write**: a read under the first hold | 500 | None: nothing was written | test_register_resources · "the database reading the first item again, before any write"; test_grant_roles, test_revoke_roles, test_remove_members, test_invite_each · their "…, before any write" cases; test_remove_roles_each · test_a_database_failure_before_any_write_is_left_as_it_is() |
+| LS-9 | **New 2026-12-05 (H-10).** No entry is done yet, the first entry's writes have begun, and Postgres or anything unexpected fails (before: 500) | LS-4 (503) | What was written stays, as the single call's failure leaves it. Said also when the very first write itself failed and nothing changed (the safe side, as H-8) | access/application/logic/test_changes · test_a_failure_once_a_write_was_begun_says_some_changes_may_have_been_made(); each form's test_a_failure_in_the_first_…_says_some_changes_may_have_been_made_once_a_write_was_begun(); test_register_resources · test_an_unexpected_error_that_stops_a_call_part_way_is_still_logged_with_its_cause() |
 | LS-8 | The same call is sent again after LS-4 or LS-5 and passes | The form's "done" | The state of the call having succeeded once | each form's test_sent_again_after_a_failure_part_way_the_call_finishes() |
 
 The answer never names which entries were done.
@@ -626,7 +632,7 @@ The answer never names which entries were done.
 | LS-R6 | With an owner: an item is already registered, someone holds a role on it (on record), and the owner does not hold this role on it | `Conflicting` 409; the whole call | None | · an existing item someone else holds a role on refuses the whole call; test_an_existing_item_held_otherwise_refuses_the_whole_call_and_changes_nothing(); web/routes/test_resources · test_registering_items_that_would_take_one_from_someone_answers_409() |
 | LS-R7 | Then, **for each item, under its own hold of the lock**: the lock cannot be had | First item: `Unreachable` 503. Later: LS-4 | Items before it are done | · test_each_item_takes_the_lock_alone_and_every_write_is_under_it() |
 | LS-R8 | Under the hold, LS-R2 to LS-R6 are read again and one refuses | LS-6 for the first item, LS-5 after | | · test_a_disable_while_waiting_lands_nothing(), test_an_item_taken_between_the_checks_and_its_turn_stops_the_call_part_way() |
-| LS-R9 | With an owner: OpenFGA fails writing the grant | LS-4 (503) | PG: this item and its grant record, without effect. Items before it done | · a permission store that fails part-way |
+| LS-R9 | With an owner: OpenFGA fails writing the grant; or (**changed 2026-12-05**, LS-9) Postgres fails storing the item or the grant's record, for the first item too | LS-4 (503) | PG: this item and its grant record, without effect. Items before it done | · a permission store that fails part-way |
 | LS-R10 | Otherwise | `Done` 204 | Per item: PG item row (also when already there); with an owner, PG grant record **then** FGA tuple. An existing item nobody holds a role on, or that the owner already holds the role on, goes through | · every item is registered; and its owner granted the role on each; test_an_existing_item_goes_to_its_owner_only_when_that_takes_nothing_from_anyone(); test_another_apps_items_are_untouched() |
 
 Without an owner nothing reaches OpenFGA and LS-R4 to LS-R6 do not apply.
@@ -637,11 +643,12 @@ One hold of the lock for the whole list (H-4).
 
 | ID | When | Result | State | Test |
 |---|---|---|---|---|
+| LS-D0 | **New 2026-12-05 (H-11).** No item in the list | `Done` 204 after AC-2 to AC-4, read **without** the lock (`Rejected` 422 for a disabled app or an old token) | None; no lock | test_delete_resources · test_an_empty_list_changes_nothing_and_takes_no_lock(); an empty list for a disabled app; an empty list with a token from before the cut-off |
 | LS-D1 | The lock cannot be had | `Unreachable` 503 | None | test_delete_resources · the app's lock cannot be had |
 | LS-D2 | Under the lock: AC-2 to AC-4 | `Rejected` 422 | None | · a token from before the cut-off |
 | LS-D3 | The type is not declared, or **any** item is not registered for this app | `Rejected` 422; none is deleted | None | · one unknown item refuses the whole call; test_one_bad_entry_changes_nothing() |
 | LS-D4 | OpenFGA fails deleting the items' grants (batches of 100) | LS-4 (503) | Every item and every record stays; OpenFGA may have deleted some | · a permission store that is down may have acted; test_a_failure_leaves_every_item_registered_and_every_grant_on_record_so_the_call_can_be_sent_again() |
-| LS-D5 | Postgres fails removing the records | 500 | FGA: the grants are gone. PG: **nothing** removed (one transaction): every item and record stays | · the same test, "the database, after the store acted" |
+| LS-D5 | Postgres fails removing the records. **Changed 2026-12-05 (H-10): was 500** | LS-4 (503) | FGA: the grants are gone. PG: **nothing** removed (one transaction): every item and record stays | · the same test, "the database, after the store acted" |
 | LS-D6 | Otherwise | `Done` 204 | FGA: every grant on the items deleted. Then PG, in one transaction: their grant records and the items | · every item is deleted; test_the_whole_list_is_deleted_under_one_hold_of_the_lock_and_every_write_is_under_it(); test_a_list_delete_that_failed_part_way_succeeds_when_sent_again(); test_another_apps_items_are_untouched() |
 
 #### `grant_roles` (`POST /resources/{type}/{id}/grant`)
@@ -654,7 +661,7 @@ One hold of the lock for the whole list (H-4).
 | LS-G4 | Two or more people: Keycloak fails, or one is not a member, read fresh | `Unreachable` 503, or `Rejected` 422 | None | · an identity system down; one non-member refuses the whole call; test_one_bad_entry_changes_nothing() |
 | LS-G5 | Then, **for each person, under their own hold**: the lock cannot be had, or Keycloak fails reading the person | LS-4 (503), also for the first person | People before are done | · test_each_person_takes_the_lock_alone_and_every_write_is_under_it() |
 | LS-G6 | Under the hold, LS-G1, LS-G2 and the person's membership are read again and one refuses | LS-6 for the first person, LS-5 after | | · test_each_person_is_checked_again_under_the_lock…(), test_each_persons_membership_is_read_again_under_the_lock() |
-| LS-G7 | OpenFGA fails writing a grant | LS-4 (503) | PG: that record stays without effect; this person's earlier roles and the people before are done | · a permission store that fails part-way |
+| LS-G7 | OpenFGA fails writing a grant; or (**changed 2026-12-05**, LS-9) Postgres fails at a record, for the first person too | LS-4 (503) | PG: that record stays without effect; this person's earlier roles and the people before are done | · a permission store that fails part-way |
 | LS-G8 | Otherwise | `Done` 204 | Per person, per role: PG record **then** FGA tuple (GR-7) | · members are granted every role; test_a_call_with_lists_does_what_the_single_grants_do(); test_another_apps_grants_are_untouched() |
 
 #### `revoke_roles` (`POST /resources/{type}/{id}/revoke`)
@@ -663,10 +670,11 @@ One hold of the lock for the whole list.
 
 | ID | When | Result | State | Test |
 |---|---|---|---|---|
+| LS-V0 | **New 2026-12-05 (H-11).** No people, or no roles | `Done` 204 after the checks of LS-V2, read **without** the lock | None; no lock | test_revoke_roles · test_empty_lists_change_nothing_and_take_no_lock(); an empty list for a disabled app |
 | LS-V1 | The lock cannot be had | `Unreachable` 503 | None | test_revoke_roles · the app's lock cannot be had |
 | LS-V2 | Under the lock: AC-2 to AC-4; type not declared or item not registered; a role permits nothing on the type | `Rejected` 422 | None | · an unknown item; one role that permits nothing there refuses the whole call; an empty list for a disabled app |
 | LS-V3 | OpenFGA fails (one call for every tuple) | LS-4 (503) | Every record stays | · a permission store that is down may have acted; test_a_permission_store_that_is_down_leaves_every_grant_on_record() |
-| LS-V4 | Postgres fails removing a record | 500 if it is the first, LS-4 (503) after | FGA: all effects gone. PG: the records not yet removed stay, without effect | · the database failing part-way |
+| LS-V4 | Postgres fails removing a record. **Changed 2026-12-05 (H-10): was 500 for the first record** | LS-4 (503), for the first record too. Postgres failing at the reads before any write: 500 (LS-7) | FGA: all effects gone. PG: the records not yet removed stay, without effect | · the database failing part-way; test_a_failure_before_any_record_is_removed_says_some_changes_may_have_been_made_once_a_write_was_begun() |
 | LS-V5 | Otherwise. People need not be members; a grant never made is fine | `Done` 204 | FGA: the tuples deleted. Then PG: the records, one by one | · every role is taken from every person; people need not be members…; test_one_hold_of_the_lock_covers_every_write() |
 
 #### `invite_each` (`POST /invitations`, `email` a list)
@@ -680,27 +688,31 @@ One hold of the lock for the whole list.
 | IE-5 | Two or more addresses: Keycloak fails, or another account holds one of them as its sign-in name and not as its email (IN-4). Up to two questions to Keycloak for each address | `Unreachable` 503, or `Rejected` 422 "That address cannot be invited: …" | None, nothing counted yet | · an identity system that is down; an address another account holds as its sign-in name refuses the whole call |
 | IE-6 | `invite:<app>:<inbox>` (3 a minute) refuses for one of the addresses | `Limited` 429 | PG: the minute counts taken so far are kept (every attempt counts). No daily count. Nobody invited, no mail | · a limit that is reached; test_every_limit_is_counted_for_each_address_spellings_once() |
 | IE-7 | `inbox-day:<app>:<inbox>` (10) or `invite-day:<app>` (200) refuses for one of the addresses | `Limited` 429 | PG: every daily count taken for this call given back; minute counts kept. Nobody invited | · test_a_limit_that_refuses_one_address_refuses_the_call_gives_back_every_daily_count_and_sends_nothin…() |
-| IE-8 | Then, **for each address, under its own hold**, the steps of IN-2 to IN-16. The lock, Keycloak, OpenFGA or the mail fails | LS-4 (503), also for the first address | Addresses before are invited and keep their daily counts; the failing one is as IN-3, IN-6, IN-9 to IN-11 leave it; its daily counts and those of the addresses after it are given back | · mail that fails part-way; test_each_address_takes_the_lock_alone_and_every_write_is_under_it(); test_sent_again_after_a_failure_part_way_the_call_finishes() |
+| IE-8 | Then, **for each address, under its own hold**, the steps of IN-2 to IN-16. The lock, Keycloak, OpenFGA or the mail fails; or (**changed 2026-12-05**, LS-9) Postgres or anything unexpected fails once this address's account was made or a write begun (reading the grants of someone who left, before any write, for the first address: 500, LS-7) | LS-4 (503), also for the first address | Addresses before are invited and keep their daily counts; the failing one is as IN-3, IN-6, IN-9 to IN-11 leave it; its daily counts and those of the addresses after it are given back | · mail that fails part-way; test_each_address_takes_the_lock_alone_and_every_write_is_under_it(); test_sent_again_after_a_failure_part_way_the_call_finishes() |
 | IE-9 | Under a hold, the app or the roles are read again and refuse | LS-6 for the first address (every daily count given back), LS-5 after (given back for the addresses not invited) | | · test_a_disable_that_lands_part_way_stops_the_rest_and_says_some_were_made() |
 | IE-10 | Otherwise | `InvitedEach` 200 `{"user_ids": {address as given: user ID}}`; every spelling of one address has the same ID | Per address as IN-12 to IN-16; counts kept | · every address is invited; spellings of one address are invited once and each answered; test_a_call_with_a_list_does_what_the_single_invitations_do(); test_inviting_someone_who_left_drops_their_grants_in_that_app_only(); web/routes/test_members · test_inviting_a_list_answers_each_address_and_counts_each_address_given_as_a_change() |
 
 A list of exactly one address skips IE-5 and meets IN-4 under its hold. Two addresses of one inbox (`a@x`, `a+tag@x`)
 are two addresses and count twice against that inbox's caps.
 
-#### `add_roles`, `remove_roles` with several roles (`POST /users/{id}/roles/add`, `/roles/remove`)
+#### `add_roles`, `remove_roles_each` (`POST /users/{id}/roles/add`, `/roles/remove`)
 
 | ID | When | Result | State | Test |
 |---|---|---|---|---|
 | RL-1 | More than 100 different roles | `Rejected` 422 | None | LS-2 |
 | RL-2 | No roles | `Done` 204 after AC-2 to AC-4, read without the lock | None; no lock | access/application/test_add_roles, test_remove_roles · an empty list for a disabled app; an empty list with a token from before the cut-off |
-| RL-3 | Otherwise | As AR-1 to AR-5, or RR-1 to RR-7, for the whole list: every role is checked first; they are added, or removed, in **one** call to Keycloak (all or none). `member` among roles to remove removes the person (RR-5) | As those rows | test_add_roles, test_remove_roles; web/routes/test_members · test_a_role_change_acts_for_the_calling_app() |
+| RL-3 | Otherwise | As AR-1 to AR-5, or RR-1 to RR-7, for the whole list: every role is checked first; they are added, or removed, in **one** call to Keycloak (all or none). `member` among roles to remove removes the person (RR-5): for the answers of a failure then, see RL-4 to RL-6 | As those rows | test_add_roles, test_remove_roles; web/routes/test_members · test_a_role_change_acts_for_the_calling_app() |
+| RL-4 | **New 2026-12-05 (H-10).** `/roles/remove` with `member` among the roles (`remove_roles_each`): the lock cannot be had | `Unreachable` 503 (RR as the single call) | None | access/application/test_remove_roles_each · the app's lock cannot be had |
+| RL-5 | As RL-4, under the lock: Postgres fails reading the person's grants, before any write | 500 | None | · test_a_database_failure_before_any_write_is_left_as_it_is() |
+| RL-6 | As RL-4, once the person's grants began to go: OpenFGA, Postgres or Keycloak fails (RR-2, RR-3, RR-7 for the single call, which keeps its 503, 503 and 500) | `PartlyDone` 503 (LS-4) | As RR-2, RR-3 or RR-7 leaves it: still a member, with fewer or no item grants, or records without effect | · the identity system down once the grants were dropped; the database after the store acted; test_sent_again_after_a_failure_part_way_the_call_finishes() |
+| RL-7 | `/roles/add`, and `/roles/remove` without `member`: Keycloak fails | `Unreachable` 503, the plain one: one call to Keycloak, all or none (H-14) | None, or all (A7) | · the identity system down, without member: one call, all or none |
 
 #### `remove_members` (`POST /members/remove`)
 
 | ID | When | Result | State | Test |
 |---|---|---|---|---|
 | MR-1 | Read without the lock: AC-2 to AC-4 | `Rejected` 422 | None | test_remove_members · a disabled app; a token from before the cut-off |
-| MR-2 | Then, **for each person, under their own hold**, RR-2 to RR-5 for `member`. The lock, OpenFGA or Keycloak fails | LS-4 (503), also for the first person | People before are wholly removed; the failing one is as RR-2 or RR-3 leaves them: still a member, with fewer or no item grants | · a permission store that fails part-way; test_each_person_takes_the_lock_alone_and_every_write_is_under_it() |
+| MR-2 | Then, **for each person, under their own hold**, RR-2 to RR-5 for `member`. The lock, OpenFGA or Keycloak fails; or (**changed 2026-12-05**, LS-9) Postgres fails once the person's grants began to go (reading their grants before any write, for the first person: 500, LS-7) | LS-4 (503), also for the first person | People before are wholly removed; the failing one is as RR-2 or RR-3 leaves them: still a member, with fewer or no item grants | · a permission store that fails part-way; test_each_person_takes_the_lock_alone_and_every_write_is_under_it() |
 | MR-3 | Under a hold, the app is read again and refuses | LS-6 for the first person, LS-5 after | | · test_a_disable_that_lands_part_way_stops_the_rest_and_says_some_were_made() |
 | MR-4 | Otherwise. A stranger or an unknown ID has nothing to remove (RR-4) | `Done` 204 | Per person: FGA then PG item grants, then KC every role of the app | · every person is removed; a stranger has nothing to remove; test_a_call_with_a_list_does_what_the_single_removals_do(); test_another_apps_grants_are_untouched() |
 
@@ -763,7 +775,7 @@ that has a role named `member` through `app-browser`.
 | MO-5 | The refusal page is posted otherwise | MO-3 again | None | no test |
 | MO-6 | Otherwise | Passes: the code is issued | | no test; **live** |
 | MO-7 | A client being registered, before its `member` role exists | Disabled (RG-9), so Keycloak signs nobody in to it; the policy applies from the moment it is enabled | | apps/adapters/test_keycloak_identity · test_a_new_client_is_enabled_only_once_its_member_role_exists() |
-| MO-8 | A realm made before these flows, and `members_only.py` never run | **None of the above applies**: any account signs in (X2 as approved); doorman does not notice (H-6) | | sdk/test_members_only: the script's own behaviour (6 tests) |
+| MO-8 | A realm made before these flows, and `members_only.py` never run | **None of the above applies**: any account signs in (X2, "Left"); doorman does not notice (H-6) | | sdk/test_members_only: the script's own behaviour (6 tests) |
 | MO-9 | A removed member refreshes a token they hold | Keycloak still answers; the tokens carry no role of the app (X3) | | sdk/test_sessions · test_a_renewal_that_says_the_person_left_is_no_access() (the client's side) |
 
 doorman's own reading of membership (CK-6, GR-5, AR-3) counts direct roles only; the difference from MO-3 shows only
@@ -787,22 +799,23 @@ Not a doorman controller: it runs in the app. Tests are in `clients/python/tests
 | SS-10 | `finish` otherwise | A new random session ID in the cookie (replacing the sign-in cookie); the tokens in the store under a digest of the ID, for as long as Keycloak would renew them | Store | test_each_sign_in_is_a_new_session(), test_finish_exchanges_the_code_with_the_verifier_and_the_apps_secret(), test_the_store_given_is_used_and_holds_no_session_id_as_its_key() |
 | SS-11 | `user`: the method is not `GET`, `HEAD` or `OPTIONS`, and there is not exactly one `Origin` header equal to the app's origin. Checked **first** | `NotAllowed` | None; the session is not read | test_a_change_from_another_origin_is_refused_before_the_session_is_read(), test_a_forged_request_is_refused_even_without_a_session(), test_two_origin_headers_are_refused() |
 | SS-12 | `user`: no session cookie of the right form, two different ones, a cookie header over 16 KiB, or nothing in the store | `Unauthenticated` | None | test_a_malformed_or_unknown_cookie_is_simply_not_signed_in(), test_two_different_session_cookies_are_not_signed_in(), test_a_cookie_header_past_its_cap_is_not_read(), test_a_session_idle_past_keycloaks_limit_is_gone() |
-| SS-13 | `user`: the access token is about to expire, and Keycloak refuses the renewal | `Unauthenticated`; the session is forgotten, unless another process stored newer tokens meanwhile (those are used) | Store | test_a_renewal_keycloak_refuses_ends_the_session(), test_a_refused_renewal_uses_the_tokens_another_process_just_stored() |
+| SS-13 | `user`: the access token is about to expire, and Keycloak refuses the renewal | `Unauthenticated`; the session is forgotten, unless another process stored newer tokens meanwhile (those are used). **Known limit, left open by the owner 2026-12-05:** tokens another process stores between this read and the delete are deleted with it: the person is signed out, nobody is let in | Store | test_a_renewal_keycloak_refuses_ends_the_session(), test_a_refused_renewal_uses_the_tokens_another_process_just_stored() |
 | SS-14 | As SS-13, but Keycloak cannot be reached or refuses the app's credentials | `DoormanError`; the session is kept | None | test_keycloak_out_of_reach_keeps_the_session_for_later(), test_the_apps_credentials_refused_keep_the_session() |
-| SS-15 | As SS-13, Keycloak renews, and the session was ended meanwhile | `Unauthenticated`; nothing written back | None | test_a_renewal_does_not_bring_back_a_session_ended_meanwhile() |
+| SS-15 | As SS-13, Keycloak renews, and the session was ended meanwhile, in this process or another on the same store. **Changed 2026-12-05 (H-12, the owner's decision):** the tokens are written back with the store's `replace`, which keeps them only if the key still holds a value, in one step | `Unauthenticated`; nothing written back | None | test_a_renewal_does_not_bring_back_a_session_ended_meanwhile(), test_a_session_another_process_ends_during_a_renewal_is_not_written_back(), test_the_memory_store_replaces_only_a_value_it_still_holds() |
 | SS-16 | `user` otherwise (renewed first when about to expire; one renewal at a time for one session) | The `Principal` of the stored access token, if it passes the client's check; `NoAccess` when it carries no `member` | Store, on renewal | test_a_token_about_to_expire_is_renewed_and_kept(), test_a_token_with_time_left_is_not_renewed(), test_requests_at_once_on_one_session_renew_it_once_and_leave_no_lock_behind(), test_a_slow_renewal_of_one_session_does_not_hold_up_another(), test_a_renewal_that_says_the_person_left_is_no_access() |
-| SS-17 | `end`, with or without a session, with or without Keycloak | Keycloak's sign-out address (returning to `home_url` when there is one) and a cookie that clears the session's; never an error | Store: the session forgotten; Keycloak asked to end its own (a failure is logged) | test_end_forgets_the_session_ends_keycloaks_and_gives_its_sign_out_address(), test_end_without_a_session_still_clears_the_cookie(), test_end_works_when_keycloak_cannot_be_reached(), test_end_waits_for_a_renewal_under_way_and_nothing_is_written_back() |
+| SS-17 | `end`, with or without a session, with or without Keycloak | Keycloak's sign-out address (returning to `home_url` when there is one) and a cookie that clears the session's; never an error. **Changed 2026-12-05 (H-13):** when the issuer was not given, is not yet learned and cannot be asked for, the address is `home_url`, else the root of the app's own origin, else `/` | Store: the session forgotten; Keycloak's ended when it can be reached | test_end_forgets_the_session_ends_keycloaks_and_gives_its_sign_out_address(), test_end_without_a_session_still_clears_the_cookie(), test_end_works_when_keycloak_cannot_be_reached(), test_end_works_when_the_issuer_is_not_yet_known_and_keycloak_cannot_be_reached() (2 cases) |
+| SS-18 | **New 2026-12-05 (H-12).** The client is made with a store that has no `replace` | `TypeError` when it is made | None | test_a_store_without_replace_is_refused_when_the_client_is_made() |
 
 ### 7.9 Lists: locks and order of writes
 
 | Form | Checks before any lock | Holds of the lock | Order of writes | After a failure |
 |---|---|---|---|---|
 | Register | app, type, IDs, owner's role, owner a member, no item taken | One per item; everything read again under it | PG item → (owner) PG record → FGA tuple | Items before are whole; the failing item may be registered with a record without effect |
-| Delete | none (all under the lock) | **One for the list** | FGA tuples of all items → PG records and items, one transaction | Every item and record stays |
+| Delete | none (all under the lock; an empty list: the app only, no lock) | **One for the list** | FGA tuples of all items → PG records and items, one transaction | Every item and record stays |
 | Grant | app, item, roles; members if two or more people | One per person; everything read again under it | per role: PG record → FGA tuple | People before are whole; a record without effect for the failing grant |
-| Revoke | none (all under the lock) | **One for the list** | FGA tuples, one call → PG records one by one | Records without effect |
+| Revoke | none (all under the lock; no people or no roles: the same checks, no lock) | **One for the list** | FGA tuples, one call → PG records one by one | Records without effect |
 | Invite | addresses, app, roles; sign-in names if two or more; then the caps | One per address (inside the single invitation) | as "Invite" in 5.5 | Addresses before are invited; daily counts of the rest given back |
-| Add or remove roles | (empty list: app only) | One | one KC call | Nothing, or all |
+| Add or remove roles | (empty list: app only) | One | one KC call; with `member` among roles to remove, as "Remove `member`" in 5.5 | Nothing, or all; with `member`: still a member, with fewer or no item grants (RL-6) |
 | Remove members | app | One per person | as "Remove `member`" in 5.5 | People before are wholly removed; the failing one is still a member |
 
 The rule of 5.5 holds in every row: the record in Postgres never shows less than OpenFGA holds. Under each hold the
@@ -810,11 +823,16 @@ app's disabled flag and cut-off are read again (5.1), so a disable, renewal or r
 rest (LS-5). A list delete or revoke keeps every other change of the app, and an operator's disable or renewal,
 waiting for the whole list (H-4).
 
+**Changed 2026-12-05 (H-10).** In every form the writes of a hold sit in `part_way(done, writing=True)`: whatever
+fails from the hold's first write on is answered LS-4, "some of its changes may have been made", for the first entry
+too. A failure before the first write of the first entry keeps its plain answer (the refusal, the plain 503 where
+the lock is outside `part_way`, or 500 for Postgres), and nothing was written. The single calls are unchanged.
+
 ### 7.10 Counts for this section
 
 | | |
 |---|---|
-| New operations | 9: `read_definition`; `check_each`, `list_allowed`, `register_resources`, `delete_resources`, `grant_roles`, `revoke_roles`, `invite_each`, `remove_members` |
-| New rows | 110: body limit 4; lists shared 8, register 10, delete 6, grant 8, revoke 5, invite 10, roles 3, remove members 4; `check_each` 8; `list_allowed` 11; `read_definition` 3; members-only 9; sessions 17; and RG-10, UP-13, IT-6 and the `branding` row in sections 2.1, 2.2, 2.3, 2.8 |
+| New operations | 10: `read_definition`; `check_each`, `list_allowed`, `register_resources`, `delete_resources`, `grant_roles`, `revoke_roles`, `invite_each`, `remove_members`, `remove_roles_each` |
+| New rows | 119: body limit 4; lists shared 9, register 10, delete 7, grant 8, revoke 6, invite 10, roles 7, remove members 4; `check_each` 8; `list_allowed` 11; `read_definition` 3; members-only 9; sessions 18; and RG-10, UP-13, IT-6 and the `branding` row in sections 2.1, 2.2, 2.3, 2.8 |
 | Rows with no automated test | LA-11, MO-1 (in part), MO-3 to MO-6; the theme's second check of branding (2.8) |
 | Checked live for this section | Nothing: the running stack was not used |

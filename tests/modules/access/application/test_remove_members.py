@@ -6,7 +6,7 @@ from app.modules.access.contract import Done, PartlyDone, Rejected, RemoveMember
 from app.modules.access.domain.errors import PART_WAY
 from tests.fakes.access import FakeDirectory, FakeRecords, FakeRelations
 from tests.fakes.locks import FakeLocks
-from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller
+from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller, outcome
 from tests.modules.access.builders import ANA, BO, INVOICE, a_catalog, a_grant, a_person
 
 STRANGER = UserId("00000000-0000-0000-0000-00000000000c")
@@ -104,3 +104,23 @@ def test_another_apps_grants_are_untouched():
         RemoveMembers("reports", (ANA,))
     )
     assert records.grants == {("billing", grant) for grant in GRANTS}
+
+
+@pytest.mark.parametrize(
+    "records, then",
+    [
+        pytest.param(
+            FailsAfter(FakeRecords([INVOICE], GRANTS), "remove_grant", 0, RuntimeError),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="the database at the first person's first record, after the store acted",
+        ),
+        pytest.param(
+            FailsAfter(FakeRecords([INVOICE], GRANTS), "grants_of", 0, RuntimeError),
+            RuntimeError,
+            id="the database reading the first person's grants, before any write",
+        ),
+    ],
+)
+def test_a_failure_in_the_first_removal_says_some_changes_may_have_been_made_once_a_write_was_begun(records, then):
+    access = controller(people=GIVEN["people"], records=records, relations=FakeRelations(GRANTS))
+    assert outcome(lambda: access.remove_members(BOTH)) == then

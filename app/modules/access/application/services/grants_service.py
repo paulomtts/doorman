@@ -70,24 +70,29 @@ class GrantsService:
         for resource in resources:
             with self._turn(app, done):
                 catalog = self._registrable(app, kind, (resource,), owner, role, issued_at)
-                self._records.add_resource(app, resource)
-                if owner is not None:
-                    self._write(catalog, Grant(resource, owner, role or ""))
+                with part_way(done, writing=True):
+                    self._records.add_resource(app, resource)
+                    if owner is not None:
+                        self._write(catalog, Grant(resource, owner, role or ""))
             done.append(resource.id)
 
     def delete_each(self, app: str, kind: str, ids: tuple[str, ...], issued_at: int) -> None:
         """Deletes each item as `delete_resource` would, under one hold of the app's lock: every item must be registered,
         or none is deleted. Their grants leave the permission store first, then doorman's records of the items and their
         grants go in one transaction, so a failure leaves every item registered and the same call can be sent again.
-        The one hold keeps the app's other changes waiting for the whole list."""
+        The one hold keeps the app's other changes waiting for the whole list. An empty list reads only the app, without
+        the lock, and changes nothing."""
         resources = tuple(Resource(kind, id) for id in dict.fromkeys(ids))
         bounded(len(resources))
+        if not resources:
+            open_to(self._catalogs.get(app), issued_at)
+            return
         with self._locks.hold(app):
             catalog = open_to(self._catalogs.get(app), issued_at)
             for resource in resources:
                 self._registered(catalog, resource)
             grants = tuple(grant for resource in resources for grant in self._records.grants_on(app, resource))
-            with part_way([]):
+            with part_way([], writing=True):
                 self._relations.delete(catalog, grants)
                 self._records.remove_resources(app, resources)
 
@@ -114,22 +119,26 @@ class GrantsService:
                     for role in roles:
                         catalog.require_item_role(role, resource.type)
                     self._member(catalog, user)
-                    for role in roles:
-                        self._write(catalog, Grant(resource, user, role))
+                    with part_way(done, writing=True):
+                        for role in roles:
+                            self._write(catalog, Grant(resource, user, role))
                 done.append(user)
 
     def revoke_each(self, app: str, resource: Resource, users: tuple[UserId, ...], roles: tuple[str, ...], issued_at: int) -> None:
         """Takes every role from every person on one item, as `revoke` would, under one hold of the app's lock: the
-        effects go in one call to the permission store, then the records. Revoking is repeatable."""
+        effects go in one call to the permission store, then the records. Revoking is repeatable. With no people or no
+        roles, the same checks are read without the lock, and nothing changes."""
         users, roles = tuple(dict.fromkeys(users)), tuple(dict.fromkeys(roles))
         bounded(len(users) * len(roles))
-        with self._locks.hold(app):
+        with self._locks.hold(app) if users and roles else nullcontext():
             catalog = self._registered(open_to(self._catalogs.get(app), issued_at), resource)
             for role in roles:
                 catalog.require_item_role(role, resource.type)
             grants = tuple(Grant(resource, user, role) for user in users for role in roles)
+            if not grants:
+                return
             done: list[str] = []
-            with part_way(done):
+            with part_way(done, writing=True):
                 self._relations.delete(catalog, grants)
                 for grant in grants:
                     self._records.remove_grant(app, grant)

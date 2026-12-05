@@ -1,4 +1,4 @@
-"""Where `doorman.sessions` keeps signed-in people's tokens: any object with three async methods, in memory by default."""
+"""Where `doorman.sessions` keeps signed-in people's tokens: any object with four async methods, in memory by default."""
 
 import time
 from typing import Protocol
@@ -7,6 +7,9 @@ from typing import Protocol
 class Store(Protocol):
     """A key-value store with expiry, shared by every process of the app when there are several (Redis, a database
     table). It holds people's tokens, so it is as sensitive as the app's secret. Keys are digests, never session IDs.
+
+    `replace` must check and write in one step, as one command or one statement, never a read then a write: a renewal
+    writes its tokens back with it, so a session another process ended meanwhile stays ended.
 
     Example:
         ```python
@@ -19,6 +22,9 @@ class Store(Protocol):
 
             async def delete(self, key: str) -> None:
                 await redis.delete(key)
+
+            async def replace(self, key: str, value: str, seconds: int) -> bool:
+                return bool(await redis.set(key, value, ex=seconds, xx=True))
 
         doorman = Doorman(definition, store=RedisStore())
         ```
@@ -34,6 +40,11 @@ class Store(Protocol):
 
     async def delete(self, key: str) -> None:
         """Forgets the key; nothing happens when there is none."""
+        ...
+
+    async def replace(self, key: str, value: str, seconds: int) -> bool:
+        """Keeps `value` for `seconds` only if the key holds a value that has not expired, in one step that no other
+        process's `delete` can come between, and says whether it did. A key with no value is left without one."""
         ...
 
 
@@ -79,6 +90,15 @@ class MemoryStore:
     async def delete(self, key: str) -> None:
         """Forgets the key; nothing happens when there is none."""
         self._kept.pop(key, None)
+
+    async def replace(self, key: str, value: str, seconds: int) -> bool:
+        """Keeps `value` for `seconds` only if the key holds a value that has not expired, and says whether it did. It
+        does not wait between the two, so nothing else in this process comes between them."""
+        _, until = self._kept.pop(key, (None, 0.0))
+        if time.monotonic() >= until:
+            return False
+        self._kept[key] = (value, time.monotonic() + seconds)
+        return True
 
     def _drop_expired(self) -> None:
         now = time.monotonic()

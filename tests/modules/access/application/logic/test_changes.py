@@ -11,9 +11,9 @@ def test_a_call_makes_at_most_a_hundred_changes():
         bounded(MOST_CHANGES + 1)
 
 
-def fail(error: Exception, done: list[str]) -> Exception:
+def fail(error: Exception, done: list[str] | None, writing: bool = False) -> Exception:
     try:
-        with part_way(done):
+        with part_way(done, writing):
             raise error
     except Exception as raised:
         return raised
@@ -32,6 +32,24 @@ def fail(error: Exception, done: list[str]) -> Exception:
 )
 def test_a_failure_part_way_says_some_changes_may_have_been_made(error, done, interrupted):
     raised = fail(error, done)
+    assert isinstance(raised, Interrupted) is interrupted
+    if interrupted:
+        assert (raised.done, raised.reason.endswith(PART_WAY)) == (tuple(done), True)
+    else:
+        assert raised is error
+
+
+@pytest.mark.parametrize(
+    "error, done, interrupted",
+    [
+        pytest.param(KeyError("x"), [], True, id="any error once a write was begun says some may have been made"),
+        pytest.param(NotMember(), [], True, id="a refusal once a write was begun says some may have been made"),
+        pytest.param(KeyError("x"), None, False, id="a call without lists leaves every error as it is"),
+        pytest.param(Unavailable(), None, False, id="a call without lists leaves a dependency's failure as it is"),
+    ],
+)
+def test_a_failure_once_a_write_was_begun_says_some_changes_may_have_been_made(error, done, interrupted):
+    raised = fail(error, done, writing=True)
     assert isinstance(raised, Interrupted) is interrupted
     if interrupted:
         assert (raised.done, raised.reason.endswith(PART_WAY)) == (tuple(done), True)

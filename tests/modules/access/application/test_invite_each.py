@@ -6,7 +6,7 @@ from app.modules.access.contract import Invite, InvitedEach, InviteEach, Limited
 from app.modules.access.domain.errors import PART_WAY
 from tests.fakes.access import FakeDirectory, FakeQuotas, FakeRecords, FakeRelations
 from tests.fakes.locks import FakeLocks
-from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller
+from tests.modules.access.application.helpers import ChangesOnTake, FailsAfter, World, WritesLocked, controller, outcome
 from tests.modules.access.builders import ANA, INVOICE, a_catalog, a_grant, a_person
 
 NEW, KNOWN = "new@example.com", "ana@example.com"
@@ -166,3 +166,30 @@ def test_a_call_that_fails_unexpectedly_gives_back_every_daily_count():
     with pytest.raises(RuntimeError):
         controller(directory=Broken(), quotas=quotas).invite_each(BOTH)
     assert quotas.kept() == []
+
+
+LEFT = dict(people=[a_person(roles=())], emails={KNOWN: ANA}, relations=FakeRelations([a_grant()]))
+
+
+@pytest.mark.parametrize(
+    "given, then",
+    [
+        pytest.param(
+            dict(LEFT, records=FailsAfter(FakeRecords([INVOICE], [a_grant()]), "remove_grant", 0, RuntimeError)),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="the database dropping the grants of someone who left, after the store acted",
+        ),
+        pytest.param(
+            dict(directory=FailsAfter(FakeDirectory(), "person", 0, RuntimeError)),
+            PartlyDone(f"A dependency is unavailable. {PART_WAY}", True, ()),
+            id="an unexpected error once a new account was made",
+        ),
+        pytest.param(
+            dict(LEFT, records=FailsAfter(FakeRecords([INVOICE], [a_grant()]), "grants_of", 0, RuntimeError)),
+            RuntimeError,
+            id="the database reading the grants of someone who left, before any write",
+        ),
+    ],
+)
+def test_a_failure_in_the_first_address_says_some_changes_may_have_been_made_once_a_write_was_begun(given, then):
+    assert outcome(lambda: controller(**given).invite_each(InviteEach("billing", (KNOWN, NEW)))) == then
