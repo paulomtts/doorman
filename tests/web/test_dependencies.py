@@ -62,6 +62,8 @@ def limits_only(prefix):
         pytest.param("list-app:billing", 10, "get", "/grants", True, id="listings by one app"),
         pytest.param("logs-ip:", 600, "post", "/logs", False, id="log pushes from an address, before the token is read"),
         pytest.param("logs-app:billing", 300, "post", "/logs", True, id="log pushes by one app"),
+        pytest.param("credits-ip:", 12000, "post", "/credits/take", False, id="credit calls from an address, before the token is read"),
+        pytest.param("credits-app:billing", 6000, "post", "/credits/take", True, id="credit calls by one app"),
     ],
 )
 def test_each_kind_of_caller_has_its_own_limit(client, prefix, allowed, method, path, authenticates):
@@ -80,6 +82,7 @@ BODIES = {
     "/registration-tokens": {"name": "billing"},
     "/apps": {"name": "billing", "redirect_uris": []},
     "/invitations": {"email": "Ana@Example.com"},
+    "/credits/take": {"amounts": {"ai": 1}},
     "/check": {
         "user_id": "00000000-0000-0000-0000-00000000000a",
         "permission": "invoice:view",

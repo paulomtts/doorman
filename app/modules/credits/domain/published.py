@@ -19,6 +19,18 @@ class Balance:
 
 
 @dataclass(frozen=True)
+class NewBalances:
+    """Balances to make, all with the same settings, or to set again when they exist."""
+
+    names: tuple[str, ...]
+    capacity: int
+    refill: Refill = Refill()
+    """How they refill; never, unless it says otherwise."""
+    start: int | None = None
+    """What a new balance begins with; full when None. A balance that exists keeps its amount."""
+
+
+@dataclass(frozen=True)
 class Answer:
     """What a take, give or charge did: whether it went through, and what each balance named holds after it."""
 

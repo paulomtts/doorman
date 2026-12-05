@@ -7,6 +7,7 @@ from app.modules.credits.contract import (
     CreateBalances,
     GiveCredits,
     Missing,
+    NewBalances,
     ReadBalances,
     Rejected,
     Short,
@@ -74,8 +75,14 @@ from tests.modules.credits.builders import HOURLY_100, a_balance
         pytest.param(
             dict(balances=[a_balance()]),
             TakeCredits("billing", {"ai": 1}, key="k" * 101),
-            Rejected("A key is 1 to 100 characters."),
+            Rejected("A key is 1 to 100 characters, with no control characters."),
             id="a key over 100 characters is refused",
+        ),
+        pytest.param(
+            dict(balances=[a_balance()]),
+            TakeCredits("billing", {"ai": 1}, key="a\x00b"),
+            Rejected("A key is 1 to 100 characters, with no control characters."),
+            id="a key with a null character is refused",
         ),
         pytest.param(dict(down=True), TakeCredits("billing", {"ai": 1}), Unreachable(), id="the database is down"),
     ],
@@ -101,7 +108,7 @@ def test_a_refused_take_leaves_no_key():
 def test_another_app_s_balance_of_the_same_name_is_untouched():
     balances = billing_s(a_balance(amount=10))
     credits = controller(balances)
-    credits.create(CreateBalances("reports", ("ai",), 5, Refill()))
+    credits.create(CreateBalances("reports", NewBalances(("ai",), 5, Refill())))
     assert credits.take(TakeCredits("reports", {"ai": 5})) == Taken({"ai": 0})
     assert credits.read(ReadBalances("billing", ("ai",))).balances == (a_balance(amount=10),)
 

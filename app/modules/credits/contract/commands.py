@@ -1,18 +1,14 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from app.kernel.refill import Refill
+from app.modules.credits.domain.published import NewBalances
 
 
 @dataclass(frozen=True)
 class CreateBalances:
     app: str
     """The calling app, as its token names it; every command acts on its own balances only."""
-    names: tuple[str, ...]
-    capacity: int
-    refill: Refill
-    start: int | None = None
-    """What a new balance begins with; full when None. A balance that exists keeps its amount."""
+    balances: NewBalances
 
 
 @dataclass(frozen=True)

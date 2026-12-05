@@ -49,9 +49,10 @@ class BalanceRules:
 
     @staticmethod
     def check_key(key: str | None) -> None:
-        """No key, or one of 1 to `LONGEST_KEY` characters."""
-        if key is not None and not (isinstance(key, str) and 1 <= len(key) <= LONGEST_KEY):
-            raise BalanceInvalid(f"A key is 1 to {LONGEST_KEY} characters.")
+        """No key, or one of 1 to `LONGEST_KEY` characters with no control characters, which the database would
+        refuse."""
+        if key is not None and not (isinstance(key, str) and 1 <= len(key) <= LONGEST_KEY and not BalanceRules._controls(key)):
+            raise BalanceInvalid(f"A key is 1 to {LONGEST_KEY} characters, with no control characters.")
 
     @staticmethod
     def check_page(prefix: str, after: str | None) -> None:

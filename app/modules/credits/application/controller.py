@@ -41,7 +41,7 @@ class CreditsController:
 
     def create(self, command: CreateBalances) -> CreateBalancesResult:
         try:
-            self._balances.create(command.app, command.names, command.capacity, command.refill, command.start)
+            self._balances.create(command.app, command.balances)
         except BalanceInvalid as error:
             return Rejected(error.reason)
         except TooManyBalances as error:

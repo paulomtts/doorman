@@ -27,4 +27,4 @@ class OverCapacity(DomainError):
 
 
 class TooManyBalances(DomainError):
-    reason = f"An app may hold at most {MOST_BALANCES} balances."
+    reason = f"An app may hold {MOST_BALANCES:,} balances at most."

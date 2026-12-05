@@ -28,7 +28,7 @@ from app.modules.credits.contract.results import (
     Taken,
     Unreachable,
 )
-from app.modules.credits.domain.published import MOST_A_PAGE, MOST_BALANCES, MOST_ENTRIES, Answer, Balance
+from app.modules.credits.domain.published import MOST_A_PAGE, MOST_BALANCES, MOST_ENTRIES, Answer, Balance, NewBalances
 
 __all__ = [
     "MOST_A_PAGE",
@@ -54,6 +54,7 @@ __all__ = [
     "ListBalances",
     "ListBalancesResult",
     "Missing",
+    "NewBalances",
     "ReadBalances",
     "ReadBalancesResult",
     "Rejected",

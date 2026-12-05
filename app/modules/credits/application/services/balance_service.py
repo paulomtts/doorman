@@ -2,10 +2,9 @@ from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from app.kernel.logic.refill import MICRO
-from app.kernel.refill import Refill
 from app.kernel.time import Clock
 from app.modules.credits.application.ports.balances import Balances
-from app.modules.credits.domain.published import MOST_A_PAGE, Answer, Balance
+from app.modules.credits.domain.published import MOST_A_PAGE, Answer, Balance, NewBalances
 from app.modules.credits.domain.rules import BalanceRules
 
 
@@ -15,10 +14,10 @@ class BalanceService:
     def __init__(self, balances: Balances, clock: Clock):
         self._balances, self._clock = balances, clock
 
-    def create(self, app: str, names: Sequence[str], capacity: int, refill: Refill, start: int | None) -> None:
-        BalanceRules.check_names(names)
-        BalanceRules.check_settings(capacity, refill, start)
-        self._balances.create(app, tuple(names), capacity, refill, start, self._now())
+    def create(self, app: str, balances: NewBalances) -> None:
+        BalanceRules.check_names(balances.names)
+        BalanceRules.check_settings(balances.capacity, balances.refill, balances.start)
+        self._balances.create(app, tuple(balances.names), balances.capacity, balances.refill, balances.start, self._now())
 
     def move(self, app: str, kind: Literal["take", "give", "charge"], amounts: Mapping[str, int], key: str | None) -> Answer:
         """`kind` is "take", "give" or "charge"."""
