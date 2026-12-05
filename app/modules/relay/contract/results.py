@@ -1,0 +1,76 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from app.modules.relay.contract.views import DeliveryView
+from app.modules.relay.domain.values import DeliveryId
+
+
+@dataclass(frozen=True)
+class Sent:
+    ids: Mapping[str, DeliveryId]
+    """The job queued for each app sent to."""
+    charged: Mapping[str, int]
+    """The credits taken from each balance; empty when none was."""
+
+
+@dataclass(frozen=True)
+class Unknown:
+    """No such app, or one that does not take this job from the sender; no such delivery among the sender's. The
+    caller cannot tell which."""
+
+
+@dataclass(frozen=True)
+class Short:
+    retry_after: int | None
+    """Seconds until the balances would have enough; None when one never will by itself."""
+
+
+@dataclass(frozen=True)
+class Full:
+    """A receiver has as many deliveries waiting as it may, in all or from this sender."""
+
+
+@dataclass(frozen=True)
+class TooLarge:
+    """The payload is over 64 KiB once encoded."""
+
+
+@dataclass(frozen=True)
+class Rejected:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Refused:
+    """The sender is disabled, or its token was issued before its last cut-off."""
+
+
+@dataclass(frozen=True)
+class Unreachable:
+    pass
+
+
+@dataclass(frozen=True)
+class DeliveriesRead:
+    deliveries: tuple[DeliveryView, ...]
+    """In the order named, each once."""
+
+
+@dataclass(frozen=True)
+class DeliveriesListed:
+    deliveries: tuple[DeliveryView, ...]
+    """In ID order."""
+    next: DeliveryId | None
+    """The ID to list after for the next page; None on the last one."""
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    ids: tuple[DeliveryId, ...]
+    """Those of the IDs named that were waiting and are now cancelled; any other was not."""
+
+
+SendJobsResult = Sent | Unknown | Short | Full | TooLarge | Rejected | Refused | Unreachable
+ReadDeliveriesResult = DeliveriesRead | Unknown | Rejected | Unreachable
+ListDeliveriesResult = DeliveriesListed | Rejected | Unreachable
+CancelDeliveriesResult = Cancelled | Rejected | Unreachable
