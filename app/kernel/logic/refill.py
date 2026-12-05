@@ -21,7 +21,8 @@ def refilled(amount: int, capacity: int, refill: Refill, at: int, now: int) -> t
 
 def wait_for(amount: int, wanted: int, capacity: int, refill: Refill, at: int, now: int) -> int | None:
     """Whole seconds, rounded up and at least 1, until the amount reaches `wanted`, or None if it never will by
-    itself."""
+    itself. Meant for after a take was refused, when the amount as of `now` is below `wanted`: called when it already
+    reaches `wanted`, it still answers 1 (or None under `never`), not 0."""
     if wanted > capacity or refill.mode not in (STEADY, DAILY, WEEKLY, MONTHLY):
         return None
     amount, at = refilled(amount, capacity, refill, at, now)
@@ -35,11 +36,12 @@ def wait_for(amount: int, wanted: int, capacity: int, refill: Refill, at: int, n
 
 def resettled(amount: int, capacity: int, refill: Refill, at: int, now: int, new_capacity: int, new_refill: Refill) -> tuple[int, int]:
     """The amount and refill clock of an existing balance given new settings: untouched when they are the same;
-    otherwise what the old settings earned up to `now`, cut to the new capacity, with the clock starting at `now`."""
+    otherwise what the old settings earned up to `now`, cut to the new capacity, with the clock starting at `now`. A
+    clock that reads earlier than `at` leaves the clock at `at`, so time already paid out is not earned again."""
     if capacity == new_capacity and refill == new_refill:
         return amount, at
     amount, _ = refilled(amount, capacity, refill, at, now)
-    return min(amount, new_capacity), now
+    return min(amount, new_capacity), max(at, now)
 
 
 def _steady(amount: int, capacity: int, refill: Refill, at: int, now: int) -> tuple[int, int]:

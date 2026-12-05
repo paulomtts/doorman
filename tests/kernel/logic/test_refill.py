@@ -84,14 +84,36 @@ NOW = T + s(360)
 
 
 @pytest.mark.parametrize(
-    "amount, capacity, refill, new_capacity, new_refill, expected",
+    "amount, capacity, refill, at, now, new_capacity, new_refill, expected",
     [
-        pytest.param(40, OLD_CAPACITY, OLD_REFILL, OLD_CAPACITY, OLD_REFILL, (40, T), id="nothing at all"),
-        pytest.param(40, OLD_CAPACITY, OLD_REFILL, 200, OLD_REFILL, (50, NOW), id="refill earned first, then the clock starts now"),
-        pytest.param(40, OLD_CAPACITY, OLD_REFILL, 30, OLD_REFILL, (30, NOW), id="cut to the new capacity"),
-        pytest.param(-9, OLD_CAPACITY, OLD_REFILL, OLD_CAPACITY, Refill(), (1, NOW), id="a new refill"),
-        pytest.param(-9, OLD_CAPACITY, Refill(), 50, Refill(), (-9, NOW), id="a debt is kept"),
+        pytest.param(40, OLD_CAPACITY, OLD_REFILL, T, NOW, OLD_CAPACITY, OLD_REFILL, (40, T), id="nothing at all"),
+        pytest.param(40, OLD_CAPACITY, OLD_REFILL, T, NOW, 200, OLD_REFILL, (50, NOW), id="refill earned first, then the clock starts now"),
+        pytest.param(40, OLD_CAPACITY, OLD_REFILL, T, NOW, 30, OLD_REFILL, (30, NOW), id="cut to the new capacity"),
+        pytest.param(-9, OLD_CAPACITY, OLD_REFILL, T, NOW, OLD_CAPACITY, Refill(), (1, NOW), id="a new refill"),
+        pytest.param(-9, OLD_CAPACITY, Refill(), T, NOW, 50, Refill(), (-9, NOW), id="a debt is kept"),
+        pytest.param(
+            40,
+            OLD_CAPACITY,
+            OLD_REFILL,
+            T + s(36),
+            T,
+            200,
+            OLD_REFILL,
+            (40, T + s(36)),
+            id="a clock that reads earlier does not move the clock back",
+        ),
+        pytest.param(
+            5,
+            OLD_CAPACITY,
+            Refill(DAILY),
+            T - s(1),
+            T + s(5),
+            50,
+            Refill(DAILY),
+            (50, T + s(5)),
+            id="a reset that passed fills first, then is cut to the new capacity",
+        ),
     ],
 )
-def test_resettled(amount, capacity, refill, new_capacity, new_refill, expected):
-    assert resettled(amount, capacity, refill, T, NOW, new_capacity, new_refill) == expected
+def test_resettled(amount, capacity, refill, at, now, new_capacity, new_refill, expected):
+    assert resettled(amount, capacity, refill, at, now, new_capacity, new_refill) == expected
