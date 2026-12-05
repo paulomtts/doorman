@@ -7,9 +7,9 @@ import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import Busy, SweepQueue, Swept, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, EXPIRED, PENDING, Subscription
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EVENT, EXPIRED, FAILED, PENDING, Subscription
 from tests.fakes.relay import FakeQueue
-from tests.modules.relay.application.helpers import PEERS, controller, queued
+from tests.modules.relay.application.helpers import PEERS, balance, controller, queued
 from tests.modules.relay.builders import NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
 
 PAST = NOW_S
@@ -134,6 +134,7 @@ def test_a_sweep_forgets_what_is_old():
     "failing, recorded",
     [
         pytest.param("cancel_route", [1], id="expired ones, when cancelling fails"),
+        pytest.param("refund_publications", [1, 2], id="expired and cancelled ones, when refunding publications fails"),
         pytest.param("forget", [1, 2], id="expired and cancelled ones, when forgetting fails"),
     ],
 )
@@ -141,3 +142,47 @@ def test_what_a_failed_sweep_already_made_final_is_recorded(failing, recorded):
     queue, outcomes = FakeQueue(queued=[queued(1, expires_at=PAST), queued(2)], failing={failing}), Mock(spec=Outcomes)
     assert controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue()) == Unreachable()
     assert outcomes.record.call_args_list == [((queue.rows[an_id(n)],),) for n in recorded]
+
+
+LABELS = ("billing", "labels")
+PAID = {"labels": 2}
+
+
+def test_what_expired_and_cancelled_jobs_spent_is_given_back_once():
+    queue = FakeQueue(
+        queued=[queued(1, expires_at=PAST, spent=PAID), queued(2, sender="shop", name="print-label", spent=PAID)],
+        credits={LABELS: balance(5), ("shop", "labels"): balance(5)},
+    )
+    relay = controller(peers=(a_peer(accepts={}), *PEERS[1:]), queue=queue)
+    assert [relay.sweep(SweepQueue()), relay.sweep(SweepQueue())] == [Swept(1, 1), Swept(0, 0)]
+    assert (queue.credits[LABELS][0], queue.credits["shop", "labels"][0]) == (7, 7)
+
+
+def test_a_refund_never_passes_capacity_and_one_to_a_deleted_balance_is_dropped():
+    queue = FakeQueue(queued=[queued(1, expires_at=PAST, spent={"labels": 2, "gone": 1})], credits={LABELS: balance(9)})
+    controller(queue=queue).sweep(SweepQueue())
+    assert queue.credits == {LABELS: balance(10)}
+
+
+@pytest.mark.parametrize(
+    "first, refunded",
+    [
+        pytest.param(PENDING, 7, id="every copy cancelled: the publication is given back once"),
+        pytest.param(FAILED, 7, id="one failed, one cancelled: given back once"),
+        pytest.param(DELIVERED, 5, id="one delivered: nothing is given back"),
+        pytest.param(DELIVERING, 5, id="one still in flight: nothing yet"),
+    ],
+)
+def test_a_publication_is_given_back_only_when_every_copy_is_final_and_none_was_delivered(first, refunded):
+    copies = [queued(1, kind=EVENT, status=first, publication="p1"), queued(2, kind=EVENT, publication="p1")]
+    queue = FakeQueue(queued=copies, credits={LABELS: balance(5)}, paid={"p1": ("billing", PAID)})
+    relay = controller(peers=BILLING_PUBLISHES, queue=queue)
+    relay.sweep(SweepQueue())
+    relay.sweep(SweepQueue())
+    assert queue.credits[LABELS][0] == refunded
+
+
+def test_publications_are_given_back_before_anything_is_forgotten():
+    queue = FakeQueue(queued=[queued(1, kind=EVENT, status=FAILED, publication="p1")], paid={"p1": ("billing", PAID)})
+    controller(queue=queue).sweep(SweepQueue())
+    assert queue.steps[-2:] == ["refund_publications", "forget"]

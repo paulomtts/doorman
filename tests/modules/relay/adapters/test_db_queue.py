@@ -1,9 +1,12 @@
 from contextlib import contextmanager
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import SQLModel, insert, select
 
 from app.kernel.errors import Unavailable
+from app.kernel.logic.refill import MICRO
+from app.kernel.refill import STEADY, Refill
 from app.modules.relay.adapters import db_queue
 from app.modules.relay.adapters.db_queue import DbQueue
 from app.modules.relay.application.ports.queue import Accepted, Publication
@@ -20,11 +23,11 @@ from app.modules.relay.domain.delivery import (
     Record,
     Waiting,
 )
-from app.modules.relay.domain.errors import QueueFull
+from app.modules.relay.domain.errors import CreditsShort, QueueFull
 from app.modules.relay.domain.values import PublicationId
 from app.platform.sql import Session, open_engine
 from app.platform.sql.tables.apps import AppRow
-from app.platform.sql.tables.credits import CreditKeyRow
+from app.platform.sql.tables.credits import BalanceRow, CreditKeyRow
 from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
 from tests.modules.relay.builders import NOW_S, a_job, an_id
 
@@ -637,3 +640,346 @@ def test_a_publish_to_a_database_that_cannot_be_reached_is_unavailable(tmp_path)
         queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"),), "k", {}, NOW_S)
     with pytest.raises(Unavailable):
         queue.published("shop", "k", NOW_S)
+
+
+def a_balance(queue, name="labels", amount=5, capacity=10, app="billing", refill=Refill()):
+    with Session(queue._engine) as session:
+        session.add(
+            BalanceRow(
+                app=app,
+                name=name,
+                amount=amount,
+                capacity=capacity,
+                mode=refill.mode,
+                refill_amount=refill.amount,
+                refill_per=refill.per,
+                at=NOW_S * MICRO,
+            )
+        )
+        session.commit()
+
+
+def amounts(queue):
+    """Each balance's amount, by `(app, name)`."""
+    with Session(queue._engine) as session:
+        return {(held.app, held.name): held.amount for held in session.exec(select(BalanceRow))}
+
+
+def drop_balance(queue, name, app="billing"):
+    with Session(queue._engine) as session:
+        session.delete(session.get(BalanceRow, (app, name)))
+        session.commit()
+
+
+def test_accept_takes_the_spend_once_a_job_from_the_sender_s_own_balances():
+    queue = a_queue()
+    a_balance(queue)
+    a_balance(queue, app="shop")
+    accepted = queue.accept((a_job(1), a_job(2, receiver="crm")), None, {"labels": 2, "gone": 1}, NOW_S)
+    assert accepted == Accepted({"shop": an_id(1), "crm": an_id(2)}, {"labels": 4})
+    assert amounts(queue) == {("billing", "labels"): 1, ("shop", "labels"): 5}
+    assert (row(queue, 1).spent, row(queue, 2).spent, row(queue, 1).refunded) == ({"labels": 2}, {"labels": 2}, False)
+
+
+def test_a_send_spending_from_no_balance_that_exists_is_queued_and_charged_nothing():
+    queue = a_queue()
+    assert queue.accept((a_job(1),), None, {"labels": 1}, NOW_S) == Accepted({"shop": an_id(1)}, {})
+    assert row(queue, 1).status == PENDING
+
+
+@pytest.mark.parametrize(
+    "balances, spend, retry_after",
+    [
+        pytest.param([dict(amount=0, refill=Refill(STEADY, 1, 30))], {"labels": 1}, 60, id="short, two jobs refilling in 60 seconds"),
+        pytest.param([dict(amount=0)], {"labels": 1}, None, id="short, never refilling"),
+        pytest.param(
+            [dict(), dict(name="stamps", amount=1, refill=Refill(STEADY, 1, 30))], {"labels": 1, "stamps": 2}, 90, id="one of two"
+        ),
+        pytest.param([dict(capacity=5, refill=Refill(STEADY, 1, 30))], {"labels": 6}, None, id="more than the capacity"),
+        pytest.param([dict(capacity=5, refill=Refill(STEADY, 1, 30))], {"labels": 3}, None, id="two jobs, more than the capacity in all"),
+    ],
+)
+def test_a_short_send_writes_nothing_and_takes_nothing(balances, spend, retry_after):
+    queue = a_queue()
+    for held in balances:
+        a_balance(queue, **held)
+    before = amounts(queue)
+    with pytest.raises(CreditsShort) as refused:
+        queue.accept((a_job(1), a_job(2, receiver="crm")), "k", spend, NOW_S)
+    assert (refused.value.retry_after, amounts(queue), row(queue, 1), queue.answered("billing", "k", NOW_S)) == (
+        retry_after,
+        before,
+        None,
+        None,
+    )
+
+
+def test_the_same_send_key_again_charges_nothing_more():
+    queue = a_queue()
+    a_balance(queue)
+    first = queue.accept((a_job(1),), "k", {"labels": 2}, NOW_S)
+    again = queue.accept((a_job(2),), "k", {"labels": 2}, NOW_S + 1)
+    assert again == first == Accepted({"shop": an_id(1)}, {"labels": 2})
+    assert (amounts(queue), row(queue, 2)) == ({("billing", "labels"): 3}, None)
+
+
+@pytest.mark.parametrize(
+    "fails, real",
+    [
+        pytest.param("take", db_queue.take, id="a failure after the take, before the rows are written"),
+        pytest.param("written", db_queue.written, id="a failure after the rows are written"),
+    ],
+)
+def test_the_charge_and_the_job_are_one_transaction(monkeypatch, fails, real):
+    """The step named goes through, then fails: neither the charge nor the job is left."""
+    queue = a_queue()
+    a_balance(queue)
+
+    def then_fail(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError
+
+    monkeypatch.setattr(db_queue, fails, then_fail)
+    with pytest.raises(RuntimeError):
+        queue.accept((a_job(1),), "k", {"labels": 2}, NOW_S)
+    with pytest.raises(RuntimeError):
+        queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(2, "crm", publisher="billing"),), "k", {"labels": 2}, NOW_S)
+    assert (amounts(queue), row(queue, 1), row(queue, 2), publication(queue, "p1")) == ({("billing", "labels"): 5}, None, None, None)
+
+
+def test_a_failed_refund_leaves_the_status_as_it_was(monkeypatch):
+    queue = a_queue()
+    a_balance(queue)
+    queue.accept((a_job(1),), None, {"labels": 2}, NOW_S)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError
+
+    monkeypatch.setattr(db_queue, "give", fail)
+    with pytest.raises(RuntimeError):
+        queue.cancel("billing", (an_id(1),), NOW_S)
+    assert (row(queue, 1).status, row(queue, 1).refunded, amounts(queue)) == (PENDING, False, {("billing", "labels"): 3})
+
+
+def cancelled_by_sender(queue):
+    return queue.cancel("billing", (an_id(1),), NOW_S + 1)
+
+
+def cancelled_in_a_claim(queue):
+    """As the dispatcher does: the candidates are read, and locked, before those that lost their consent are cancelled."""
+    with queue.claiming("shop", NOW_S + 1) as claiming:
+        claiming.candidates(4)
+        return claiming.cancel((an_id(1),))
+
+
+def failed_by_put_back(queue):
+    with queue.claiming("shop", NOW_S + 1) as claiming:
+        return claiming.put_back()
+
+
+def failed_by_finish(queue):
+    found = queue.finish(an_id(1), 6, FAILED, 500, None, NOW_S + 1)
+    return () if found is None else (found,)
+
+
+def expired(queue):
+    return queue.expire(NOW_S + 3600)
+
+
+def cancelled_by_route(queue):
+    return queue.cancel_route(JOB, "billing", "shop", "refund", NOW_S + 1)
+
+
+IN_FLIGHT = dict(status=DELIVERING, attempts=6, lease_until=NOW_S, due_at=None)
+
+
+@pytest.mark.parametrize(
+    "stands, change, status",
+    [
+        pytest.param({}, cancelled_by_sender, CANCELLED, id="the sender cancels"),
+        pytest.param({}, cancelled_in_a_claim, CANCELLED, id="a claim cancels what lost its consent"),
+        pytest.param(IN_FLIGHT, failed_by_put_back, FAILED, id="a lapsed lease on the last attempt fails"),
+        pytest.param(IN_FLIGHT | dict(lease_until=NOW_S + 60), failed_by_finish, FAILED, id="the last attempt fails"),
+        pytest.param({}, expired, EXPIRED, id="the sweep expires it"),
+        pytest.param({}, cancelled_by_route, CANCELLED, id="the sweep cancels a route that lost its consent"),
+    ],
+)
+def test_a_failed_an_expired_and_a_cancelled_job_each_give_the_credits_back_once(stands, change, status):
+    queue = a_queue()
+    a_balance(queue, amount=3)
+    put(queue, dict(number=1, spent={"labels": 2}, **stands))
+    assert [record.status for record in change(queue)] == [status]
+    assert change(queue) in ((), None)
+    assert (row(queue, 1).status, row(queue, 1).refunded, amounts(queue)) == (status, True, {("billing", "labels"): 5})
+
+
+def test_a_late_finish_on_a_final_row_gives_nothing_back():
+    queue = a_queue()
+    a_balance(queue, amount=3)
+    put(queue, dict(number=1, spent={"labels": 2}, **IN_FLIGHT))
+    failed_by_put_back(queue)
+    assert queue.finish(an_id(1), 6, FAILED, 500, None, NOW_S + 2) is None
+    assert amounts(queue) == {("billing", "labels"): 5}
+
+
+def test_a_delivered_job_is_not_refunded():
+    queue = a_queue()
+    a_balance(queue, amount=3)
+    put(queue, dict(number=1, spent={"labels": 2}, **IN_FLIGHT | dict(lease_until=NOW_S + 60)))
+    assert queue.finish(an_id(1), 6, DELIVERED, 204, None, NOW_S + 1).status == DELIVERED
+    assert (row(queue, 1).refunded, amounts(queue)) == (False, {("billing", "labels"): 3})
+
+
+def test_a_job_put_back_for_a_retry_is_not_refunded():
+    queue = a_queue()
+    a_balance(queue, amount=3)
+    put(queue, dict(number=1, spent={"labels": 2}, **IN_FLIGHT | dict(attempts=2)))
+    assert failed_by_put_back(queue) == ()
+    assert queue.finish(an_id(1), 2, PENDING, 500, NOW_S + 70, NOW_S + 1) is None
+    assert (row(queue, 1).status, amounts(queue)) == (PENDING, {("billing", "labels"): 3})
+
+
+def test_a_refund_never_passes_capacity():
+    queue = a_queue()
+    a_balance(queue, amount=9)
+    put(queue, dict(number=1, spent={"labels": 2}))
+    cancelled_by_sender(queue)
+    assert amounts(queue) == {("billing", "labels"): 10}
+
+
+def test_a_refund_to_a_deleted_balance_is_dropped():
+    queue = a_queue()
+    a_balance(queue, amount=3)
+    a_balance(queue, name="stamps", amount=3)
+    queue.accept((a_job(1),), None, {"labels": 2, "stamps": 2}, NOW_S)
+    drop_balance(queue, "labels")
+    assert [record.status for record in cancelled_by_sender(queue)] == [CANCELLED]
+    assert (row(queue, 1).refunded, amounts(queue)) == (True, {("billing", "stamps"): 3})
+
+
+def test_refunds_give_back_to_each_sender_in_name_order_once_a_claim_ends(monkeypatch):
+    """A claim gives back once, as it ends, whatever made its rows final, so its balances are locked once and in
+    order."""
+    queue, given = a_queue(), []
+    put(
+        queue,
+        dict(number=1, sender="crm", spent={"b": 1}, **IN_FLIGHT),
+        dict(number=2, sender="billing", spent={"b": 1, "a": 1}),
+        dict(number=3, sender="billing", spent={"c": 2}, **IN_FLIGHT),
+        dict(number=4, sender="crm", kind=EVENT, spent={"a": 1}),
+    )
+    monkeypatch.setattr(db_queue, "give", lambda session, app, owed, now, skip_missing: given.append((app, owed, now, skip_missing)))
+    with queue.claiming("shop", NOW_S + 1) as claiming:
+        claiming.put_back()
+        claiming.cancel((an_id(2), an_id(4)))
+        assert given == []
+    assert given == [("billing", {"a": 1, "b": 1, "c": 2}, (NOW_S + 1) * MICRO, True), ("crm", {"b": 1}, (NOW_S + 1) * MICRO, True)]
+
+
+def test_balances_are_locked_in_name_order():
+    queue, statements = a_queue(), []
+    a_balance(queue, name="b")
+    a_balance(queue, name="a")
+    event.listen(queue._engine, "before_cursor_execute", lambda conn, cursor, statement, *rest: statements.append(statement))
+    queue.accept((a_job(1),), None, {"b": 1, "a": 1}, NOW_S)
+    read = [statement for statement in statements if "FROM balances" in statement]
+    assert len(read) == 1 and read[0].rstrip().endswith("ORDER BY balances.name")
+    assert amounts(queue) == {("billing", "a"): 4, ("billing", "b"): 4}
+
+
+def test_publish_charges_once_whatever_the_copies():
+    queue = a_queue()
+    a_balance(queue, app="shop")
+    published = queue.publish(
+        PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "crm"), a_copy(2, "billing")), "k", {"labels": 2}, NOW_S
+    )
+    assert published == Publication("p1", 2, (), {"labels": 2})
+    assert (amounts(queue), publication(queue, "p1").spent, [copy.spent for copy in copies_of(queue, "p1")]) == (
+        {("shop", "labels"): 3},
+        {"labels": 2},
+        [None, None],
+    )
+    again = queue.publish(PublicationId("p2"), "shop", "order-shipped", (a_copy(3, "crm"),), "k", {"labels": 2}, NOW_S + 1)
+    assert (again, amounts(queue)) == (published, {("shop", "labels"): 3})
+
+
+def test_a_publish_making_no_copy_charges_nothing_and_a_short_balance_does_not_refuse_it():
+    queue = a_queue()
+    a_balance(queue, app="shop", amount=0)
+    put(queue, *many(1000, sender="shop", receiver="crm"))
+    assert queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"),), None, {"labels": 1}, NOW_S) == (
+        Publication("p1", 0, ("crm",), {})
+    )
+    assert queue.publish(PublicationId("p2"), "shop", "order-shipped", (), None, {"labels": 1}, NOW_S) == Publication("p2", 0, (), {})
+    with pytest.raises(CreditsShort):
+        queue.publish(PublicationId("p3"), "shop", "order-shipped", (a_copy(9001, "billing"),), None, {"labels": 1}, NOW_S)
+    assert (publication(queue, "p3"), row(queue, 9001), amounts(queue)) == (None, None, {("shop", "labels"): 0})
+
+
+def paid_publication(queue, spent={"labels": 2}):
+    """`p1`, by `shop`, with copies 1 for `billing` and 2 for `crm`, having spent `spent`."""
+    a_balance(queue, app="shop", amount=3)
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(1, "billing"), a_copy(2, "crm")), None, spent, NOW_S)
+
+
+def test_an_event_copy_is_never_refunded_on_its_own():
+    queue = a_queue()
+    paid_publication(queue)
+    assert [record.status for record in queue.cancel("shop", (an_id(1),), NOW_S + 1)] == [CANCELLED]
+    assert (row(queue, 1).refunded, amounts(queue)) == (False, {("shop", "labels"): 1})
+
+
+def deliver(queue, number, status):
+    with queue.claiming(row(queue, number).receiver, NOW_S + 1) as claiming:
+        claiming.take((an_id(number),), NOW_S + 1)
+    queue.finish(an_id(number), 1, status, None, None, NOW_S + 2)
+
+
+@pytest.mark.parametrize(
+    "first, second, given",
+    [
+        pytest.param(FAILED, None, 0, id="failed and pending: nothing"),
+        pytest.param(FAILED, DELIVERED, 0, id="failed and delivered: nothing"),
+        pytest.param(DELIVERED, CANCELLED, 0, id="delivered and cancelled: nothing"),
+        pytest.param(FAILED, EXPIRED, 1, id="failed and expired: once"),
+        pytest.param(CANCELLED, CANCELLED, 1, id="both cancelled: once"),
+    ],
+)
+def test_a_publication_is_refunded_only_when_every_copy_is_final_and_none_was_delivered(first, second, given):
+    queue = a_queue()
+    paid_publication(queue)
+    for number, status in ((1, first), (2, second)):
+        if status in (FAILED, DELIVERED):
+            deliver(queue, number, status)
+        elif status == CANCELLED:
+            queue.cancel("shop", (an_id(number),), NOW_S + 1)
+        elif status == EXPIRED:
+            queue.expire(NOW_S + 3600)
+    assert [queue.refund_publications(NOW_S + 4000) for _ in range(2)] == [given, 0]
+    assert (publication(queue, "p1").refunded, amounts(queue)) == (bool(given), {("shop", "labels"): 1 + 2 * given})
+
+
+def test_a_publication_that_spent_nothing_gives_nothing_back():
+    queue = a_queue()
+    paid_publication(queue, spent={})
+    queue.cancel("shop", (an_id(1), an_id(2)), NOW_S + 1)
+    assert (queue.refund_publications(NOW_S + 2), amounts(queue)) == (0, {("shop", "labels"): 3})
+
+
+def test_forget_keeps_every_copy_of_a_publication_until_all_are_final_for_30_days():
+    queue = a_queue()
+    for id in ("p1", "p2"):
+        queue.publish(PublicationId(id), "shop", "order-shipped", (), None, {}, NOW_S - 40 * DAY)
+    put(
+        queue,
+        dict(number=1, kind=EVENT, publication_id="p1", status=DELIVERED, finished_at=NOW_S - 31 * DAY, accepted_at=NOW_S - 40 * DAY),
+        dict(number=2, kind=EVENT, publication_id="p1", status=DELIVERING, accepted_at=NOW_S - 40 * DAY),
+        dict(number=3, kind=EVENT, publication_id="p2", status=DELIVERED, finished_at=NOW_S - 31 * DAY, accepted_at=NOW_S - 40 * DAY),
+        dict(number=4, kind=EVENT, publication_id="p2", status=FAILED, finished_at=NOW_S - 30 * DAY + 1, accepted_at=NOW_S - 40 * DAY),
+        dict(number=5, kind=EVENT, publication_id="p2", status=FAILED, finished_at=NOW_S - 30 * DAY + 1, accepted_at=NOW_S - 40 * DAY),
+    )
+    queue.forget(NOW_S)
+    assert [row(queue, n) is not None for n in range(1, 6)] == [True] * 5
+    queue.forget(NOW_S + 1)
+    assert [row(queue, n) is not None for n in range(1, 6)] == [True, True, False, False, False]
+    assert (publication(queue, "p1") is not None, publication(queue, "p2")) == (True, None)

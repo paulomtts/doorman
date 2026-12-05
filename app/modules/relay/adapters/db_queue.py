@@ -1,16 +1,19 @@
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
-from sqlmodel import and_, case, col, delete, exists, func, or_, select, union_all, update
+from sqlmodel import case, col, delete, exists, func, or_, select, union_all, update
 
 from app.kernel.errors import Unavailable
+from app.kernel.logic.refill import MICRO
 from app.modules.relay.application.ports.queue import Accepted, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
+    DELIVERED,
     DELIVERING,
     EVENT,
     EXPIRED,
     FAILED,
+    JOB,
     LEASE,
     MOST_A_PAGE,
     MOST_ATTEMPTS,
@@ -21,10 +24,10 @@ from app.modules.relay.domain.delivery import (
     Record,
     Waiting,
 )
-from app.modules.relay.domain.errors import QueueFull
+from app.modules.relay.domain.errors import CreditsShort, QueueFull
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 from app.platform.sql import Engine, Session
-from app.platform.sql.balances import KEPT_FOR, forget_keys
+from app.platform.sql.balances import KEPT_FOR, forget_keys, give, take
 from app.platform.sql.locks import holding, try_xact_lock, xact_lock
 from app.platform.sql.tables.apps import AppRow
 from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
@@ -35,6 +38,8 @@ PAYLOAD_KEPT, RECORD_KEPT = 3 * DAY, 30 * DAY
 """Seconds after a final status that a delivery keeps its payload, and its record."""
 SWEEP = "relay:sweep"
 """The sweep's lock. An app's own lock is its bare name, which never holds a colon."""
+GIVEN_BACK = (FAILED, EXPIRED, CANCELLED)
+"""The final statuses in which a job gives back what it spent."""
 D = DeliveryRow
 P = PublicationRow
 
@@ -42,8 +47,14 @@ P = PublicationRow
 class DbQueue:
     """Deliveries as rows of `deliveries`. Every change of status is one conditional statement that returns what it
     changed; rows changed many at a time are locked in ID order first, so two such statements never wait on each other
-    in turn. Locks: a send takes its key's lock, then each receiver's `queue:` lock in name order; a claim takes its
-    receiver's `claim:` lock without waiting; the sweep `relay:sweep`, on a connection of its own."""
+    in turn. A send's or a publish's credits are taken, and a job's given back, in the transaction that queues it or
+    makes it final, so the two never disagree.
+
+    Every transaction takes its locks in one order: advisory locks first (a send's or a publish's key, then each
+    receiver's `queue:` lock in name order; a claim's `claim:` lock and the sweep's `relay:sweep`, taken without
+    waiting), then publication rows by ID, then delivery rows by ID, then balance rows by app and name, all of them at
+    once and last. `forget` alone locks publication rows after delivery rows; it holds nothing another transaction
+    waits on while it does."""
 
     def __init__(self, engine: Engine):
         self._engine = engine
@@ -57,7 +68,7 @@ class DbQueue:
         it is read, which only a key that ends that very second can do."""
         for _ in range(2):
             with transaction(self._engine) as session:
-                accepted = self._accept(session, jobs, key, now)
+                accepted = self._accept(session, jobs, key, spend, now)
             if accepted is not None:
                 return accepted
         raise Unavailable("The send could not be written.")
@@ -80,7 +91,7 @@ class DbQueue:
         by the time it is read."""
         for _ in range(2):
             with transaction(self._engine) as session:
-                published = self._publish(session, publication, publisher, event, copies, key, now)
+                published = self._publish(session, publication, publisher, event, copies, key, spend, now)
             if published is not None:
                 return published
         raise Unavailable("The publish could not be written.")
@@ -104,7 +115,7 @@ class DbQueue:
 
     def cancel(self, sender: str, ids: tuple[str, ...], now: int) -> tuple[Record, ...]:
         with transaction(self._engine) as session:
-            changed = self._change(session, (col(D.sender) == sender, col(D.id).in_(ids), col(D.status) == PENDING), _final(CANCELLED, now))
+            changed = self._made_final(session, (col(D.sender) == sender, col(D.id).in_(ids), col(D.status) == PENDING), CANCELLED, now)
         by_id = {record.id: record for record in changed}
         return tuple(by_id[id] for id in dict.fromkeys(ids) if id in by_id)
 
@@ -148,7 +159,9 @@ class DbQueue:
             if not try_xact_lock(session, f"claim:{receiver}"):
                 yield None
                 return
-            yield DbClaiming(self, session, receiver, now)
+            claiming = DbClaiming(self, session, receiver, now)
+            yield claiming
+            self._refund(session, claiming.final, now)
 
     def finish(self, id: str, attempts: int, status: str, http_status: int | None, due_at: int | None, now: int) -> Record | None:
         statement = (
@@ -158,7 +171,9 @@ class DbQueue:
         )
         with transaction(self._engine) as session:
             changed = self._returned(session, statement)
-        return changed[0] if changed else None
+            if status in GIVEN_BACK:
+                self._refund(session, changed, now)
+            return self._record(changed[0]) if changed else None
 
     @contextmanager
     def sweeping(self) -> Iterator[bool]:
@@ -167,7 +182,7 @@ class DbQueue:
 
     def expire(self, now: int) -> tuple[Record, ...]:
         with transaction(self._engine) as session:
-            return self._change(session, (col(D.status) == PENDING, col(D.expires_at) <= now), _final(EXPIRED, now))
+            return self._made_final(session, (col(D.status) == PENDING, col(D.expires_at) <= now), EXPIRED, now)
 
     def routes(self) -> tuple[tuple[str, str, str, str], ...]:
         route = (col(D.kind), col(D.sender), col(D.receiver), col(D.name))
@@ -178,19 +193,48 @@ class DbQueue:
     def cancel_route(self, kind: str, sender: str, receiver: str, name: str, now: int) -> tuple[Record, ...]:
         route = (col(D.kind) == kind, col(D.sender) == sender, col(D.receiver) == receiver, col(D.name) == name)
         with transaction(self._engine) as session:
-            return self._change(session, (*route, col(D.status) == PENDING), _final(CANCELLED, now))
+            return self._made_final(session, (*route, col(D.status) == PENDING), CANCELLED, now)
+
+    def refund_publications(self, now: int) -> int:
+        """Looks at each publication not given back that made a copy, none of whose copies is still to be tried or was
+        delivered. Copies only ever move on to a final status, so one found so stays so."""
+        settled = ~exists().where(col(D.publication_id) == col(P.id), col(D.status).in_((PENDING, DELIVERING, DELIVERED)))
+        due = (col(P.refunded).is_(False), col(P.copies) > 0, settled)
+        with transaction(self._engine) as session:
+            found = session.exec(select(P.id, P.publisher, P.spent).where(*due).order_by(col(P.id)).with_for_update()).all()
+            owed = [(id, publisher, spent) for id, publisher, spent in found if spent]
+            if owed:
+                session.exec(
+                    update(P)
+                    .where(col(P.id).in_([id for id, _, _ in owed]))
+                    .values(refunded=True)
+                    .execution_options(synchronize_session=False)
+                )
+                self._give_back(session, [(publisher, spent) for _, publisher, spent in owed], now)
+        return len(owed)
 
     def forget(self, now: int) -> None:
+        """Each step is a transaction of its own that locks its rows in ID order, so it never holds one row while it
+        waits for another that a change of status holds. A copy is deleted only with every other copy of its
+        publication, so a publication is never weighed for a refund with some of its copies gone."""
+        old, sibling = now - RECORD_KEPT, D.__table__.alias("sibling")
+        younger = or_(sibling.c.finished_at.is_(None), sibling.c.finished_at > old)
+        alone = or_(col(D.publication_id).is_(None), ~exists().where(sibling.c.publication_id == col(D.publication_id), younger))
+        copies_left = exists().where(col(D.publication_id) == col(P.id))
+        steps = (
+            update(D).where(_in_order(D, col(D.finished_at) <= now - PAYLOAD_KEPT, col(D.payload).is_not(None))).values(payload=None),
+            delete(D).where(_in_order(D, col(D.finished_at) <= old, alone)),
+            delete(P).where(_in_order(P, col(P.accepted_at) <= old, ~copies_left)),
+            update(D).where(_in_order(D, col(D.key).is_not(None), col(D.accepted_at) <= now - KEPT_FOR)).values(key=None),
+            update(P).where(_in_order(P, col(P.key).is_not(None), col(P.accepted_at) <= now - KEPT_FOR)).values(key=None),
+        )
+        for step in steps:
+            with transaction(self._engine) as session:
+                session.exec(step.execution_options(synchronize_session=False))
         with transaction(self._engine) as session:
-            session.exec(update(D).where(col(D.finished_at) <= now - PAYLOAD_KEPT, col(D.payload).is_not(None)).values(payload=None))
-            session.exec(delete(D).where(col(D.finished_at) <= now - RECORD_KEPT))
-            copies_left = exists().where(col(D.publication_id) == col(P.id))
-            session.exec(delete(P).where(col(P.accepted_at) <= now - RECORD_KEPT, ~copies_left))
-            session.exec(update(D).where(col(D.key).is_not(None), col(D.accepted_at) <= now - KEPT_FOR).values(key=None))
-            session.exec(update(P).where(col(P.key).is_not(None), col(P.accepted_at) <= now - KEPT_FOR).values(key=None))
             forget_keys(session, now - KEPT_FOR + 1)
 
-    def _accept(self, session: Session, jobs: tuple[Waiting, ...], key: str | None, now: int) -> Accepted | None:
+    def _accept(self, session: Session, jobs: tuple[Waiting, ...], key: str | None, spend: Mapping[str, int], now: int) -> Accepted | None:
         """None when another send under the key wrote first and its answer could not be read back."""
         sender, receivers = jobs[0].sender, sorted({job.receiver for job in jobs})
         if key is not None:
@@ -200,10 +244,11 @@ class DbQueue:
         if key is not None:
             if (answer := self._answered(session, sender, key, now)) is not None:
                 return answer
-            held = and_(col(D.sender) == sender, col(D.key) == key, col(D.accepted_at) <= now - KEPT_FOR)
-            session.exec(update(D).where(held).values(key=None))
+            held = (col(D.sender) == sender, col(D.key) == key, col(D.accepted_at) <= now - KEPT_FOR)
+            session.exec(update(D).where(_in_order(D, *held)).values(key=None).execution_options(synchronize_session=False))
         if self._full(session, sender, receivers):
             raise QueueFull()
+        each = self._charged(session, sender, spend, len(jobs), now)
         rows = [
             D(
                 id=job.id,
@@ -218,11 +263,12 @@ class DbQueue:
                 expires_at=job.expires_at,
                 due_at=now,
                 key=key,
+                spent=each or None,
             )
             for job in jobs
         ]
         if written(session, rows):
-            return Accepted({job.receiver: job.id for job in jobs}, {})
+            return Accepted({job.receiver: job.id for job in jobs}, {name: amount * len(jobs) for name, amount in each.items()})
         return None if key is None else self._answered(session, sender, key, now)
 
     def _publish(
@@ -233,6 +279,7 @@ class DbQueue:
         event: str,
         copies: tuple[Waiting, ...],
         key: str | None,
+        spend: Mapping[str, int],
         now: int,
     ) -> Publication | None:
         """None when another publish under the key wrote first and its answer could not be read back. A copy carries no
@@ -244,12 +291,22 @@ class DbQueue:
         if key is not None:
             if (answer := self._published(session, publisher, key, now)) is not None:
                 return answer
-            held = and_(col(P.publisher) == publisher, col(P.key) == key, col(P.accepted_at) <= now - KEPT_FOR)
-            session.exec(update(P).where(held).values(key=None))
+            held = (col(P.publisher) == publisher, col(P.key) == key, col(P.accepted_at) <= now - KEPT_FOR)
+            session.exec(update(P).where(_in_order(P, *held)).values(key=None).execution_options(synchronize_session=False))
         full = self._full(session, publisher, sorted({copy.receiver for copy in copies}))
         made = [copy for copy in copies if copy.receiver not in full]
         skipped = [copy.receiver for copy in copies if copy.receiver in full]
-        row = P(id=publication, publisher=publisher, event=event, key=key, copies=len(made), skipped=skipped, accepted_at=now)
+        charged = self._charged(session, publisher, spend, 1, now) if made else {}
+        row = P(
+            id=publication,
+            publisher=publisher,
+            event=event,
+            key=key,
+            copies=len(made),
+            skipped=skipped,
+            spent=charged or None,
+            accepted_at=now,
+        )
         rows = [
             D(
                 id=copy.id,
@@ -268,7 +325,7 @@ class DbQueue:
             for copy in made
         ]
         if written(session, [row, *rows]):
-            return Publication(publication, len(made), tuple(skipped), {})
+            return Publication(publication, len(made), tuple(skipped), charged)
         return None if key is None else self._published(session, publisher, key, now)
 
     def _published(self, session: Session, publisher: str, key: str, now: int) -> Publication | None:
@@ -305,14 +362,49 @@ class DbQueue:
             if waiting >= MOST_WAITING or from_sender >= MOST_FROM_ONE
         }
 
-    def _change(self, session: Session, conditions: tuple, values: dict) -> tuple[Record, ...]:
-        """Locks the rows that meet `conditions` in ID order, then changes those that still meet them."""
-        locked = select(D.id).where(*conditions).order_by(col(D.id)).with_for_update()
-        return self._returned(session, update(D).where(col(D.id).in_(locked), *conditions).values(**values))
+    def _made_final(self, session: Session, conditions: tuple, status: str, now: int) -> tuple[Record, ...]:
+        """Makes the rows that meet `conditions` final with `status`, giving back what each job among them spent."""
+        changed = self._change(session, conditions, _final(status, now))
+        self._refund(session, changed, now)
+        return tuple(self._record(row) for row in changed)
 
-    def _returned(self, session: Session, statement) -> tuple[Record, ...]:
+    def _change(self, session: Session, conditions: tuple, values: dict) -> list[DeliveryRow]:
+        """Locks the rows that meet `conditions` in ID order, then changes those that still meet them."""
+        return self._returned(session, update(D).where(_in_order(D, *conditions), *conditions).values(**values))
+
+    def _returned(self, session: Session, statement) -> list[DeliveryRow]:
         rows = session.exec(statement.returning(D).execution_options(synchronize_session=False)).scalars().all()
-        return tuple(self._record(row) for row in sorted(rows, key=lambda row: (row.accepted_at, row.id)))
+        return sorted(rows, key=lambda row: (row.accepted_at, row.id))
+
+    def _charged(self, session: Session, app: str, spend: Mapping[str, int], times: int, now: int) -> dict[str, int]:
+        """Takes `times` the spend from those of `app`'s balances that exist, all or nothing; what one took of each.
+        CreditsShort when one holds less, or is asked more than its capacity, which no refill ever answers."""
+        if not spend:
+            return {}
+        moved = take(session, app, {name: amount * times for name, amount in spend.items()}, now * MICRO, skip_missing=True)
+        if not moved.ok:
+            raise CreditsShort(moved.retry_after)
+        return {name: spend[name] for name in moved.left}
+
+    def _refund(self, session: Session, rows: list[DeliveryRow], now: int) -> None:
+        """Gives back what each of these jobs, just made failed, expired or cancelled, spent, and marks it given back.
+        An event's copy gives back nothing on its own: its publication does, once all its copies are final."""
+        owed = [row for row in rows if row.kind == JOB and row.status in GIVEN_BACK and row.spent and not row.refunded]
+        if not owed:
+            return
+        ids = [row.id for row in owed]
+        session.exec(update(D).where(col(D.id).in_(ids)).values(refunded=True).execution_options(synchronize_session=False))
+        self._give_back(session, [(row.sender, row.spent) for row in owed], now)
+
+    def _give_back(self, session: Session, spent: list[tuple[str, dict]], now: int) -> None:
+        """Gives each app what it is owed, never above a capacity, dropping what a deleted balance would get: app by app
+        in name order, and each app's balances in name order, so balances are locked in one order."""
+        owed: dict[str, dict[str, int]] = {}
+        for app, amounts in spent:
+            for name, amount in amounts.items():
+                owed.setdefault(app, {})[name] = owed.get(app, {}).get(name, 0) + amount
+        for app in sorted(owed):
+            give(session, app, dict(sorted(owed[app].items())), now * MICRO, skip_missing=True)
 
     def _record(self, row: DeliveryRow) -> Record:
         publication = None if row.publication_id is None else PublicationId(row.publication_id)
@@ -326,12 +418,15 @@ class DbClaiming:
 
     def __init__(self, queue: DbQueue, session: Session, receiver: str, now: int):
         self._queue, self._session, self._receiver, self._now = queue, session, receiver, now
+        self.final: list[DeliveryRow] = []
+        """The rows this claim made final, whose jobs give back what they spent as the claim ends."""
 
     def put_back(self) -> tuple[Record, ...]:
         lapsed = (col(D.receiver) == self._receiver, col(D.status) == DELIVERING, col(D.lease_until) <= self._now)
         failed = self._queue._change(self._session, (*lapsed, col(D.attempts) >= MOST_ATTEMPTS), _final(FAILED, self._now))
         self._queue._change(self._session, lapsed, dict(status=PENDING, due_at=self._now, lease_until=None))
-        return failed
+        self.final += failed
+        return tuple(self._queue._record(row) for row in failed)
 
     def in_flight(self) -> int:
         statement = select(func.count()).select_from(D).where(col(D.receiver) == self._receiver, col(D.status) == DELIVERING)
@@ -352,7 +447,9 @@ class DbClaiming:
 
     def cancel(self, ids: tuple[str, ...]) -> tuple[Record, ...]:
         mine = (col(D.receiver) == self._receiver, col(D.id).in_(ids), col(D.status) == PENDING)
-        return self._queue._change(self._session, mine, _final(CANCELLED, self._now))
+        cancelled = self._queue._change(self._session, mine, _final(CANCELLED, self._now))
+        self.final += cancelled
+        return tuple(self._queue._record(row) for row in cancelled)
 
     def paced(self, balance: str) -> int | None:
         raise NotImplementedError("Pacing is built in Task 16.")
@@ -365,7 +462,13 @@ class DbClaiming:
         taken = self._queue._change(
             self._session, mine, dict(status=DELIVERING, attempts=D.attempts + 1, lease_until=now + LEASE, due_at=None)
         )
-        return {record.id: record.attempts for record in taken}
+        return {DeliveryId(row.id): row.attempts for row in taken}
+
+
+def _in_order(table: type[DeliveryRow] | type[PublicationRow], *conditions):
+    """Rows of `table` that meet `conditions`, locked in ID order by the statement that names them, so two statements
+    over the same rows never each hold one the other waits for."""
+    return col(table.id).in_(select(table.id).where(*conditions).order_by(col(table.id)).with_for_update())
 
 
 def _final(status: str, now: int) -> dict:

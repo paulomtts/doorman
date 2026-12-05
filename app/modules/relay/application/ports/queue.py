@@ -31,7 +31,8 @@ class Publication:
 
 class Claiming(Protocol):
     """One receiver's deliveries, while this dispatcher alone claims for it: every call is in one transaction that
-    holds the receiver's claim lock, committed when the claim ends."""
+    holds the receiver's claim lock, committed when the claim ends. What each job the claim made `failed` or
+    `cancelled` spent is given back as the claim ends, in that transaction."""
 
     def put_back(self) -> tuple[Record, ...]:
         """Makes each of the receiver's `delivering` rows whose lease has run out `pending` again, due at once, its
@@ -79,7 +80,12 @@ class Queue(Protocol):
         """Queues the jobs, all of one sender, `pending` with no attempt, and takes `spend` from the sender's balances,
         in one transaction. A `(sender, key)` seen in the last 24 hours returns that send's answer and changes nothing;
         only a send that queued something is remembered. Raises QueueFull, changing nothing, when a receiver already has
-        `MOST_WAITING` pending, or `MOST_FROM_ONE` from this sender; CreditsShort when a balance spent from is short."""
+        `MOST_WAITING` pending, or `MOST_FROM_ONE` from this sender. `spend` is taken once for each job, all or nothing,
+        from those of the sender's balances that exist (a name with none is passed over, and not in `charged`); raises
+        CreditsShort, changing nothing, when one holds less, with the seconds until all would hold enough, None when
+        one never will by itself or is asked more than its capacity. Each job keeps what it spent, given back once, in
+        the same transaction, by whatever makes it `failed`, `expired` or `cancelled`, never above a capacity, and
+        dropped for a balance deleted since."""
         ...
 
     def published(self, publisher: str, key: str, now: int) -> Publication | None:
@@ -101,7 +107,9 @@ class Queue(Protocol):
         `pending` with no attempt and no key, in one transaction. It counts what waits for each subscriber and leaves
         out every copy whose receiver already has `MOST_WAITING` pending, or `MOST_FROM_ONE` from this publisher:
         `full` names those subscribers, `made` counts the rows written; a publish is never refused for a full
-        queue. With no copy written nothing is taken from `spend` and `charged` is empty. A `(publisher, key)` seen in
+        queue. `spend` is taken once from the publisher's balances, as `accept` takes it, when at least one copy is
+        written; with none, nothing is taken, a short balance refuses nothing, and `charged` is empty. What it took is
+        given back by `refund_publications`. A `(publisher, key)` seen in
         the last 24 hours returns that publish's answer, its skips included, and changes nothing: an answer whose ID is
         not `publication` is such a one. Takes the same `queue:` locks as `accept`, so the caps are exact."""
         ...
@@ -136,7 +144,8 @@ class Queue(Protocol):
     def finish(self, id: str, attempts: int, status: str, http_status: int | None, due_at: int | None, now: int) -> Record | None:
         """Writes an attempt's result, in one statement, only if the row is still `delivering` on attempt `attempts`:
         its status, the answer's status, the retry time (None for a final status), and no lease. None, changing
-        nothing, when the row moved on: its lease ran out and it was put back, taken again or failed."""
+        nothing, when the row moved on: its lease ran out and it was put back, taken again or failed. A job made
+        `failed` gives back what it spent, in the same transaction; a row already final gives back nothing."""
         ...
 
     def sweeping(self) -> AbstractContextManager[bool]:
@@ -158,8 +167,16 @@ class Queue(Protocol):
         committed before it returns."""
         ...
 
+    def refund_publications(self, now: int) -> int:
+        """Gives back to its publisher's balances what each publication spent, once, when every one of its copies is
+        `failed`, `expired` or `cancelled`, and returns how many it gave back. A copy is never given back on its own. In
+        a transaction of its own; run before `forget`, which removes no copy of a publication until all of them are
+        final, so none is removed before its publication was weighed."""
+        ...
+
     def forget(self, now: int) -> None:
-        """Removes the payload of each delivery final for 3 days, each delivery final for 30, each publication 30 days
-        old none of whose copies is left, and each key older than a day. In a transaction of its own; it may be run
+        """Removes the payload of each delivery final for 3 days, each delivery final for 30 (an event's copies only
+        once every copy of its publication is), each publication 30 days old none of whose copies is left, and each key
+        older than a day. In a transaction of its own; it may be run
         again at any time."""
         ...

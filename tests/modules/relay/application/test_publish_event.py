@@ -17,9 +17,8 @@ from app.modules.relay.contract import (
     Unreachable,
 )
 from app.modules.relay.domain.delivery import EVENT, PENDING, Subscription
-from app.modules.relay.domain.errors import CreditsShort
 from tests.fakes.relay import FakeQueue, FakeSubscriptions
-from tests.modules.relay.application.helpers import controller
+from tests.modules.relay.application.helpers import EVERY_30_S, balance, controller
 from tests.modules.relay.builders import AN_ID, NOW_S, a_peer, records
 
 PAYLOAD = '{"order": 42}'
@@ -35,6 +34,7 @@ NOT_PUBLISHED = "The app's definition does not publish this event."
 EVENT_NAME_RULE = "An event's name is a lowercase letter, then up to 39 lowercase letters, digits or hyphens."
 BALANCE_RULE = "A balance's name is 1 to 200 characters, with no control or surrogate characters."
 DAY = 24 * 60 * 60
+EVENTS = ("shop", "events")
 
 
 def shipped(**fields):
@@ -98,7 +98,34 @@ def peers(**changed):
         pytest.param(dict(subscribed=BOTH), shipped(payload=f'"{"a" * 65_535}"'), TooLarge(), id="payload too large"),
         pytest.param(dict(), shipped(max_wait=0), Rejected("max_wait is a whole number of seconds from 1 to 604800."), id="max_wait of 0"),
         pytest.param(dict(), shipped(spend={"": 1}), Rejected(BALANCE_RULE), id="a bad spend"),
-        pytest.param(dict(subscribed=BOTH, short=CreditsShort(30)), shipped(spend={"events": 1}), Short(30), id="the balance is short"),
+        pytest.param(
+            dict(subscribed=BOTH, credits={EVENTS: balance(0, refill=EVERY_30_S)}),
+            shipped(spend={"events": 1}),
+            Short(30),
+            id="the balance is short",
+        ),
+        pytest.param(
+            dict(subscribed=BOTH, credits={EVENTS: balance(5)}),
+            shipped(spend={"events": 2}),
+            Published(AN_ID, 2, 0, {"events": 2}),
+            id="a publish is charged once, whatever the copies",
+        ),
+        pytest.param(
+            dict(credits={EVENTS: balance(5)}), shipped(spend={"events": 1}), Published(AN_ID, 0, 0, {}), id="no subscriber charges nothing"
+        ),
+        pytest.param(
+            dict(subscribed=BOTH, credits={EVENTS: balance(5)}, records=records(1000, sender="shop", receiver="crm")),
+            shipped(spend={"events": 1}),
+            Published(AN_ID, 1, 1, {"events": 1}),
+            id="one subscriber skipped and one copy made is charged once",
+        ),
+        pytest.param(dict(subscribed=BOTH), shipped(spend={"events": 1}), Published(AN_ID, 2, 0, {}), id="a balance that does not exist"),
+        pytest.param(
+            dict(subscribed=BOTH, credits={EVENTS: balance(5, capacity=5)}),
+            shipped(spend={"events": 6}),
+            Short(None),
+            id="more than the capacity is short for good",
+        ),
         pytest.param(dict(subscribed=BOTH, peers=peers(shop=a_peer(disabled=True))), shipped(), Refused(), id="a disabled publisher"),
         pytest.param(
             dict(subscribed=BOTH, peers=peers(shop=a_peer(cut_off=NOW_S, publishes=SHOP.publishes))),
@@ -144,16 +171,16 @@ def peers(**changed):
             id="every subscriber's queue is full",
         ),
         pytest.param(
-            dict(subscribed=BOTH, records=records(10_000, sender="desk", receiver="crm"), short=CreditsShort(30)),
+            dict(subscribed=BOTH, records=records(10_000, sender="desk", receiver="crm"), credits={EVENTS: balance(0, refill=EVERY_30_S)}),
             shipped(spend={"events": 1}),
             Short(30),
             id="a short balance refuses a publish that makes a copy",
         ),
         pytest.param(
-            dict(subscribed=[TO_CRM], records=records(10_000, sender="desk", receiver="crm"), short=CreditsShort(30)),
+            dict(subscribed=[TO_CRM], records=records(10_000, sender="desk", receiver="crm"), credits={EVENTS: balance(0)}),
             shipped(spend={"events": 1}),
             Published(AN_ID, 0, 1, {}),
-            id="and not one that makes none",
+            id="every subscriber skipped charges nothing, and a short balance does not refuse it",
         ),
     ],
 )
@@ -247,3 +274,17 @@ def test_a_subscriber_no_longer_listed_costs_no_read_of_its_app():
 
 def test_a_publish_s_repr_never_shows_its_payload():
     assert "hunter2" not in repr(shipped(payload='{"secret": "hunter2"}'))
+
+
+def test_a_short_publish_makes_nothing_and_takes_nothing():
+    queue = FakeQueue(credits={EVENTS: balance(1)})
+    assert controller(peers=PEERS, queue=queue, subscribed=BOTH).publish(shipped(spend={"events": 2})) == Short(None)
+    assert (queue.rows, queue.paid, queue.credits) == ({}, {}, {EVENTS: balance(1)})
+
+
+def test_the_same_key_again_charges_nothing_more():
+    queue = FakeQueue(credits={EVENTS: balance(5)})
+    relay = controller(peers=PEERS, queue=queue, subscribed=BOTH)
+    answers = [relay.publish(shipped(key="k", spend={"events": 1})) for _ in range(2)]
+    assert answers[0] == answers[1] == Published(AN_ID, 2, 0, {"events": 1})
+    assert (len(queue.rows), queue.credits[EVENTS][0]) == (2, 4)

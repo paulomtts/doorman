@@ -2,12 +2,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from app.kernel.errors import Unavailable
+from app.kernel.logic.refill import MICRO, refilled, wait_for
 from app.modules.relay.application.ports.queue import Accepted, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERING,
     EXPIRED,
     FAILED,
+    JOB,
     LEASE,
     MOST_A_PAGE,
     MOST_ATTEMPTS,
@@ -20,9 +22,10 @@ from app.modules.relay.domain.delivery import (
     Subscription,
     Waiting,
 )
-from app.modules.relay.domain.errors import QueueFull, TooManySubscriptions
+from app.modules.relay.domain.errors import CreditsShort, QueueFull, TooManySubscriptions
 
 DAY = 24 * 60 * 60
+GIVEN_BACK = (FAILED, EXPIRED, CANCELLED)
 
 
 class FakePeers:
@@ -40,14 +43,16 @@ class FakePeers:
 
 @dataclass(frozen=True)
 class Queued:
-    """A job as it sits in the queue: its status and attempts, when a retry is due (None: at once) and when the lease
-    of the attempt in flight ends."""
+    """A job as it sits in the queue: its status and attempts, when a retry is due (None: at once), when the lease
+    of the attempt in flight ends, what it spent of its sender's balances, and the publication of an event's copy."""
 
     job: Waiting
     status: str = PENDING
     attempts: int = 0
     due_at: int | None = None
     lease: int | None = None
+    spent: dict | None = None
+    publication: str | None = None
 
 
 class FakeSubscriptions:
@@ -95,8 +100,12 @@ class FakeQueue:
     """Deliveries as `{id: Record}`, oldest first, with each job's `Waiting` in `jobs`, its retry time in `due_at`, its
     lease in `leases`, and each answer by `(sender, key)` in `keys` (which may be given), with the time it was given;
     each publication's answer by `(publisher, key)` in `publications` alike. `most_from_one` and
-    `most_waiting` are the caps; `short`, an error, is raised by every `accept`, and by a `publish` that makes a copy,
-    as a balance that is short would;
+    `most_waiting` are the caps. `credits` holds the apps' balances as `{(app, name): [amount, capacity, refill, at]}`
+    (`at` in epoch microseconds): `accept` takes its spend once a job and `publish` once if it makes a copy, from the
+    sender's own, passing over a name it does not hold; what a job spent is in `spent` by ID, and what a publication
+    spent in `paid` as `{id: (publisher, spent)}` (which may be given); a job made failed, expired or cancelled gives
+    it back, as `refund_publications` does a publication none of whose copies is left or was delivered, each once,
+    never above capacity. `steps` lists the sweep's steps in the order run.
     `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
     receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
     seconds to wait a pace gives, by balance (0: paid). `forgotten` lists each time `forget` ran. `failing` names calls
@@ -107,7 +116,7 @@ class FakeQueue:
         self,
         records=(),
         down=False,
-        short=None,
+        credits=None,
         most_from_one=MOST_FROM_ONE,
         most_waiting=MOST_WAITING,
         queued=(),
@@ -118,18 +127,25 @@ class FakeQueue:
         failing=(),
         keys=None,
         publications=None,
+        paid=None,
     ):
         self.rows = {record.id: record for record in records}
         self.jobs, self.keys, self.due_at, self.leases = {}, dict(keys or {}), {}, {}
         self.publications = dict(publications or {})
-        self.down, self.short, self.most_from_one, self.most_waiting = down, short, most_from_one, most_waiting
+        self.down, self.most_from_one, self.most_waiting = down, most_from_one, most_waiting
+        self.credits = {held: list(row) for held, row in (credits or {}).items()}
+        self.spent, self.paid, self.refunded, self.steps = {}, dict(paid or {}), set(), []
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
         self.balances, self.forgotten, self.failing = dict(balances or {}), [], set(failing)
         for entry in queued:
             job = entry.job
             self.jobs[job.id] = job
-            self.rows[job.id] = Record(job.id, job.kind, job.sender, job.receiver, job.name, entry.status, entry.attempts, None, None)
+            self.rows[job.id] = Record(
+                job.id, job.kind, job.sender, job.receiver, job.name, entry.status, entry.attempts, None, entry.publication
+            )
             self.due_at[job.id], self.leases[job.id] = entry.due_at, entry.lease
+            if entry.spent:
+                self.spent[job.id] = dict(entry.spent)
 
     def answered(self, sender, key, now):
         self._answer()
@@ -142,12 +158,13 @@ class FakeQueue:
             return accepted
         if any(self._full(job.sender, job.receiver) for job in jobs):
             raise QueueFull()
-        if self.short is not None:
-            raise self.short
+        each = self._take(jobs[0].sender, spend, len(jobs), now)
         for job in jobs:
             self.jobs[job.id] = job
             self.rows[job.id] = Record(job.id, job.kind, job.sender, job.receiver, job.name, PENDING, 0, None, None)
-        accepted = Accepted({job.receiver: job.id for job in jobs}, {})
+            if each:
+                self.spent[job.id] = each
+        accepted = Accepted({job.receiver: job.id for job in jobs}, {name: amount * len(jobs) for name, amount in each.items()})
         if key is not None:
             self.keys[jobs[0].sender, key] = (accepted, now)
         return accepted
@@ -162,12 +179,13 @@ class FakeQueue:
         if key is not None and (first := self._published(publisher, key, now)) is not None:
             return first
         made = [copy for copy in copies if not self._full(publisher, copy.receiver)]
-        if made and self.short is not None:
-            raise self.short
+        charged = self._take(publisher, spend, 1, now) if made else {}
+        if charged:
+            self.paid[publication] = (publisher, charged)
         for copy in made:
             self.jobs[copy.id] = copy
             self.rows[copy.id] = Record(copy.id, copy.kind, publisher, copy.receiver, event, PENDING, 0, None, publication)
-        answer = Publication(publication, len(made), tuple(copy.receiver for copy in copies if copy not in made), {})
+        answer = Publication(publication, len(made), tuple(copy.receiver for copy in copies if copy not in made), charged)
         if key is not None:
             self.publications[publisher, key] = (answer, now)
         return answer
@@ -193,12 +211,7 @@ class FakeQueue:
 
     def cancel(self, sender, ids, now):
         self._answer()
-        changed = []
-        for row in self.get(sender, ids):
-            if row.status == PENDING:
-                self.rows[row.id] = replace(row, status=CANCELLED)
-                changed.append(self.rows[row.id])
-        return tuple(changed)
+        return self._change((row for row in self.get(sender, ids) if row.status == PENDING), CANCELLED, now)
 
     def due(self, now, limit):
         self._answer()
@@ -220,6 +233,7 @@ class FakeQueue:
             return None
         self.rows[id] = replace(row, status=status, http_status=http_status)
         self.due_at[id], self.leases[id] = due_at, None
+        self._give_back([self.rows[id]], now)
         return self.rows[id]
 
     @contextmanager
@@ -229,7 +243,8 @@ class FakeQueue:
 
     def expire(self, now):
         self._answer("expire")
-        return self._change((row for row in self.rows.values() if row.status == PENDING and self._expired(row, now)), EXPIRED)
+        self.steps.append("expire")
+        return self._change((row for row in self.rows.values() if row.status == PENDING and self._expired(row, now)), EXPIRED, now)
 
     def routes(self):
         self._answer()
@@ -237,14 +252,29 @@ class FakeQueue:
 
     def cancel_route(self, kind, sender, receiver, name, now):
         self._answer("cancel_route")
+        self.steps.append("cancel_route")
         route = (kind, sender, receiver, name)
         return self._change(
             (row for row in self.rows.values() if row.status == PENDING and (row.kind, row.sender, row.receiver, row.name) == route),
             CANCELLED,
+            now,
         )
+
+    def refund_publications(self, now):
+        self._answer("refund_publications")
+        self.steps.append("refund_publications")
+        given = 0
+        for publication, (publisher, spent) in sorted(self.paid.items()):
+            statuses = {row.status for row in self.rows.values() if row.publication == publication}
+            if publication not in self.refunded and statuses and statuses <= set(GIVEN_BACK):
+                self.refunded.add(publication)
+                self._give(publisher, spent, now)
+                given += 1
+        return given
 
     def forget(self, now):
         self._answer("forget")
+        self.steps.append("forget")
         self.forgotten.append(now)
 
     def _published(self, publisher, key, now):
@@ -275,11 +305,46 @@ class FakeQueue:
         job = self.jobs.get(row.id)
         return job is not None and job.expires_at <= now
 
-    def _change(self, rows, status):
+    def _change(self, rows, status, now):
         changed = [replace(row, status=status) for row in list(rows)]
         for row in changed:
             self.rows[row.id] = row
+        self._give_back(changed, now)
         return tuple(changed)
+
+    def _take(self, app, spend, times, now):
+        """What one job, or the publish, spent of `app`'s balances that exist; CreditsShort, taking nothing, when they
+        hold less than `times` that, with the seconds until they all would (None if one never will, or is asked more
+        than it can hold)."""
+        held = {name: self.credits[app, name] for name in spend if (app, name) in self.credits}
+        wanted = {name: spend[name] * times for name in held}
+        if any(wanted[name] > capacity for name, (_, capacity, _, _) in held.items()):
+            raise CreditsShort(None)
+        now_held = {name: refilled(amount, capacity, refill, at, now * MICRO) for name, (amount, capacity, refill, at) in held.items()}
+        waits = [
+            wait_for(amount, wanted[name], capacity, refill, at, now * MICRO)
+            for name, (amount, capacity, refill, at) in held.items()
+            if now_held[name][0] < wanted[name]
+        ]
+        if waits:
+            raise CreditsShort(None if None in waits else max(waits))
+        for name, (_, capacity, refill, _) in held.items():
+            self.credits[app, name] = [now_held[name][0] - wanted[name], capacity, refill, now_held[name][1]]
+        return {name: spend[name] for name in held}
+
+    def _give_back(self, rows, now):
+        """What each job made failed, expired or cancelled spent, given back once."""
+        for row in rows:
+            if row.kind == JOB and row.status in GIVEN_BACK and row.id in self.spent and row.id not in self.refunded:
+                self.refunded.add(row.id)
+                self._give(row.sender, self.spent[row.id], now)
+
+    def _give(self, app, amounts, now):
+        for name, amount in amounts.items():
+            if (app, name) in self.credits:
+                held, capacity, refill, at = self.credits[app, name]
+                held, at = refilled(held, capacity, refill, at, now * MICRO)
+                self.credits[app, name] = [min(held + amount, capacity), capacity, refill, at]
 
     def _answer(self, what=None):
         if self.down or what in self.failing:
@@ -302,6 +367,7 @@ class FakeClaiming:
             self.queue.due_at[row.id], self.queue.leases[row.id] = self.now, None
             if status == FAILED:
                 failed.append(self.queue.rows[row.id])
+        self.queue._give_back(failed, self.now)
         return tuple(failed)
 
     def in_flight(self):
@@ -314,7 +380,7 @@ class FakeClaiming:
 
     def cancel(self, ids):
         self.queue._answer()
-        return self.queue._change((row for row in self._mine() if row.id in ids and row.status == PENDING), CANCELLED)
+        return self.queue._change((row for row in self._mine() if row.id in ids and row.status == PENDING), CANCELLED, self.now)
 
     def paced(self, balance):
         self.queue._answer()

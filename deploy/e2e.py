@@ -708,6 +708,81 @@ async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> No
     expect("no callback token is in the dispatchers' logs", any(token in logged for token in tokens if token), False)
 
 
+async def sends_are_paid_for(app: App, run: str) -> None:
+    """On the real database a send spends the sender's balance in the transaction that queues it: 20 sends at once
+    against one credit queue exactly one; a balance that does not exist charges nothing; a cancelled job, and one that
+    expires, each give their credit back once."""
+    before = app.call("GET", "/apps/self").json()
+    endpoints = {"paid": {"url": "http://doorman:9201/paid"}}
+    expect(
+        "an app declares an endpoint nothing answers",
+        app.call("PUT", "/apps/self", json=before | {"endpoints": endpoints, "accepts": {"paid": {"endpoint": "paid"}}}).status_code,
+        204,
+    )
+    credits, name, held = app.client().credits, f"sends:{run}", app.token()
+    await credits.create(name, capacity=2, refill=Never())
+
+    def send(spend: dict, max_wait: int = 600) -> httpx.Response:
+        body = {"to": app.name, "name": "paid", "payload": {"n": 1}, "max_wait": max_wait, "spend": spend}
+        return app.call("POST", "/jobs", held, json=body)
+
+    def left() -> int:
+        return app.call("POST", "/credits/read", held, json={"names": [name]}).json()["balances"][0]["amount"]
+
+    first = send({name: 1})
+    expect("a paid send is charged 1", (first.status_code, first.json().get("charged")), (200, {name: 1}))
+    expect("and the balance reads 1", left(), 1)
+    paid = first.json()["ids"][app.name]
+
+    seen, reading = [], threading.Event()
+
+    def watch() -> None:
+        while not reading.is_set():
+            seen.append(left())
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    with ThreadPoolExecutor(20) as pool:
+        answers = list(pool.map(lambda _: send({name: 1}), range(20)))
+    reading.set()
+    watcher.join(30)
+    codes = sorted(answer.status_code for answer in answers)
+    expect("20 paid sends at once on one credit: exactly one more is accepted, the rest 402", codes, [200] + [402] * 19)
+    expect(
+        "a balance that never refills gives no Retry-After", {a.headers.get("Retry-After") for a in answers if a.status_code == 402}, {None}
+    )
+    expect("the balance never reads below 0, and reads 0 after", (min([*seen, left()]), left()), (0, 0))
+    other = next(answer.json()["ids"][app.name] for answer in answers if answer.status_code == 200)
+
+    nowhere = send({f"nowhere:{run}": 1})
+    expect(
+        "a send naming a balance that does not exist is accepted, charged nothing",
+        (nowhere.status_code, nowhere.json().get("charged")),
+        (200, {}),
+    )
+
+    def waiting(id: str) -> bool:
+        delivery = deliveries_of(app, [id], held)[id]
+        return delivery["status"] == "pending" and delivery["attempts"] >= 1
+
+    expect("the paid job fails its first attempt and waits for a retry", bool(until(lambda: waiting(paid), 30, 0.25)), True)
+    cancelled = app.call("POST", "/deliveries/cancel", held, json={"ids": [paid]}).json()["cancelled"]
+    expect("cancelling the paid job puts its credit back", (cancelled, left()), ([paid], 1))
+    again = app.call("POST", "/deliveries/cancel", held, json={"ids": [paid]}).json()["cancelled"]
+    expect("and cancelling it again does not", (again, left()), ([], 1))
+
+    expiring = send({name: 1}, max_wait=1)
+    expect("a paid job with max_wait=1 takes the credit", (expiring.status_code, left()), (200, 0))
+    gone = expiring.json()["ids"][app.name]
+    expired = until(lambda: deliveries_of(app, [gone], held)[gone]["status"] == "expired", 60, 1)
+    expect("it fails its way to expired, and puts the credit back", (bool(expired), left()), (True, 1))
+
+    app.call("POST", "/deliveries/cancel", held, json={"ids": [other, nowhere.json()["ids"][app.name]]})
+    expect("the last paid job cancelled, the balance is full again", left(), 2)
+    await credits.delete(name)
+    expect("the app's definition is put back", app.call("PUT", "/apps/self", json=before).status_code, 204)
+
+
 FILL = """
 import os, sys, time
 from sqlalchemy import create_engine, text
@@ -1367,6 +1442,7 @@ async def main() -> None:
     expect("the person's token is issued for the sending app", claims(person)["azp"], reports.name)
     pushed = apps_send_their_logs(run, reports, billing, switch, person)
     await jobs_are_delivered(billing, reports, run, started)
+    await sends_are_paid_for(billing, run)
     if twin is None:
         expect("a third app is at hand for the events", None, "twin")
     else:

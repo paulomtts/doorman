@@ -77,8 +77,9 @@ class DispatchService:
         return record
 
     def sweep(self) -> tuple[int, int] | None:
-        """Expires what waited past its `max_wait`, cancels what lost its sender or consent, forgets what is old, and
-        returns how many it expired and cancelled; None, with nothing done, when another process is sweeping. What each
+        """Expires what waited past its `max_wait`, cancels what lost its sender or consent, gives back what each
+        publication none of whose copies was delivered spent, forgets what is old, and returns how many it expired and
+        cancelled; None, with nothing done, when another process is sweeping. What each
         step made final is recorded as soon as that step is done, so a later failure loses none of its lines."""
         with self._queue.sweeping() as mine:
             if not mine:
@@ -94,6 +95,7 @@ class DispatchService:
                     for record in changed:
                         self._outcomes.record(record)
                     cancelled += len(changed)
+            self._queue.refund_publications(now)
             self._queue.forget(now)
             return len(expired), cancelled
 
