@@ -44,9 +44,10 @@ class Claiming(Protocol):
         """The receiver's `delivering` rows."""
         ...
 
-    def candidates(self, limit: int) -> tuple[Waiting, ...]:
+    def candidates(self, limit: int, passed: tuple[str, ...] = ()) -> tuple[Waiting, ...]:
         """Up to `limit` of the receiver's `pending` rows whose retry time has passed and whose `expires_at` has not,
-        oldest first, locked (skipping rows another transaction holds) until the claim ends."""
+        but those named in `passed`, oldest first, locked (skipping rows another transaction holds) until the claim
+        ends. A claim may call it again, passing over the rows it has already chosen."""
         ...
 
     def cancel(self, ids: tuple[str, ...]) -> tuple[Record, ...]:

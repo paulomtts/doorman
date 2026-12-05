@@ -394,9 +394,10 @@ class FakeClaiming:
         self.queue._answer()
         return sum(row.status == DELIVERING for row in self._mine())
 
-    def candidates(self, limit):
+    def candidates(self, limit, passed=()):
         self.queue._answer()
-        return tuple(self.queue.jobs[row.id] for row in self._mine() if self.queue._due(row, self.now))[:limit]
+        due = (row for row in self._mine() if self.queue._due(row, self.now) and row.id not in passed)
+        return tuple(self.queue.jobs[row.id] for row in due)[:limit]
 
     def cancel(self, ids):
         self.queue._answer()

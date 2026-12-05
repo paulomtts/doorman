@@ -438,10 +438,11 @@ class DbClaiming:
         statement = select(func.count()).select_from(D).where(col(D.receiver) == self._receiver, col(D.status) == DELIVERING)
         return self._session.exec(statement).one()
 
-    def candidates(self, limit: int) -> tuple[Waiting, ...]:
+    def candidates(self, limit: int, passed: tuple[str, ...] = ()) -> tuple[Waiting, ...]:
+        due = (col(D.receiver) == self._receiver, col(D.status) == PENDING, col(D.due_at) <= self._now, col(D.expires_at) > self._now)
         statement = (
             select(D)
-            .where(col(D.receiver) == self._receiver, col(D.status) == PENDING, col(D.due_at) <= self._now, col(D.expires_at) > self._now)
+            .where(*due, col(D.id).not_in(passed))
             .order_by(col(D.accepted_at), col(D.id))
             .limit(limit)
             .with_for_update(skip_locked=True)

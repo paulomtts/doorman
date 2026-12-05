@@ -128,9 +128,39 @@ class DispatchService:
         places = min(MOST_IN_FLIGHT - claiming.in_flight(), room)
         if (to is not None and to.disabled) or places <= 0:
             return []
+        chosen: list[tuple[Waiting, str, str | None]] = []
+        held: dict[str, tuple[int, int | None]] = {}
+        left: dict[str, int] = {}
+        while len(chosen) < places:
+            asked = places - len(chosen)
+            found = claiming.candidates(asked, tuple(job.id for job, _, _ in chosen))
+            going = self._addressed(claiming, found, receiver, to, peers, final)
+            if token is None:
+                return []
+            waited = self._shared(claiming, going, held, left, chosen, now)
+            if len(found) < asked or not waited:
+                break
+        ready = self._paced(claiming, chosen, held, now)
+        taken = claiming.take(tuple(job.id for job, _ in ready), now) if ready else {}
+        return [
+            Attempt(job.id, receiver, taken[job.id], url, token, DeliveryRules.body(job, taken[job.id]))
+            for job, url in ready
+            if job.id in taken
+        ]
+
+    def _addressed(
+        self,
+        claiming: Claiming,
+        found: tuple[Waiting, ...],
+        receiver: str,
+        to: Peer | None,
+        peers: dict[str, Peer | None],
+        final: list[Record],
+    ) -> list[tuple[Waiting, str, str | None]]:
+        """Each of these candidates that still has consent, with its URL and pace; the others cancelled."""
         going: list[tuple[Waiting, str, str | None]] = []
         refused = []
-        for job in claiming.candidates(places):
+        for job in found:
             endpoint = self._endpoint(job.kind, job.sender, receiver, job.name, peers)
             address = None if endpoint is None or to is None else to.address(endpoint)
             if address is None:
@@ -139,38 +169,48 @@ class DispatchService:
                 going.append((job, *address))
         if refused:
             final += claiming.cancel(tuple(refused))
-        if not going or token is None:
-            return []
-        ready = self._paced(claiming, going, now)
-        taken = claiming.take(tuple(job.id for job, _ in ready), now) if ready else {}
-        return [
-            Attempt(job.id, receiver, taken[job.id], url, token, DeliveryRules.body(job, taken[job.id]))
-            for job, url in ready
-            if job.id in taken
-        ]
+        return going
 
-    def _paced(self, claiming: Claiming, going: list[tuple[Waiting, str, str | None]], now: int) -> list[tuple[Waiting, str]]:
-        """Each delivery about to be taken and its URL, but those whose endpoint has a pace that the receiver's balance
-        of that name cannot pay now. The balances are read first, without a lock, and shared out oldest first: a
-        delivery left short makes every due delivery of its route (kind, sender, name) wait, with no attempt counted,
-        until the balance would hold a credit, or `PACE_WAIT` when it never would by itself. Only then are the credits
-        of those going taken, in one call that locks the balances last; one found short there after all waits alone."""
-        held = claiming.paces(tuple(sorted({pace for _, _, pace in going if pace})))
-        left = {name: amount for name, (amount, _) in held.items()}
-        ready, short = [], {}
+    def _shared(
+        self,
+        claiming: Claiming,
+        going: list[tuple[Waiting, str, str | None]],
+        held: dict[str, tuple[int, int | None]],
+        left: dict[str, int],
+        chosen: list[tuple[Waiting, str, str | None]],
+        now: int,
+    ) -> bool:
+        """Adds to `chosen` each of these deliveries whose pace, if any, the receiver's balance of that name can still
+        pay, oldest first, counting down `left` across the claim's reads; the balances are read once each, without a
+        lock, into `held`. A delivery left short makes every due delivery of its route (kind, sender, name) wait, with
+        no attempt counted, until the balance would hold a credit, or `PACE_WAIT` when it never would by itself. True
+        when a route was made to wait."""
+        unread = tuple(sorted({pace for _, _, pace in going if pace and pace not in held}))
+        if unread:
+            read = claiming.paces(unread)
+            held.update(read)
+            left.update({name: amount for name, (amount, _) in read.items()})
+        short: dict[tuple[str, str, str], int | None] = {}
         for job, url, pace in going:
             if pace in left and left[pace] <= 0:
                 short.setdefault((job.kind, job.sender, job.name), held[pace][1])
                 continue
             if pace in left:
                 left[pace] -= 1
-            ready.append((job, url, pace))
+            chosen.append((job, url, pace))
         for (kind, sender, name), wait in short.items():
             claiming.wait_route(kind, sender, name, now + (PACE_WAIT if wait is None else wait))
-        paying = tuple(pace for _, _, pace in ready if pace in held)
+        return bool(short)
+
+    def _paced(
+        self, claiming: Claiming, chosen: list[tuple[Waiting, str, str | None]], held: dict[str, tuple[int, int | None]], now: int
+    ) -> list[tuple[Waiting, str]]:
+        """Each chosen delivery and its URL, once the credits of those paced are taken, in one call that locks the
+        balances last; one found short there after all waits alone."""
+        paying = tuple(pace for _, _, pace in chosen if pace in held)
         waits = iter(claiming.paced(paying) if paying else ())
         taken = []
-        for job, url, pace in ready:
+        for job, url, pace in chosen:
             wait = next(waits) if pace in held else 0
             if wait == 0:
                 taken.append((job, url))

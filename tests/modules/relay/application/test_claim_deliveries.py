@@ -507,13 +507,15 @@ def test_no_credit_is_taken_for_deliveries_made_to_wait():
     assert [(queue.rows[an_id(n)].status, queue.rows[an_id(n)].attempts) for n in (3, 4)] == [(PENDING, 0)] * 2
 
 
-def test_a_short_pace_makes_every_due_delivery_of_its_route_wait_and_only_that_route():
+def test_a_short_pace_makes_every_due_delivery_of_each_short_route_wait():
+    """`refund` from `billing` and from `shop` are two routes, both short; the row due later keeps its time."""
     queue = FakeQueue(
         queued=[*shop(1, 2, 3, 4, 5, 6), *shop(7, sender="shop"), *shop(8, attempts=1, due_at=NOW_S + 300)],
         credits={HOOKS: balance(0, refill=EVERY_30_S)},
     )
     controller(queue=queue).claim(ClaimDeliveries(20))
-    assert [queue.due_at[an_id(n)] for n in range(1, 9)] == [NOW_S + 30] * 6 + [None, NOW_S + 300]
+    assert [queue.due_at[an_id(n)] for n in range(1, 9)] == [NOW_S + 30] * 7 + [NOW_S + 300]
+    assert queue.steps.count("wait_route") == 2
     assert all(queue.rows[an_id(n)].attempts == 0 for n in range(1, 8))
 
 
@@ -528,3 +530,84 @@ def test_a_full_balance_that_refills_makes_the_rest_wait_until_its_next_credit()
     queue = FakeQueue(queued=shop(1, 2), credits={HOOKS: balance(1, capacity=1, refill=Refill(STEADY, 1, 2))})
     controller(queue=queue).claim(ClaimDeliveries(20))
     assert (queue.rows[an_id(1)].status, queue.due_at[an_id(2)]) == (DELIVERING, NOW_S + 2)
+
+
+def routed(count, pace="hooks"):
+    """`shop` as it takes `refund` from `billing`, and the jobs `r0`..`r<count - 1>` from `billing` at the endpoint
+    `billing`, paced by `hooks`; with `pace="calls"`, at an endpoint `desk` paced by `calls` instead."""
+    endpoints = {**SHOP_ENDPOINTS, "desk": ("https://shop.example/desk", "calls")}
+    where = "billing" if pace == "hooks" else "desk"
+    accepts = {**SHOP_ACCEPTS, **{f"r{n}": (where, ("billing",)) for n in range(count)}}
+    return a_peer(endpoints=endpoints, accepts=accepts)
+
+
+def spread(count, start=1, route_start=0):
+    """One job for each of `count` routes `r<route_start>`.. from `billing` to `shop`, numbered from `start`."""
+    return [queued(start + n, name=f"r{route_start + n}") for n in range(count)]
+
+
+@pytest.mark.parametrize("routes", [12, 20, 40])
+def test_a_paced_backlog_over_many_routes_does_not_starve_the_receiver_s_deliveries_without_a_pace(routes):
+    """Two jobs on each of many paced routes, more than the places many times over, one credit every 2 seconds, and
+    one unpaced delivery arriving at each round: each unpaced one is delivered in the round it arrives or the next."""
+    clock = FakeClock(NOW)
+    backlog = [*spread(routes), *spread(routes, start=1000)]
+    queue = FakeQueue(queued=backlog, credits={HOOKS: balance(1, capacity=1, refill=Refill(STEADY, 1, 2))})
+    callbacks = FakeCallbacks({BILLING_URL: 204, JOBS_URL: 204})
+    relay = controller(peers=(routed(routes), *PEERS[1:]), queue=queue, clock=clock, callbacks=callbacks)
+    arrived = {}
+
+    def arriving(second):
+        arrived[an_id(5000 + second)] = second
+        return own_label(5000 + second)
+
+    delivered = rounds(relay, queue, clock, 60, arriving)
+    labels = [id for id in delivered if id in arrived]
+    assert labels == list(arrived)
+    assert max(queue.delivered_at[id] - NOW_S - arrived[id] for id in labels) <= 1
+    paced = [id for id in delivered if id not in arrived]
+    assert min(25, 2 * routes) <= len(paced) <= 31
+
+
+def test_each_paced_route_is_served_first_in_first_out_however_many_there_are():
+    clock = FakeClock(NOW)
+    backlog = [*spread(12), *spread(12, start=100), *spread(12, start=200)]
+    queue = FakeQueue(queued=backlog, credits={HOOKS: balance(1, capacity=1, refill=Refill(STEADY, 1, 1))})
+    relay = controller(peers=(routed(12), *PEERS[1:]), queue=queue, clock=clock, callbacks=FakeCallbacks({BILLING_URL: 204}))
+    delivered = rounds(relay, queue, clock, 60)
+    assert len(delivered) == 36
+    for route in range(12):
+        mine = [id for id in delivered if queue.rows[id].name == f"r{route}"]
+        assert mine == [an_id(1 + route), an_id(100 + route), an_id(200 + route)]
+
+
+def test_the_claim_keeps_looking_past_short_routes_and_shares_the_credits_once():
+    """Ten paced routes, two credits: the first two routes go, every other one waits, and the two unpaced jobs behind
+    them all fill the places left; the credits are taken in one call, the balance locked once."""
+    queue = FakeQueue(queued=[*spread(10), *own_label(11, 12)], credits={HOOKS: balance(2)})
+    claimed = controller(peers=(routed(10), *PEERS[1:]), queue=queue).claim(ClaimDeliveries(20))
+    assert {one.id for one in claimed.attempts} == {an_id(1), an_id(2), an_id(11), an_id(12)}
+    assert (queue.paced, queue.credits[HOOKS][0]) == ([("hooks", "hooks")], 0)
+    assert [queue.due_at[an_id(n)] for n in range(3, 11)] == [NOW_S + 60] * 8
+    assert queue.steps[-1] == "paced"
+
+
+def test_several_paces_on_one_receiver_are_each_shared_out_on_their_own():
+    """`hooks` holds one credit and `calls` two: one job of the `hooks` routes and two of the `calls` routes go."""
+    shop_peer = a_peer(
+        endpoints={**SHOP_ENDPOINTS, "desk": ("https://shop.example/desk", "calls")},
+        accepts={**SHOP_ACCEPTS, **{f"r{n}": ("billing" if n < 6 else "desk", ("billing",)) for n in range(12)}},
+    )
+    queue = FakeQueue(queued=spread(12), credits={HOOKS: balance(1), ("shop", "calls"): balance(2)})
+    claimed = controller(peers=(shop_peer, *PEERS[1:]), queue=queue).claim(ClaimDeliveries(20))
+    assert {one.id for one in claimed.attempts} == {an_id(1), an_id(7), an_id(8)}
+    assert (queue.credits[HOOKS][0], queue.credits["shop", "calls"][0]) == (0, 0)
+    assert queue.paced == [("hooks", "calls", "calls")]
+
+
+def test_the_claim_ends_when_every_due_delivery_is_paced_and_short():
+    queue = FakeQueue(queued=spread(40), credits={HOOKS: balance(0)})
+    claimed = controller(peers=(routed(40), *PEERS[1:]), queue=queue).claim(ClaimDeliveries(20))
+    assert (claimed.attempts, queue.paced) == ((), [])
+    assert {queue.due_at[an_id(n)] for n in range(1, 41)} == {NOW_S + 60}
+    assert all(queue.rows[an_id(n)].attempts == 0 for n in range(1, 41))

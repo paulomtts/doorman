@@ -280,6 +280,7 @@ def test_candidates_are_the_receiver_s_due_rows_oldest_first_up_to_the_limit():
         assert [job.id for job in claiming.candidates(2)] == [an_id(2), an_id(3)]
         assert [job.id for job in claiming.candidates(9)] == [an_id(2), an_id(3), an_id(1)]
         assert claiming.in_flight() == 1
+        assert [job.id for job in claiming.candidates(2, passed=(an_id(2),))] == [an_id(3), an_id(1)]
 
 
 def test_a_claim_cancels_what_it_names_and_marks_it_final():

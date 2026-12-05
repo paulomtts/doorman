@@ -1330,6 +1330,7 @@ async def main() -> None:
     run = secrets.token_hex(3)
     started = datetime.now(UTC).isoformat()
     operator = token({"grant_type": "password", "client_id": "doorman-operator", "username": "demo", "password": ENV["DEMO_USER_PASSWORD"]})
+    operator_at = time.monotonic()
     as_operator = {"Authorization": f"Bearer {operator}"}
 
     def issue(name: str) -> httpx.Response:
@@ -1572,7 +1573,7 @@ async def main() -> None:
     expect("a disabled account is denied within 30 seconds", await client.items.can(ana, "invoice:view", "456"), False)
     expect("and lists nothing", allowed_page(billing, ana, "invoice:view").json(), {"resource_ids": [], "next": None})
 
-    operating = {"at": time.monotonic(), "token": operator}
+    operating = {"at": operator_at, "token": operator}
 
     def switch(app: App, what: str) -> httpx.Response:
         """An operator's change to the app. The operator's token is kept, so a change starts at once, and fetched again
