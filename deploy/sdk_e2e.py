@@ -32,8 +32,10 @@ from doorman_client import (
     LogLine,
     NotAllowed,
     Operator,
+    Published,
     Reset,
     Steady,
+    Subscription,
     Take,
     Unauthenticated,
 )
@@ -58,7 +60,7 @@ DEFINITION = Definition(
         "paced": Endpoint("http://notes:9100/hooks", pace="hooks"),
     }},
     accepts={{"print-label": "jobs", "reprint": "failing", "refund": Accept("paced", from_apps=["crm", "billing"])}},
-    publishes={{"order-shipped": ["crm", "billing"]}},
+    publishes={{"order-shipped": ["crm", "billing", "{name}"]}},
 )
 doorman = Doorman(DEFINITION, doorman_url="{doorman}", realm_url="{realm}")
 """
@@ -254,6 +256,7 @@ async def sdk_calls(
         await list_calls(doorman, operator, definition, name, person, user, run)
         await credit_calls(doorman, run)
         await job_calls(doorman, name)
+        await event_calls(doorman, name, run)
 
         marker = f"sdk-line-{run}"
         await doorman.logs.send([marker, LogLine(f"{marker} dated", datetime.now(UTC))], service="sdk")
@@ -474,6 +477,52 @@ async def job_calls(doorman: Doorman, name: str) -> None:
         expect("deliveries.list by status", (failing.id in listed, sent.id in listed), (True, False))
         everything = [d.id async for d in doorman.deliveries.list()]
         expect("deliveries.list holds both", {failing.id, sent.id} <= set(everything), True)
+
+
+async def event_calls(doorman: Doorman, name: str, run: str) -> None:
+    """Every `Events` method, against the stack: the app, listed for its own event, subscribes to it, publishes it, and
+    the copy arrives at its endpoint and passes `verify`; once unsubscribed, a publish makes no copy."""
+    heard, payload = f"{name}.order-shipped", {"text": "ação ✓", "run": run}
+    with Receiver() as receiver:
+        await doorman.events.subscribe(heard, endpoint="jobs")
+        expect("events.subscribe, read back by events.subscriptions", await doorman.events.subscriptions(), [Subscription(heard, "jobs")])
+        published = await doorman.events.publish("order-shipped", payload, key=f"ship-{run}")
+        expect(
+            "events.publish answers one copy, none skipped, nothing charged",
+            (published.copies, published.skipped, published.charged),
+            (1, 0, {}),
+        )
+        again = await doorman.events.publish("order-shipped", payload, key=f"ship-{run}")
+        expect("the same key publishes once", again, published)
+        copies = [d async for d in doorman.deliveries.list(publication=published.id)]
+        expect(
+            "deliveries.list(publication=) holds the copy",
+            [(d.kind, d.to, d.name, d.publication) for d in copies],
+            [("event", name, "order-shipped", published.id)],
+        )
+        if copies:
+            seen = await settled(doorman, copies[0].id, lambda d: d.status == "delivered")
+            expect("the copy is delivered", seen.status, "delivered")
+            arrived = receiver.of(copies[0].id)
+            expect("the endpoint got it once", len(arrived), 1)
+            if arrived:
+                delivery = await doorman.deliveries.verify({"Authorization": arrived[0]["authorization"]}, arrived[0]["body"])
+                expect(
+                    "deliveries.verify reads the event as published",
+                    (delivery.kind, delivery.sender, delivery.name, delivery.payload),
+                    ("event", name, "order-shipped", payload),
+                )
+        expect(
+            "subscribing to an event that does not exist is a 404",
+            await refused(doorman.events.subscribe(f"nobody-{run}.x", endpoint="jobs")),
+            404,
+        )
+        expect("publishing an event the definition does not list is a 422", await refused(doorman.events.publish(f"other-{run}")), 422)
+        await doorman.events.unsubscribe([heard, heard])
+        expect("events.unsubscribe", await doorman.events.subscriptions(), [])
+        after = await doorman.events.publish("order-shipped")
+        expect("and a publish then makes no copy", (after.copies, after.skipped), (0, 0))
+        expect("a publish answer is a Published", isinstance(after, Published), True)
 
 
 async def refused_type(call: object) -> type | None:

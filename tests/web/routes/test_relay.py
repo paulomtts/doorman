@@ -13,16 +13,25 @@ from app.modules.relay.contract import (
     DeliveryView,
     Full,
     ListDeliveries,
+    ListSubscriptions,
     PublicationId,
+    Published,
+    PublishEvent,
     ReadDeliveries,
     Refused,
     Rejected,
     SendJobs,
     Sent,
     Short,
+    Subscribe,
+    Subscribed,
+    SubscriptionsListed,
+    SubscriptionView,
     TooLarge,
     Unknown,
     Unreachable,
+    Unsubscribe,
+    Unsubscribed,
 )
 from app.web.body_limit import MOST_BODY, TOO_LARGE, BodyLimit
 
@@ -532,6 +541,387 @@ DEEP = "[" * 5000 + "]" * 5000
 
 @pytest.mark.parametrize("method, path, body, name, result", EVERY_ROUTE)
 def test_a_body_too_deep_to_read_is_a_client_error(client, method, path, body, name, result):
+    relay = Mock(**{f"{name}.return_value": result})
+    page = client(relay=relay).request(method.upper(), path, content=DEEP, headers=JSON)
+    assert page.status_code < 500
+    assert (relay.mock_calls == []) is (method != "get")
+
+
+NO_SUCH_EVENT = {"detail": "No such event, or its publisher does not let this app hear it."}
+REFUSED = {"detail": "The app is disabled, or its token was issued before its last cut-off."}
+EVENT = {"payload": {"order": 7}}
+EVENTS = {"events": ["shop.order-shipped"], "endpoint": "orders"}
+REMOVED = {"events": ["shop.order-shipped"]}
+
+
+@pytest.mark.parametrize(
+    "result, expected, status",
+    [
+        pytest.param(
+            Published(PublicationId("p1"), 1, 1, {}),
+            {"id": "p1", "copies": 1, "skipped": 1, "charged": {}},
+            200,
+            id="one copy, one skipped",
+        ),
+        pytest.param(
+            Published(PublicationId("p1"), 2, 0, {"events:acme": 5}),
+            {"id": "p1", "copies": 2, "skipped": 0, "charged": {"events:acme": 5}},
+            200,
+            id="charged",
+        ),
+        pytest.param(
+            Published(PublicationId("p1"), 0, 0, {}), {"id": "p1", "copies": 0, "skipped": 0, "charged": {}}, 200, id="no subscriber"
+        ),
+        pytest.param(Short(30), {"detail": "A balance to spend from is short."}, 402, id="short"),
+        pytest.param(TooLarge(), {"detail": "A payload is at most 64 KiB (65,536 bytes) once encoded."}, 413, id="too large"),
+        pytest.param(
+            Rejected("The app's definition does not publish this event."),
+            {"detail": "The app's definition does not publish this event."},
+            422,
+            id="not published",
+        ),
+        pytest.param(Refused(), REFUSED, 401, id="the publisher is refused"),
+        pytest.param(Unreachable(), UNAVAILABLE, 503, id="the database is down"),
+    ],
+)
+def test_publishing(client, result, expected, status):
+    page = client(relay=Mock(publish=Mock(return_value=result))).post("/events/order-shipped", json=EVENT)
+    assert (page.status_code, shown(page)) == (status, expected)
+
+
+def test_a_publisher_is_told_counts_and_never_who(client):
+    page = client(relay=Mock(publish=Mock(return_value=Published(PublicationId("p1"), 1, 1, {})))).post("/events/order-shipped", json=EVENT)
+    assert sorted(shown(page)) == ["charged", "copies", "id", "skipped"]
+
+
+def test_a_short_publish_says_when_to_come_back_when_it_knows(client):
+    pages = [client(relay=Mock(publish=Mock(return_value=Short(wait)))).post("/events/order-shipped", json=EVENT) for wait in (30, None)]
+    assert [page.headers.get("Retry-After") for page in pages] == ["30", None]
+
+
+@pytest.mark.parametrize(
+    "result, expected, status",
+    [
+        pytest.param(Subscribed(), "", 204, id="subscribed"),
+        pytest.param(Unknown(), NO_SUCH_EVENT, 404, id="no such event, or not let to hear it"),
+        pytest.param(
+            Rejected("The endpoint is not one the app's definition declares."),
+            {"detail": "The endpoint is not one the app's definition declares."},
+            422,
+            id="rejected",
+        ),
+        pytest.param(Refused(), REFUSED, 401, id="the subscriber is refused"),
+        pytest.param(Unreachable(), UNAVAILABLE, 503, id="the database is down"),
+    ],
+)
+def test_subscribing(client, result, expected, status):
+    page = client(relay=Mock(subscribe=Mock(return_value=result))).put("/subscriptions", json=EVENTS)
+    assert (page.status_code, shown(page)) == (status, expected)
+
+
+@pytest.mark.parametrize(
+    "result, expected, status",
+    [
+        pytest.param(Unsubscribed(), "", 204, id="unsubscribed"),
+        pytest.param(Rejected("Name 1 to 100 events at a time."), {"detail": "Name 1 to 100 events at a time."}, 422, id="rejected"),
+        pytest.param(Refused(), REFUSED, 401, id="the subscriber is refused"),
+        pytest.param(Unreachable(), UNAVAILABLE, 503, id="the database is down"),
+    ],
+)
+def test_unsubscribing(client, result, expected, status):
+    page = client(relay=Mock(unsubscribe=Mock(return_value=result))).post("/subscriptions/remove", json=REMOVED)
+    assert (page.status_code, shown(page)) == (status, expected)
+
+
+@pytest.mark.parametrize(
+    "result, expected, status",
+    [
+        pytest.param(
+            SubscriptionsListed((SubscriptionView("shop.order-shipped", "orders"), SubscriptionView("crm.lead-won", "leads"))),
+            {"subscriptions": [{"event": "shop.order-shipped", "endpoint": "orders"}, {"event": "crm.lead-won", "endpoint": "leads"}]},
+            200,
+            id="listed",
+        ),
+        pytest.param(SubscriptionsListed(()), {"subscriptions": []}, 200, id="none"),
+        pytest.param(Unreachable(), UNAVAILABLE, 503, id="the database is down"),
+    ],
+)
+def test_listing_subscriptions(client, result, expected, status):
+    page = client(relay=Mock(subscriptions=Mock(return_value=result))).get("/subscriptions")
+    assert (page.status_code, shown(page)) == (status, expected)
+
+
+EVENT_ANSWERS = {
+    "publish": Published(PublicationId("p1"), 0, 0, {}),
+    "subscribe": Subscribed(),
+    "unsubscribe": Unsubscribed(),
+    "subscriptions": SubscriptionsListed(()),
+}
+
+
+@pytest.mark.parametrize(
+    "method, path, body, name, command",
+    [
+        pytest.param(
+            "post", "/events/order-shipped", EVENT, "publish", PublishEvent("billing", "order-shipped", '{"order":7}'), id="publish"
+        ),
+        pytest.param(
+            "post",
+            "/events/order-shipped",
+            {"payload": [1, "ação ✓", None], "max_wait": 3600, "spend": {"events:acme": 5}, "key": "ship-7"},
+            "publish",
+            PublishEvent("billing", "order-shipped", '[1,"ação ✓",null]', 3600, {"events:acme": 5}, "ship-7"),
+            id="publish with every field",
+        ),
+        pytest.param(
+            "post",
+            "/events/order-shipped",
+            {"payload": None, "max_wait": None, "spend": None, "key": None},
+            "publish",
+            PublishEvent("billing", "order-shipped", "null"),
+            id="publish, nulls left out",
+        ),
+        pytest.param(
+            "post", "/events/order-shipped", {}, "publish", PublishEvent("billing", "order-shipped", "null"), id="publish no payload"
+        ),
+        pytest.param(
+            "post",
+            "/events/Order%20Shipped",
+            EVENT,
+            "publish",
+            PublishEvent("billing", "Order Shipped", '{"order":7}'),
+            id="publish a wrong name",
+        ),
+        pytest.param("put", "/subscriptions", EVENTS, "subscribe", Subscribe("billing", ("shop.order-shipped",), "orders"), id="subscribe"),
+        pytest.param(
+            "put",
+            "/subscriptions",
+            {"events": ["shop.order-shipped", "crm.lead-won", "shop.order-shipped"], "endpoint": "orders"},
+            "subscribe",
+            Subscribe("billing", ("shop.order-shipped", "crm.lead-won"), "orders"),
+            id="subscribe, each event once",
+        ),
+        pytest.param(
+            "put", "/subscriptions", {"events": [], "endpoint": "orders"}, "subscribe", Subscribe("billing", (), "orders"), id="none"
+        ),
+        pytest.param(
+            "post",
+            "/subscriptions/remove",
+            {"events": ["shop.order-shipped", "shop.order-shipped", "crm.lead-won"]},
+            "unsubscribe",
+            Unsubscribe("billing", ("shop.order-shipped", "crm.lead-won")),
+            id="unsubscribe, each event once",
+        ),
+        pytest.param("get", "/subscriptions", None, "subscriptions", ListSubscriptions("billing"), id="list"),
+    ],
+)
+def test_an_event_request_becomes_exactly_that_command(client, method, path, body, name, command):
+    relay = Mock(**{f"{name}.return_value": EVENT_ANSWERS[name]})
+    client(relay=relay).request(method.upper(), path, json=body)
+    getattr(relay, name).assert_called_once_with(command)
+
+
+def test_the_publisher_and_subscriber_are_the_app_the_token_names(client):
+    relay = Mock(**{f"{name}.return_value": answer for name, answer in EVENT_ANSWERS.items()})
+    web = client(relay=relay, authenticate=Admitted(AppId("shop"), 1_767_225_600))
+    web.post("/events/order-shipped", json=EVENT)
+    web.put("/subscriptions", json=EVENTS)
+    web.post("/subscriptions/remove", json=REMOVED)
+    commands = [relay.publish.call_args.args[0], relay.subscribe.call_args.args[0], relay.unsubscribe.call_args.args[0]]
+    assert [(command.app, command.issued_at) for command in commands] == [("shop", 1_767_225_600)] * 3
+
+
+def test_a_published_payload_sent_escaped_arrives_unescaped(client):
+    relay = Mock(publish=Mock(return_value=EVENT_ANSWERS["publish"]))
+    body = json.dumps({"payload": {"ação": "✓ 😀"}}, ensure_ascii=True)
+    client(relay=relay).post("/events/order-shipped", content=body, headers=JSON)
+    assert relay.publish.call_args.args[0].payload == '{"ação":"✓ 😀"}'
+
+
+def test_a_published_payload_is_never_shown_in_a_refusal(client):
+    relay = Mock()
+    page = client(relay=relay).post("/events/order-shipped", json={"payload": "secret-7", "max_wait": "soon", "extra": "secret-8"})
+    assert page.status_code == 422
+    assert "secret" not in page.text
+    assert relay.mock_calls == []
+
+
+def test_the_largest_published_payload_fits_the_body_limit_however_it_is_escaped(client):
+    relay = Mock(publish=Mock(return_value=EVENT_ANSWERS["publish"]))
+    web = client(relay=relay)
+    web.app.add_middleware(BodyLimit)
+    body = json.dumps({"payload": "é" * 32_767}, ensure_ascii=True)
+    page = web.post("/events/order-shipped", content=body, headers=JSON)
+    assert page.status_code == 200
+    assert len(relay.publish.call_args.args[0].payload.encode()) == 65_536
+
+
+@pytest.mark.parametrize("depth", [100, 10_000, 100_000])
+def test_a_deeply_nested_published_payload_is_never_a_server_error(client, depth):
+    relay = Mock(publish=Mock(return_value=Rejected("The payload must be a JSON value whose text is valid UTF-8.")))
+    page = client(relay=relay).post("/events/order-shipped", content='{"payload": ' + "[" * depth + "]" * depth + "}", headers=JSON)
+    assert page.status_code < 500
+    assert "[[" not in page.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(EVENT | {"max_wait": True}, id="max_wait given as a bool"),
+        pytest.param(EVENT | {"max_wait": "60"}, id="max_wait given as text"),
+        pytest.param(EVENT | {"max_wait": 60.0}, id="max_wait given as a float"),
+        pytest.param(EVENT | {"spend": "events"}, id="spend given as text"),
+        pytest.param(EVENT | {"spend": {"events": True}}, id="an amount given as a bool"),
+        pytest.param(EVENT | {"spend": {"events": 1.5}}, id="an amount given as a fraction"),
+        pytest.param(EVENT | {"key": 7}, id="a key that is not text"),
+        pytest.param(EVENT | {"publisher": "crm"}, id="the publisher given"),
+        pytest.param(EVENT | {"event": "lead-won"}, id="an event given in the body"),
+        pytest.param(EVENT | {"to": "crm"}, id="a target given"),
+        pytest.param([EVENT], id="a list"),
+    ],
+)
+def test_a_publish_that_is_not_one_never_reaches_the_controller(client, body):
+    relay = Mock()
+    page = client(relay=relay).post("/events/order-shipped", json=body)
+    assert (page.status_code, "detail" in shown(page)) == (422, True)
+    assert relay.mock_calls == []
+
+
+def test_a_publisher_named_in_the_body_is_refused_by_name(client):
+    page = client(relay=Mock()).post("/events/order-shipped", json=EVENT | {"publisher": "crm"})
+    assert shown(page) == {"detail": "Unknown fields: publisher."}
+
+
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        pytest.param("put", "/subscriptions", {"endpoint": "orders"}, id="subscribe without events"),
+        pytest.param("put", "/subscriptions", {"events": ["shop.order-shipped"]}, id="subscribe without an endpoint"),
+        pytest.param("put", "/subscriptions", {"events": "shop.order-shipped", "endpoint": "orders"}, id="subscribe events given as text"),
+        pytest.param("put", "/subscriptions", {"events": ["shop.order-shipped", 7], "endpoint": "orders"}, id="an event that is not text"),
+        pytest.param("put", "/subscriptions", {"events": [None], "endpoint": "orders"}, id="an event that is null"),
+        pytest.param("put", "/subscriptions", {"events": ["shop.order-shipped"], "endpoint": 7}, id="an endpoint that is not text"),
+        pytest.param("put", "/subscriptions", EVENTS | {"app": "crm"}, id="subscribe with an unknown field"),
+        pytest.param("put", "/subscriptions", [EVENTS], id="subscribe a list"),
+        pytest.param("post", "/subscriptions/remove", {}, id="unsubscribe without events"),
+        pytest.param("post", "/subscriptions/remove", {"events": "shop.order-shipped"}, id="unsubscribe events given as text"),
+        pytest.param("post", "/subscriptions/remove", {"events": [True]}, id="unsubscribe an event that is not text"),
+        pytest.param("post", "/subscriptions/remove", REMOVED | {"endpoint": "orders"}, id="unsubscribe with an endpoint"),
+    ],
+)
+def test_a_subscription_request_that_is_not_one_never_reaches_the_controller(client, method, path, body):
+    relay = Mock()
+    page = client(relay=relay).request(method.upper(), path, json=body)
+    assert (page.status_code, "detail" in shown(page)) == (422, True)
+    assert relay.mock_calls == []
+
+
+def test_a_publish_is_counted_once_as_a_send(client):
+    web = client(relay=Mock(publish=Mock(return_value=EVENT_ANSWERS["publish"])))
+    web.post("/events/order-shipped", json=EVENT)
+    counted = [(call.args[0].key, call.args[0].limit, call.args[0].amount) for call in web.app.state.apps.throttle.call_args_list]
+    assert counted == [("send-ip:testclient", 1200, 1), ("send-app:billing", 600, 1)]
+
+
+def test_listing_subscriptions_is_counted_once(client):
+    web = client(relay=Mock(subscriptions=Mock(return_value=SubscriptionsListed(()))))
+    web.get("/subscriptions")
+    counted = [(call.args[0].key, call.args[0].limit, call.args[0].amount) for call in web.app.state.apps.throttle.call_args_list]
+    assert counted == [("ip:testclient", 1200, 1), ("app:billing", 600, 1)]
+
+
+EVENT_LISTS = [
+    pytest.param("put", "/subscriptions", {"endpoint": "orders"}, "subscribe", Subscribed(), id="subscribing"),
+    pytest.param("post", "/subscriptions/remove", {}, "unsubscribe", Unsubscribed(), id="unsubscribing"),
+]
+
+
+@pytest.mark.parametrize("method, path, extra, name, result", EVENT_LISTS)
+def test_a_list_of_events_counts_once_for_each_event(client, method, path, extra, name, result):
+    relay = Mock(**{f"{name}.return_value": result})
+    web = client(relay=relay)
+    web.request(method.upper(), path, json=extra | {"events": ["shop.a", "shop.b", "shop.a", "crm.c"]})
+    counted = [(call.args[0].key, call.args[0].limit, call.args[0].amount) for call in web.app.state.apps.throttle.call_args_list]
+    assert counted == [("ip:testclient", 1200, 1), ("app:billing", 600, 1), ("app:billing", 600, 2), ("ip:testclient", 1200, 2)]
+    assert getattr(relay, name).call_args.args[0].events == ("shop.a", "shop.b", "crm.c")
+
+
+@pytest.mark.parametrize("method, path, extra, name, result", EVENT_LISTS)
+def test_a_list_of_events_over_the_limit_is_refused_whole(client, method, path, extra, name, result):
+    relay = Mock()
+    web = client(relay=relay)
+    web.app.state.apps.throttle.return_value = None
+    web.app.state.apps.throttle.side_effect = lambda counted: Passed() if counted.counts_refused else Limited(30)
+    page = web.request(method.upper(), path, json=extra | {"events": ["shop.a", "shop.b"]})
+    assert (page.status_code, page.headers["Retry-After"], shown(page)) == (429, "30", {"detail": "Too many requests."})
+    assert relay.mock_calls == []
+
+
+@pytest.mark.parametrize("method, path, extra, name, result", EVENT_LISTS)
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param([f"shop.e{i}" for i in range(101)], id="101 events"),
+        pytest.param(["shop.a"] * 101, id="one event 101 times"),
+        pytest.param(["shop.a"] * 150, id="one event 150 times"),
+    ],
+)
+def test_a_list_of_more_than_100_events_is_refused_before_it_is_counted_or_sent(client, method, path, extra, name, result, events):
+    relay = Mock()
+    web = client(relay=relay)
+    page = web.request(method.upper(), path, json=extra | {"events": events})
+    assert ([problem["loc"] for problem in shown(page)["detail"]], page.status_code) == ([["body", "events"]], 422)
+    assert [call.args[0].amount for call in web.app.state.apps.throttle.call_args_list] == [1, 1]
+    assert relay.mock_calls == []
+
+
+EVENT_ROUTES = [
+    pytest.param("post", "/events/order-shipped", EVENT, "publish", EVENT_ANSWERS["publish"], id="publishing"),
+    pytest.param("put", "/subscriptions", EVENTS, "subscribe", Subscribed(), id="subscribing"),
+    pytest.param("post", "/subscriptions/remove", REMOVED, "unsubscribe", Unsubscribed(), id="unsubscribing"),
+    pytest.param("get", "/subscriptions", None, "subscriptions", SubscriptionsListed(()), id="listing subscriptions"),
+]
+
+
+@pytest.mark.parametrize("method, path, body, name, result", EVENT_ROUTES)
+def test_an_event_caller_over_the_limit_is_told_when_to_come_back(client, method, path, body, name, result):
+    relay = Mock()
+    page = client(relay=relay, throttle=Limited(42)).request(method.upper(), path, json=body)
+    assert (page.status_code, page.headers["Retry-After"], shown(page)) == (429, "42", {"detail": "Too many requests."})
+    assert relay.mock_calls == []
+
+
+@pytest.mark.parametrize("method, path, body, name, result", EVENT_ROUTES)
+def test_an_event_caller_without_a_token_is_turned_away(client, method, path, body, name, result):
+    relay = Mock()
+    page = client(relay=relay).request(method.upper(), path, json=body, headers={"Authorization": ""})
+    assert (page.status_code, shown(page)) == (401, {"detail": "A bearer token is required."})
+    assert relay.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "method, path, body, name",
+    [
+        pytest.param("post", "/events/order-shipped", '{"payload": "\\udfff", "k\\ud800": 1}', "publish", id="publishing"),
+        pytest.param("put", "/subscriptions", '{"events": ["s.\\ud800"], "endpoint": "\\udfff"}', "subscribe", id="subscribing"),
+        pytest.param("post", "/subscriptions/remove", '{"events": ["s.\\ud800"]}', "unsubscribe", id="unsubscribing"),
+        pytest.param("post", "/events/order-%ED%A0%80", '{"payload": 1}', "publish", id="a surrogate in the path"),
+    ],
+)
+def test_a_lone_surrogate_in_an_event_request_is_never_a_server_error(client, method, path, body, name):
+    relay = Mock(**{f"{name}.return_value": Rejected("No control or surrogate characters.")})
+    page = client(relay=relay).request(method.upper(), path, content=body, headers=JSON)
+    assert page.status_code < 500
+    page.json()
+
+
+def test_an_unknown_field_in_a_publish_is_refused_only_once_the_caller_is_counted(client):
+    page = client(relay=Mock(), throttle=Limited(42)).post("/events/order-shipped", json=EVENT | {"publisher": "crm"})
+    assert (page.status_code, shown(page)) == (429, {"detail": "Too many requests."})
+
+
+@pytest.mark.parametrize("method, path, body, name, result", EVENT_ROUTES)
+def test_an_event_body_too_deep_to_read_is_a_client_error(client, method, path, body, name, result):
     relay = Mock(**{f"{name}.return_value": result})
     page = client(relay=relay).request(method.upper(), path, content=DEEP, headers=JSON)
     assert page.status_code < 500

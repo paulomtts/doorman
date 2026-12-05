@@ -15,7 +15,7 @@ from doorman_client.definitions import Definitions
 from doorman_client.deliveries import Deliveries, Delivery, DeliveryStatus
 from doorman_client.errors import DoormanError, NoAccess, NotAllowed, Unauthenticated
 from doorman_client.items import Grant, Items, Permissions
-from doorman_client.jobs import Jobs, Sent, Spend
+from doorman_client.jobs import Events, Jobs, Published, Sent, Spend, Subscription
 from doorman_client.logs import JsonFormatter, LogLine
 from doorman_client.members import Member, Members
 from doorman_client.operator import Operator
@@ -44,6 +44,7 @@ __all__ = [
     "Doorman",
     "DoormanError",
     "Endpoint",
+    "Events",
     "Grant",
     "Items",
     "Jobs",
@@ -59,6 +60,7 @@ __all__ = [
     "Operator",
     "Permissions",
     "Principal",
+    "Published",
     "Redirect",
     "Registration",
     "RegistrationToken",
@@ -67,6 +69,7 @@ __all__ = [
     "Sessions",
     "Spend",
     "Steady",
+    "Subscription",
     "Store",
     "Take",
     "Unauthenticated",

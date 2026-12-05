@@ -1,10 +1,11 @@
-"""`doorman.jobs`: one target answers one ID and a list answers each, `spend` is written three ways, the payload goes as
-the JSON value it is, and a short balance says when to come back."""
+"""`doorman.jobs` and `doorman.events`: one target answers one ID and a list answers each, `spend` is written three ways,
+the payload goes as the JSON value it is, a short balance says when to come back, a publish answers counts, and events
+are subscribed to as a list."""
 
 import httpx
 import pytest
 
-from doorman_client import DoormanError, Sent
+from doorman_client import DoormanError, Published, Sent, Subscription
 
 
 def sent(ids, charged=None):
@@ -132,3 +133,142 @@ async def test_what_doorman_would_refuse_for_its_shape_is_not_sent(doorman, serv
 
 def test_a_sent_job_shows_no_payload():
     assert repr(Sent("d1", {})) == "Sent(id='d1', charged={})"
+
+
+def published(copies=1, skipped=0, charged=None):
+    return httpx.Response(200, json={"id": "p1", "copies": copies, "skipped": skipped, "charged": charged or {}})
+
+
+async def test_a_publish_answers_how_many_copies_and_skips_and_never_who(doorman, server):
+    server.on("POST", "/events/order-shipped", published(1, 1))
+    assert await doorman.events.publish("order-shipped", {"order": 7}) == Published("p1", 1, 1, {})
+    assert server.to_doorman()[-1].json == {"payload": {"order": 7}}
+
+
+async def test_a_publish_sends_what_is_given_and_null_for_no_payload(doorman, server):
+    server.on("POST", "/events/order-shipped", published(charged={"events:acme": 2}))
+    answer = await doorman.events.publish("order-shipped", spend={"events:acme": 2}, max_wait=60, key="k")
+    assert server.to_doorman()[-1].json == {"payload": None, "max_wait": 60, "spend": {"events:acme": 2}, "key": "k"}
+    assert answer.charged == {"events:acme": 2}
+
+
+async def test_a_published_payload_keeps_its_letters(doorman, server):
+    server.on("POST", "/events/order-shipped", published())
+    await doorman.events.publish("order-shipped", {"text": "ação ✓ 😀"})
+    assert "ação ✓ 😀".encode() in server.to_doorman()[-1].body
+
+
+async def test_an_event_s_name_is_one_path_segment(doorman, server):
+    server.on("POST", "/events/order%20shipped%3F", published())
+    await doorman.events.publish("order shipped?")
+    assert server.to_doorman()[-1].path == "/events/order%20shipped%3F"
+
+
+@pytest.mark.parametrize(
+    "event, endpoint, sent",
+    [
+        pytest.param("shop.order-shipped", "orders", ["shop.order-shipped"], id="one event is a list of one"),
+        pytest.param(("shop.a", "crm.b", "shop.a"), "orders", ["shop.a", "crm.b"], id="a list, each once in order"),
+        pytest.param(iter(["shop.a"]), "orders", ["shop.a"], id="any iterable"),
+    ],
+)
+async def test_events_are_subscribed_to_as_a_list(doorman, server, event, endpoint, sent):
+    server.on("PUT", "/subscriptions", httpx.Response(204))
+    assert await doorman.events.subscribe(event, endpoint=endpoint) is None
+    assert server.to_doorman()[-1].json == {"events": sent, "endpoint": endpoint}
+
+
+async def test_an_unsubscribe_of_one_event_is_a_list_of_one(doorman, server):
+    server.on("POST", "/subscriptions/remove", httpx.Response(204))
+    assert await doorman.events.unsubscribe("shop.order-shipped") is None
+    assert server.to_doorman()[-1].json == {"events": ["shop.order-shipped"]}
+
+
+async def test_subscriptions_are_read_in_the_order_given(doorman, server):
+    rows = [{"event": "crm.lead-won", "endpoint": "leads"}, {"event": "shop.order-shipped", "endpoint": "orders"}]
+    server.on("GET", "/subscriptions", httpx.Response(200, json={"subscriptions": rows}))
+    assert await doorman.events.subscriptions() == [Subscription("crm.lead-won", "leads"), Subscription("shop.order-shipped", "orders")]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"id": "p1", "copies": 1, "skipped": 0}, id="no charged"),
+        pytest.param({"id": 7, "copies": 1, "skipped": 0, "charged": {}}, id="an ID that is not text"),
+        pytest.param({"id": "p1", "copies": "1", "skipped": 0, "charged": {}}, id="copies as text"),
+        pytest.param({"id": "p1", "copies": 1, "skipped": True, "charged": {}}, id="skipped as a bool"),
+    ],
+)
+async def test_a_publish_answer_that_is_not_one_is_an_error(doorman, server, answer):
+    server.on("POST", "/events/order-shipped", httpx.Response(200, json=answer))
+    with pytest.raises(DoormanError):
+        await doorman.events.publish("order-shipped")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({}, id="no list"),
+        pytest.param({"subscriptions": [{"event": "shop.a"}]}, id="no endpoint"),
+        pytest.param({"subscriptions": [{"event": 7, "endpoint": "orders"}]}, id="an event that is not text"),
+        pytest.param({"subscriptions": ["shop.a"]}, id="a row that is not an object"),
+    ],
+)
+async def test_a_subscriptions_answer_that_is_not_one_is_an_error(doorman, server, answer):
+    server.on("GET", "/subscriptions", httpx.Response(200, json=answer))
+    with pytest.raises(DoormanError):
+        await doorman.events.subscriptions()
+
+
+@pytest.mark.parametrize(
+    "status, detail",
+    [
+        pytest.param(402, "A balance to spend from is short.", id="short"),
+        pytest.param(413, "A payload is at most 64 KiB (65,536 bytes) once encoded.", id="too large"),
+        pytest.param(422, "The app's definition does not publish this event.", id="not published"),
+    ],
+)
+async def test_a_publish_refusal_is_a_doorman_error_without_the_payload(doorman, server, status, detail):
+    server.on("POST", "/events/order-shipped", httpx.Response(status, json={"detail": detail}))
+    with pytest.raises(DoormanError) as refused:
+        await doorman.events.publish("order-shipped", "secret-payload")
+    assert (refused.value.status, refused.value.detail) == (status, detail)
+    assert "secret-payload" not in f"{refused.value} {refused.value!r}"
+
+
+async def test_a_subscribe_to_an_event_not_to_be_heard_is_a_404(doorman, server):
+    detail = "No such event, or its publisher does not let this app hear it."
+    server.on("PUT", "/subscriptions", httpx.Response(404, json={"detail": detail}))
+    with pytest.raises(DoormanError) as refused:
+        await doorman.events.subscribe("crm.lead-won", endpoint="orders")
+    assert (refused.value.status, refused.value.detail) == (404, detail)
+
+
+@pytest.mark.parametrize(
+    "call, words",
+    [
+        pytest.param(lambda d: d.events.publish("a/b"), "one path segment", id="an event with a slash"),
+        pytest.param(lambda d: d.events.publish(".."), "one path segment", id="an event that is dot-dot"),
+        pytest.param(lambda d: d.events.publish(7), "one path segment", id="an event that is not text"),
+        pytest.param(lambda d: d.events.publish("e", float("nan")), "JSON value", id="a payload that is not JSON"),
+        pytest.param(lambda d: d.events.publish("e", spend={"events": "1"}), "whole numbers", id="an amount as text"),
+        pytest.param(lambda d: d.events.subscribe([], endpoint="orders"), "1 to 100 events", id="no event"),
+        pytest.param(
+            lambda d: d.events.subscribe([f"shop.e{i}" for i in range(101)], endpoint="orders"), "1 to 100 events", id="101 events"
+        ),
+        pytest.param(lambda d: d.events.subscribe(["shop.a", 7], endpoint="orders"), "each event as text", id="an event not text"),
+        pytest.param(lambda d: d.events.subscribe(b"shop.a", endpoint="orders"), "event as text", id="an event as bytes"),
+        pytest.param(lambda d: d.events.subscribe("shop.a", endpoint=7), "endpoint", id="an endpoint not text"),
+        pytest.param(lambda d: d.events.unsubscribe([]), "1 to 100 events", id="unsubscribe from no event"),
+        pytest.param(lambda d: d.events.unsubscribe({"shop.a": 1}), "event as text", id="unsubscribe given a mapping"),
+    ],
+)
+async def test_what_doorman_would_refuse_for_its_shape_is_not_published_or_subscribed(doorman, server, call, words):
+    with pytest.raises(ValueError, match=words):
+        await call(doorman)
+    assert server.to_doorman() == []
+
+
+def test_a_publication_and_a_subscription_show_their_fields():
+    assert repr(Published("p1", 1, 0, {})) == "Published(id='p1', copies=1, skipped=0, charged={})"
+    assert repr(Subscription("shop.a", "orders")) == "Subscription(event='shop.a', endpoint='orders')"

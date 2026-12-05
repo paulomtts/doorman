@@ -106,10 +106,10 @@ class SendingService:
         return tuple(self._view(record) for record in page), page[-1].id if len(found) > MOST_A_PAGE else None
 
     def cancel(self, app: str, ids: Sequence[str]) -> tuple[DeliveryId, ...]:
-        """Cancels those named that `app` sent and that still wait, recording each; returns their IDs."""
-        cancelled = self._queue.cancel(app, DeliveryRules.check_ids(ids), self._now())
-        for record in cancelled:
-            self._outcomes.record(record)
+        """Cancels those named that `app` sent and that still wait, recording them all at once; returns their IDs."""
+        cancelled = tuple(self._queue.cancel(app, DeliveryRules.check_ids(ids), self._now()))
+        if cancelled:
+            self._outcomes.cancelled(cancelled)
         return tuple(record.id for record in cancelled)
 
     def _view(self, record: Record) -> DeliveryView:

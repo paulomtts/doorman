@@ -7,7 +7,7 @@ import pytest
 from app.kernel.errors import Unavailable
 from app.modules.relay.adapters import loki_outcomes
 from app.modules.relay.adapters.loki_outcomes import LokiOutcomes
-from app.modules.relay.domain.delivery import DELIVERED, FAILED, JOB, Record
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, FAILED, JOB, Record
 from app.modules.relay.domain.values import PublicationId
 from app.platform.loki import Loki, LokiRefused
 
@@ -133,4 +133,47 @@ def test_a_skip_s_line_loki_does_not_take_is_lost_and_nothing_raises(error):
     loki = Mock(spec=Loki)
     loki.push.side_effect = error
     LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm",), "order-shipped")
+    loki.push.assert_called_once()
+
+
+def cancelled_line(number, receiver="shop"):
+    return LINE | {"id": f"d{number}", "receiver": receiver, "status": CANCELLED, "attempts": 0, "http_status": None}
+
+
+def test_a_cancel_s_lines_are_one_push_to_each_sender_and_receiver(monkeypatch):
+    loki = Mock(spec=Loki)
+    monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
+    records = (
+        Record("d1", JOB, "billing", "shop", "refund", CANCELLED, 0, None, None),
+        Record("d2", JOB, "billing", "crm", "refund", CANCELLED, 0, None, None),
+        Record("d3", JOB, "billing", "billing", "refund", CANCELLED, 0, None, None),
+    )
+    LokiOutcomes(loki).cancelled(records)
+    loki.push.assert_called_once()
+    (streams,) = loki.push.call_args.args
+    assert loki.push.call_args.kwargs == {"timeout": 2.0}
+    assert [(stream["stream"], [(at, json.loads(text)) for at, text in stream["values"]]) for stream in streams] == [
+        ({"app": "billing"}, [(str(AT), cancelled_line(1)), (str(AT), cancelled_line(2, "crm")), (str(AT), cancelled_line(3, "billing"))]),
+        ({"app": "shop"}, [(str(AT), cancelled_line(1))]),
+        ({"app": "crm"}, [(str(AT), cancelled_line(2, "crm"))]),
+    ]
+
+
+def test_a_cancel_s_push_waits_at_most_2_seconds():
+    waited = []
+
+    def handle(request):
+        waited.append(request.extensions["timeout"])
+        return httpx.Response(204)
+
+    loki = Loki(httpx.Client(transport=httpx.MockTransport(handle), timeout=10), "http://loki:3100")
+    LokiOutcomes(loki).cancelled((Record("d1", JOB, "billing", "shop", "refund", CANCELLED, 0, None, None),))
+    assert waited == [{"connect": 2, "read": 2, "write": 2, "pool": 2}]
+
+
+@pytest.mark.parametrize("error", [Unavailable("Loki did not answer."), LokiRefused("Loki answered 400.")])
+def test_a_cancel_s_lines_loki_does_not_take_are_lost_and_nothing_raises(error):
+    loki = Mock(spec=Loki)
+    loki.push.side_effect = error
+    LokiOutcomes(loki).cancelled((Record("d1", JOB, "billing", "shop", "refund", CANCELLED, 0, None, None),))
     loki.push.assert_called_once()

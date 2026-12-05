@@ -6,10 +6,10 @@ import typing
 
 import pytest
 
-from doorman_client import Credits, Deliveries, Jobs, Members
+from doorman_client import Credits, Deliveries, Events, Jobs, Members
 
 
-@pytest.mark.parametrize("kind", [Credits, Deliveries, Jobs, Members])
+@pytest.mark.parametrize("kind", [Credits, Deliveries, Events, Jobs, Members])
 def test_every_method_s_annotations_can_be_read(kind):
     for name, method in inspect.getmembers(kind, inspect.isfunction):
         if not name.startswith("_"):

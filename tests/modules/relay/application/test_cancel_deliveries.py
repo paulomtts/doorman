@@ -8,7 +8,7 @@ from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import CancelDeliveries, Cancelled, Rejected, Unreachable
 from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EXPIRED, FAILED
 from tests.modules.relay.application.helpers import controller
-from tests.modules.relay.builders import a_record, an_id
+from tests.modules.relay.builders import a_record, an_id, records
 
 ROWS = [
     a_record(1),
@@ -55,4 +55,20 @@ def test_a_cancelled_delivery_is_recorded_once():
     relay = controller(records=ROWS, outcomes=outcomes)
     relay.cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 8))))
     relay.cancel(CancelDeliveries("billing", (an_id(1),)))
-    outcomes.record.assert_called_once_with(a_record(1, status=CANCELLED))
+    outcomes.cancelled.assert_called_once_with((a_record(1, status=CANCELLED),))
+    outcomes.record.assert_not_called()
+
+
+def test_every_delivery_a_cancel_stops_is_recorded_in_one_call():
+    """The cancel's request waits on the lines, so they go together, however many the cancel names."""
+    outcomes = Mock(spec=Outcomes)
+    relay = controller(records=records(100), outcomes=outcomes)
+    relay.cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 101))))
+    outcomes.cancelled.assert_called_once_with(tuple(a_record(i, status=CANCELLED) for i in range(1, 101)))
+    outcomes.record.assert_not_called()
+
+
+def test_a_cancel_that_stops_nothing_records_nothing():
+    outcomes = Mock(spec=Outcomes)
+    controller(records=ROWS, outcomes=outcomes).cancel(CancelDeliveries("billing", (an_id(2), an_id(3))))
+    assert outcomes.mock_calls == []

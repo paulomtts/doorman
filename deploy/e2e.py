@@ -532,8 +532,10 @@ print(json.dumps({
 
 def deliveries_of(app: App, ids: list[str], held: str) -> dict[str, dict]:
     """The sender's view of its deliveries, by ID."""
-    read = app.call("POST", "/deliveries/read", held, json={"ids": ids}).json()["deliveries"]
-    return {delivery["id"]: delivery for delivery in read}
+    answer = app.call("POST", "/deliveries/read", held, json={"ids": ids})
+    if answer.status_code != 200:
+        raise RuntimeError(f"reading deliveries answered {answer.status_code}")
+    return {delivery["id"]: delivery for delivery in answer.json()["deliveries"]}
 
 
 def until(check: object, seconds: float, every: float = 0.5) -> object:
@@ -619,8 +621,9 @@ async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> No
         expect("two dispatchers are running", running_dispatchers(), 2)
         slow = [send("slow", {"n": number}) for number in range(40)]
         started_slow = time.monotonic()
-        finished = until(lambda: {d["status"] for d in deliveries_of(app, slow, held()).values()} == {"delivered"}, 120, 1)
+        until(lambda: {record["id"] for record in receiver.records() if record["path"] == "/slow"} >= set(slow), 120, 1)
         took = time.monotonic() - started_slow
+        finished = until(lambda: {d["status"] for d in deliveries_of(app, slow, held()).values()} == {"delivered"}, 30, 5)
         expect("40 jobs to a slow receiver are all delivered", bool(finished), True)
         records = receiver.records()
         received = [record["id"] for record in records if record["path"] == "/slow"]
@@ -703,6 +706,165 @@ async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> No
     forms = ("ação", json.dumps("ação").strip('"'), marker, "9200")
     expect("no payload, endpoint or query is in the dispatchers' logs", [form in logged for form in forms], [False] * len(forms))
     expect("no callback token is in the dispatchers' logs", any(token in logged for token in tokens if token), False)
+
+
+FILL = """
+import os, sys, time
+from sqlalchemy import create_engine, text
+
+engine = create_engine(os.environ["DATABASE_URL"])
+now, (action, prefix, sender, receiver, event) = int(time.time()), sys.argv[1:]
+with engine.begin() as connection:
+    if action == "fill":
+        rows = [
+            {"id": f"{prefix}{n:04}", "sender": sender, "receiver": receiver, "name": event, "now": now,
+              "far": now + 6 * 86400}
+            for n in range(1000)
+        ]
+        connection.execute(
+            text(
+                "INSERT INTO deliveries (id, kind, sender, receiver, name, payload, status, attempts, accepted_at, expires_at,"
+                " due_at, refunded) VALUES (:id, 'event', :sender, :receiver, :name, 'null', 'pending', 0, :now, :far, :far, false)"
+            ),
+            rows,
+        )
+    else:
+        connection.execute(text("DELETE FROM deliveries WHERE id LIKE :prefix"), {"prefix": prefix + "%"})
+    print(connection.execute(text("SELECT count(*) FROM deliveries WHERE id LIKE :prefix"), {"prefix": prefix + "%"}).scalar())
+"""
+
+
+def filled(action: str, prefix: str, sender: str, receiver: str, event: str) -> str:
+    """Writes, or removes, 1,000 pending copies from `sender` to `receiver` straight into `deliveries`, due in six days,
+    so the receiver's queue from the sender is full without changing the running code's cap; the rows left."""
+    command = ["docker", "compose", "exec", "-T", "doorman", "/srv/.venv/bin/python", "-c", FILL, action, prefix, sender, receiver, event]
+    return subprocess.run(command, capture_output=True, text=True, check=False, timeout=90).stdout.strip()
+
+
+async def events_reach_subscribers(publisher: App, subscriber: App, third: App, run: str) -> None:
+    """Events, live, between three apps: a subscriber gets the publisher's event and `verify` passes; only the
+    publisher reads the copy; an app not listed, and an event that does not exist, read the same 404; a full queue skips
+    its subscriber, says so in both apps' logs without the payload, and does not hold back another subscriber; a
+    subscriber dropped from the publisher's list has its waiting copy cancelled."""
+    event, marker = "order-shipped", f"ev-{run}"
+    heard, own = f"{publisher.name}.{event}", {app.name: app.call("GET", "/apps/self").json() for app in (publisher, subscriber, third)}
+
+    def define(app: App, **changes: object) -> int:
+        return app.call("PUT", "/apps/self", json=own[app.name] | changes).status_code
+
+    def publish(payload: object, name: str = event) -> httpx.Response:
+        return publisher.call("POST", f"/events/{name}", json={"payload": payload})
+
+    def subscribe(app: App, events: list[str], endpoint: str = "events") -> httpx.Response:
+        return app.call("PUT", "/subscriptions", json={"events": events, "endpoint": endpoint})
+
+    endpoints = {"events": {"url": f"http://doorman:9200/ok?marker={marker}"}, "failing": {"url": "http://doorman:9200/fail"}}
+    expect("the publisher lists the subscriber for its event", define(publisher, publishes={event: [subscriber.name]}), 204)
+    expect(
+        "the subscriber and the third app declare endpoints",
+        (define(subscriber, endpoints=endpoints), define(third, endpoints=endpoints)),
+        (204, 204),
+    )
+    with Receiver() as receiver:
+        expect("the subscriber subscribes", subscribe(subscriber, [heard]).status_code, 204)
+        listed = subscriber.call("GET", "/subscriptions").json()
+        expect("and reads its subscription back", listed, {"subscriptions": [{"event": heard, "endpoint": "events"}]})
+        payload = {"text": "ação ✓", "run": run}
+        first = publish(payload)
+        answer = first.json()
+        expect(
+            "a publish answers one copy, none skipped, nothing charged",
+            (first.status_code, answer.get("copies"), answer.get("skipped"), answer.get("charged")),
+            (200, 1, 0, {}),
+        )
+        expect("and tells nothing about who", sorted(answer), ["charged", "copies", "id", "skipped"])
+        publication = answer.get("id", "")
+        copies = publisher.call("GET", "/deliveries", params={"publication": publication}).json()["deliveries"]
+        expect(
+            "deliveries.list(publication=) shows the copy to the publisher",
+            [(c["kind"], c["to"], c["name"]) for c in copies],
+            [("event", subscriber.name, event)],
+        )
+        copy = copies[0]["id"] if copies else ""
+        arrived = receiver.wait_for(copy, 1, 30, 0.25)
+        expect("the subscriber's endpoint receives it once", len(arrived), 1)
+        if arrived:
+            delivery = await subscriber.client().deliveries.verify({"Authorization": arrived[0]["authorization"]}, arrived[0]["body"])
+            expect(
+                "it is the event, from the publisher, and passes the subscriber's verify",
+                (delivery.id, delivery.kind, delivery.sender, delivery.name, delivery.payload),
+                (copy, "event", publisher.name, event, payload),
+            )
+        expect("the subscriber cannot read the copy", subscriber.call("GET", f"/deliveries/{copy}").status_code, 404)
+
+        unlisted = subscribe(third, [heard])
+        missing = subscribe(third, [f"{publisher.name}.no-such-event-{run}"])
+        expect(
+            "an app not listed, and an event that does not exist, read the same 404",
+            ((unlisted.status_code, unlisted.json()), missing.status_code),
+            ((404, missing.json()), 404),
+        )
+        expect("a publish of an event the definition does not list is 422", publish(None, f"not-declared-{run}").status_code, 422)
+
+        prefix = f"fill-{run}-"
+        expect(
+            "1,000 copies wait for the subscriber from the publisher",
+            filled("fill", prefix, publisher.name, subscriber.name, event),
+            "1000",
+        )
+        try:
+            secret = {"marker": f"skip-payload-{run}"}
+            full = publish(secret)
+            answer = full.json()
+            expect(
+                "a publish to a full queue is not refused: no copy, one skipped, nothing charged",
+                (full.status_code, answer.get("copies"), answer.get("skipped"), answer.get("charged")),
+                (200, 0, 1, {}),
+            )
+            skipped_in = answer.get("id", "")
+            expect("a second subscriber is listed", define(publisher, publishes={event: [subscriber.name, third.name]}), 204)
+            expect("and subscribes", subscribe(third, [heard]).status_code, 204)
+            both = publish(secret).json()
+            expect("it gets its copy while the full one is skipped", (both.get("copies"), both.get("skipped")), (1, 1))
+            lines = {}
+            for app in (publisher, subscriber):
+                found = until(lambda app=app: in_loki(f'{{app="{app.name}"}} |= "{skipped_in}"'), 30, 2) or []
+                lines[app.name] = [line for stream in found for _, line in stream["values"]]
+            shown = [json.loads(line) for line in lines[publisher.name] + lines[subscriber.name] if is_json(line)]
+            expect(
+                "the skip is in the publisher's and the subscriber's logs",
+                [(line.get("status"), line.get("reason"), line.get("subscriber")) for line in shown],
+                [("skipped", "queue full", subscriber.name)] * 2,
+            )
+            expect(
+                "and the payload is not", any(secret["marker"] in line for line in lines[publisher.name] + lines[subscriber.name]), False
+            )
+        finally:
+            expect("the 1,000 written copies are removed", filled("clear", prefix, publisher.name, subscriber.name, event), "0")
+
+        for app in (subscriber, third):
+            expect("unsubscribe", app.call("POST", "/subscriptions/remove", json={"events": [heard]}).status_code, 204)
+        after = publish(None).json()
+        expect("after unsubscribing, a publish makes no copy and skips nobody", (after.get("copies"), after.get("skipped")), (0, 0))
+
+        expect("the subscriber subscribes at a failing endpoint", subscribe(subscriber, [heard], "failing").status_code, 204)
+        waiting = publish({"n": 2}).json().get("id", "")
+        failing = publisher.call("GET", "/deliveries", params={"publication": waiting}).json()["deliveries"]
+        failing_id = failing[0]["id"] if failing else ""
+
+        def read_copy() -> dict:
+            return publisher.call("GET", f"/deliveries/{failing_id}").json()
+
+        tried = until(lambda: (lambda d: d.get("status") == "pending" and d.get("attempts") == 1)(read_copy()), 20, 0.25)
+        expect("its copy waits for a retry after a 500", bool(tried), True)
+        expect("the publisher drops the subscriber from its list", define(publisher, publishes={event: [third.name]}), 204)
+        dropped = time.monotonic()
+        gone = until(lambda: read_copy().get("status") == "cancelled", 45, 1)
+        sys.stdout.write(f"     (the waiting copy read cancelled {time.monotonic() - dropped:.1f} s after the drop)\n")
+        expect("within 45 seconds the waiting copy is cancelled", bool(gone), True)
+        subscriber.call("POST", "/subscriptions/remove", json={"events": [heard]})
+    for app in (publisher, subscriber, third):
+        expect("the app's definition is put back", app.call("PUT", "/apps/self", json=own[app.name]).status_code, 204)
 
 
 def containers_reach_the_logs(run: str) -> None:
@@ -1186,10 +1348,12 @@ async def main() -> None:
     await failed_registration_leaves_no_scope(issue(f"stranded-{run}").json()["token"], f"stranded-{run}")
 
     expect("no token is issued for a name already registered", issue(billing.name).status_code, 409)
-    twins = [issue(f"twin-{run}").json()["token"] for _ in range(2)]
+    twins, twin = [issue(f"twin-{run}").json()["token"] for _ in range(2)], None
     for number, (issued, wanted) in enumerate(zip(twins, (201, 409), strict=True)):
         answer = httpx.post(f"{DOORMAN}/apps", json=definition(f"twin-{run}"), headers={"Authorization": f"Bearer {issued}"}, timeout=30)
         expect(f"a name taken after its token was issued is refused at registration ({number + 1})", answer.status_code, wanted)
+        if answer.status_code == 201:
+            twin = App(answer.json()["client_id"], answer.json()["client_secret"])
 
     garbled = httpx.post(f"{DOORMAN}/apps", content=b"\xff\xfe", headers={"Content-Type": "text/plain", **as_operator})
     expect("a body that is not text is explained", garbled.status_code, 422)
@@ -1203,6 +1367,10 @@ async def main() -> None:
     expect("the person's token is issued for the sending app", claims(person)["azp"], reports.name)
     pushed = apps_send_their_logs(run, reports, billing, switch, person)
     await jobs_are_delivered(billing, reports, run, started)
+    if twin is None:
+        expect("a third app is at hand for the events", None, "twin")
+    else:
+        await events_reach_subscribers(billing, reports, twin, run)
     try:
         httpx.get("http://localhost:3100/ready", timeout=3)
         expect("Loki is not published", "reachable", "unreachable")
@@ -1216,6 +1384,7 @@ async def main() -> None:
     expect("no pushed line is in doorman's logs", [line for line in pushed if line in service], [])
     expect("no invited address is in doorman's logs", any(form in service for form in (email, quote(email, safe=""))), False)
     expect("no job payload is in doorman's logs", any(form in service for form in ("ação", json.dumps("ação").strip('"'))), False)
+    expect("no event payload is in doorman's logs", f"skip-payload-{run}" in service, False)
 
     sys.stdout.write(f"\n{len(failures)} failure(s)\n")
     sys.exit(1 if failures else 0)
