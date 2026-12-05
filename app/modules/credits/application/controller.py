@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from typing import Literal
 
 from app.kernel.errors import Unavailable
 from app.modules.credits.application.services.balance_service import BalanceService
@@ -88,7 +89,7 @@ class CreditsController:
         return Deleted()
 
     def _move[R](
-        self, kind: str, command: TakeCredits | GiveCredits | ChargeCredits, done: Callable[[Answer], R]
+        self, kind: Literal["take", "give", "charge"], command: TakeCredits | GiveCredits | ChargeCredits, done: Callable[[Answer], R]
     ) -> R | Missing | Rejected | Unreachable:
         """A take, give or charge, with the failures every one of them shares; `done` says what went through."""
         try:

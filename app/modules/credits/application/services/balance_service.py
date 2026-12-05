@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from typing import Literal
 
 from app.kernel.logic.refill import MICRO
 from app.kernel.refill import Refill
@@ -19,7 +20,7 @@ class BalanceService:
         BalanceRules.check_settings(capacity, refill, start)
         self._balances.create(app, tuple(names), capacity, refill, start, self._now())
 
-    def move(self, app: str, kind: str, amounts: Mapping[str, int], key: str | None) -> Answer:
+    def move(self, app: str, kind: Literal["take", "give", "charge"], amounts: Mapping[str, int], key: str | None) -> Answer:
         """`kind` is "take", "give" or "charge"."""
         BalanceRules.check_amounts(amounts)
         BalanceRules.check_key(key)

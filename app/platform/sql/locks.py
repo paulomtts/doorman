@@ -3,12 +3,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import Lock
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 from sqlmodel import create_engine
 
 from app.kernel.errors import Unavailable
+from app.platform.sql import Engine, Session
 
 WAIT_AT_MOST = "30s"
 MOST_IN_LINE = 10
@@ -46,3 +47,38 @@ class DbLocks:
         finally:
             with self._counting:
                 self._in_line[key] -= 1
+
+
+def xact_lock(session: Session, key: str) -> None:
+    """Waits for the advisory lock on `key`, held until the session's transaction ends. SQLite has none to take."""
+    if _postgres(session.get_bind()):
+        session.exec(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), params={"key": key})
+
+
+def try_xact_lock(session: Session, key: str) -> bool:
+    """Takes the advisory lock on `key` until the transaction ends if no one holds it, without waiting; whether it was
+    taken. On SQLite it always is."""
+    if not _postgres(session.get_bind()):
+        return True
+    return bool(session.exec(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), params={"key": key}).scalar())
+
+
+@contextmanager
+def holding(engine: Engine, key: str) -> Iterator[bool]:
+    """Tries the advisory lock on `key` on a connection of its own, without waiting, and yields whether it was taken; a
+    lock taken is let go on exit. On SQLite it always is taken."""
+    if not _postgres(engine):
+        yield True
+        return
+    with engine.connect() as connection:
+        taken = bool(connection.execute(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), {"key": key}).scalar())
+        try:
+            yield taken
+        finally:
+            if taken:
+                connection.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), {"key": key})
+            connection.commit()
+
+
+def _postgres(bind: Engine | Connection) -> bool:
+    return bind.dialect.name == "postgresql"

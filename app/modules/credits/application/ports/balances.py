@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Protocol
+from typing import Literal, Protocol
 
 from app.kernel.refill import Refill
 from app.modules.credits.domain.published import Answer, Balance
@@ -15,7 +15,7 @@ class Balances(Protocol):
         new ones would take the app past `MOST_BALANCES`."""
         ...
 
-    def move(self, app: str, kind: str, amounts: Mapping[str, int], key: str | None, now: int) -> Answer:
+    def move(self, app: str, kind: Literal["take", "give", "charge"], amounts: Mapping[str, int], key: str | None, now: int) -> Answer:
         """Takes, gives or charges (`kind` is "take", "give" or "charge") each amount in one step. A take is all or
         nothing; a give stops at capacity; a charge may go below zero. A key the app used within a day returns the
         answer of that move and changes nothing; only a move that went through is remembered. Raises BalanceMissing for

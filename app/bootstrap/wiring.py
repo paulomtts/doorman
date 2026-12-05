@@ -22,6 +22,9 @@ from app.modules.apps.application.controller import AppsController
 from app.modules.apps.application.services.gate_service import GateService
 from app.modules.apps.application.services.operations_service import OperationsService
 from app.modules.apps.application.services.registration_service import RegistrationService
+from app.modules.credits.adapters.db_balances import DbBalances
+from app.modules.credits.application.controller import CreditsController
+from app.modules.credits.application.services.balance_service import BalanceService
 from app.modules.logs.adapters.apps_data_quota import AppsDataQuota
 from app.modules.logs.adapters.db_senders import DbSenders
 from app.modules.logs.adapters.loki_batch_reader import LokiBatchReader
@@ -37,7 +40,7 @@ from app.platform.tokens import TokenDecoder
 
 def build(
     settings: Settings, engine: Engine, clock: Clock, http: httpx.Client, locks: Locks
-) -> tuple[AppsController, AccessController, LogsController]:
+) -> tuple[AppsController, AccessController, LogsController, CreditsController]:
     admin = KeycloakAdmin(
         http, settings.keycloak_url, settings.keycloak_realm, settings.keycloak_client_id, settings.keycloak_client_secret
     )
@@ -60,4 +63,5 @@ def build(
     )
     store = LokiLogStore(Loki(http, settings.loki_url))
     logs = LogsController(IntakeService(LokiBatchReader(), store, clock, DbSenders(engine), AppsDataQuota(controller)))
-    return controller, access, logs
+    credits = CreditsController(BalanceService(DbBalances(engine), clock))
+    return controller, access, logs, credits

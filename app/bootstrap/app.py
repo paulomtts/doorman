@@ -19,7 +19,7 @@ def build_app(settings: Settings) -> FastAPI:
     web = FastAPI(title="doorman")
     web.add_exception_handler(RequestValidationError, invalid_request)
     web.add_middleware(BodyLimit)
-    web.state.apps, web.state.access, web.state.logs = build(
+    web.state.apps, web.state.access, web.state.logs, web.state.credits = build(
         settings, engine, SystemClock(), httpx.Client(timeout=10), DbLocks(settings.database_url)
     )
     for routes in (health, operator, registration, members, resources, logs):
