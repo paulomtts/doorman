@@ -66,18 +66,36 @@ def try_xact_lock(session: Session, key: str) -> bool:
 @contextmanager
 def holding(engine: Engine, key: str) -> Iterator[bool]:
     """Tries the advisory lock on `key` on a connection of its own, without waiting, and yields whether it was taken; a
-    lock taken is let go on exit. On SQLite it always is taken."""
+    lock taken is let go on exit. The lock outlives a transaction, so none is left open while it is held. A database
+    that cannot be reached is `Unavailable`. On SQLite it always is taken."""
     if not _postgres(engine):
         yield True
         return
-    with engine.connect() as connection:
-        taken = bool(connection.execute(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), {"key": key}).scalar())
+    try:
+        connection = engine.connect()
+    except DBAPIError as error:
+        raise Unavailable("The database did not answer.") from error
+    with connection:
+        try:
+            taken = bool(connection.execute(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), {"key": key}).scalar())
+            connection.commit()
+        except DBAPIError as error:
+            raise Unavailable("The database did not answer.") from error
         try:
             yield taken
         finally:
             if taken:
-                connection.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), {"key": key})
-            connection.commit()
+                _let_go(connection, key)
+
+
+def _let_go(connection: Connection, key: str) -> None:
+    """Lets the session's lock go; a connection that cannot is dropped rather than pooled, so the lock ends with it."""
+    try:
+        connection.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), {"key": key})
+        connection.commit()
+    except DBAPIError as error:
+        connection.invalidate()
+        raise Unavailable("The database did not answer.") from error
 
 
 def _postgres(bind: Engine | Connection) -> bool:

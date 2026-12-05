@@ -7,7 +7,9 @@ class Address:
     @staticmethod
     def reachable(ip: str) -> bool:
         """Whether an address is one on the internet: not loopback, private, link-local, unspecified, multicast, reserved
-        or shared, nor one of those written as IPv6. False for anything that does not parse as an address."""
+        or shared, nor one of those written as IPv6. An IPv4 address mapped into IPv6 is judged as itself; any address
+        under a NAT64 or 6to4 prefix, or written IPv4-compatible, is refused, whatever it carries. False for anything
+        that does not parse as an address."""
         try:
             address = ipaddress.ip_address(ip)
         except ValueError:

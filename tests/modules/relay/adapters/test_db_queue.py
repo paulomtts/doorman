@@ -1,0 +1,479 @@
+from contextlib import contextmanager
+
+import pytest
+from sqlmodel import SQLModel, insert, select
+
+from app.kernel.errors import Unavailable
+from app.modules.relay.adapters import db_queue
+from app.modules.relay.adapters.db_queue import DbQueue
+from app.modules.relay.application.ports.queue import Accepted
+from app.modules.relay.domain.delivery import (
+    CANCELLED,
+    DELIVERED,
+    DELIVERING,
+    EXPIRED,
+    FAILED,
+    JOB,
+    LEASE,
+    PENDING,
+    Record,
+    Waiting,
+)
+from app.modules.relay.domain.errors import QueueFull
+from app.platform.sql import Session, open_engine
+from app.platform.sql.tables.apps import AppRow
+from app.platform.sql.tables.credits import CreditKeyRow
+from app.platform.sql.tables.relay import DeliveryRow
+from tests.modules.relay.builders import NOW_S, a_job, an_id
+
+DAY = 24 * 60 * 60
+PAYLOAD = '{"order": 42}'
+
+
+def a_queue():
+    engine = open_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    return DbQueue(engine)
+
+
+def put(queue, *rows):
+    """Writes delivery rows as they would stand, each a dict over `a_row`'s defaults."""
+    with Session(queue._engine) as session:
+        session.connection().execute(insert(DeliveryRow), [a_row(**row) for row in rows])
+        session.commit()
+
+
+def a_row(number=1, sender="billing", receiver="shop", status=PENDING, attempts=0, accepted_at=NOW_S, **fields):
+    row = dict(
+        id=an_id(number),
+        kind=JOB,
+        sender=sender,
+        receiver=receiver,
+        name="refund",
+        publication_id=None,
+        payload=PAYLOAD,
+        status=status,
+        attempts=attempts,
+        http_status=None,
+        accepted_at=accepted_at,
+        expires_at=NOW_S + 3600,
+        due_at=NOW_S if status == PENDING else None,
+        lease_until=None,
+        finished_at=None,
+        key=None,
+        spent=None,
+        refunded=False,
+    )
+    return row | fields
+
+
+def many(count, start=1, **fields):
+    return [dict(number=number, **fields) for number in range(start, start + count)]
+
+
+def row(queue, number):
+    with Session(queue._engine) as session:
+        return session.get(DeliveryRow, an_id(number))
+
+
+def an_app(queue, name, disabled=False):
+    with Session(queue._engine) as session:
+        session.add(AppRow(id=name, definition={}, client_uuid="u", service_account_id="a", store_id="s", model_id="m", disabled=disabled))
+        session.commit()
+
+
+def a_record(number=1, status=PENDING, attempts=0, http_status=None, receiver="shop", sender="billing"):
+    return Record(an_id(number), JOB, sender, receiver, "refund", status, attempts, http_status, None)
+
+
+def test_accept_writes_one_row_for_each_target_and_returns_them_by_receiver():
+    queue = a_queue()
+    accepted = queue.accept((a_job(1), a_job(2, receiver="crm", expires_at=NOW_S + 60)), "k", {}, NOW_S)
+    assert accepted == Accepted({"shop": an_id(1), "crm": an_id(2)}, {})
+    written = row(queue, 2)
+    assert (written.status, written.attempts, written.accepted_at, written.due_at, written.expires_at) == (
+        PENDING,
+        0,
+        NOW_S,
+        NOW_S,
+        NOW_S + 60,
+    )
+    assert (written.sender, written.receiver, written.name, written.kind, written.key, written.payload) == (
+        "billing",
+        "crm",
+        "refund",
+        JOB,
+        "k",
+        PAYLOAD,
+    )
+    assert (written.lease_until, written.finished_at, written.publication_id, written.refunded) == (None, None, None, False)
+
+
+def test_the_same_key_within_a_day_returns_the_first_rows():
+    queue = a_queue()
+    first = queue.accept((a_job(1), a_job(2, receiver="crm")), "k", {}, NOW_S)
+    again = queue.accept((a_job(3),), "k", {}, NOW_S + DAY - 1)
+    assert again == first == queue.answered("billing", "k", NOW_S + DAY - 1)
+    assert row(queue, 3) is None
+
+
+def test_a_key_is_the_sender_s_own():
+    queue = a_queue()
+    queue.accept((a_job(1),), "k", {}, NOW_S)
+    assert queue.answered("crm", "k", NOW_S) is None
+    assert queue.accept((a_job(2, sender="crm"),), "k", {}, NOW_S) == Accepted({"shop": an_id(2)}, {})
+
+
+def test_a_key_older_than_a_day_is_new():
+    queue = a_queue()
+    queue.accept((a_job(1),), "k", {}, NOW_S)
+    assert queue.answered("billing", "k", NOW_S + DAY) is None
+    assert queue.accept((a_job(2),), "k", {}, NOW_S + DAY) == Accepted({"shop": an_id(2)}, {})
+    assert (row(queue, 1).key, row(queue, 2).key) == (None, "k")
+
+
+def test_a_key_two_requests_send_at_once_makes_one_set_of_jobs(monkeypatch):
+    """The other request wrote its rows after this one looked the key up: the unique index refuses this insert, which is
+    rolled back, and the other's answer is returned."""
+    queue = a_queue()
+    first = queue.accept((a_job(1),), "k", {}, NOW_S)
+    looked_up = []
+    answered = queue._answered
+
+    def missed_once(session, sender, key, now):
+        looked_up.append(key)
+        return None if len(looked_up) == 1 else answered(session, sender, key, now)
+
+    monkeypatch.setattr(queue, "_answered", missed_once)
+    assert queue.accept((a_job(2),), "k", {}, NOW_S + 1) == first
+    assert (row(queue, 2), len(looked_up)) == (None, 2)
+
+
+def test_a_send_locks_its_key_then_its_receivers_in_name_order(monkeypatch):
+    queue, taken = a_queue(), []
+    monkeypatch.setattr(db_queue, "xact_lock", lambda session, key: taken.append(key))
+    queue.accept((a_job(1, receiver="shop"), a_job(2, receiver="crm")), "k", {}, NOW_S)
+    assert taken == ["send:billing:k", "queue:crm", "queue:shop"]
+
+
+@pytest.mark.parametrize(
+    "rows, full",
+    [
+        pytest.param(many(999), False, id="999 waiting from this sender"),
+        pytest.param(many(1000), True, id="1,000 waiting from this sender"),
+        pytest.param(many(999) + many(5, start=1000, status=DELIVERED), False, id="final rows do not count"),
+        pytest.param(many(999) + many(5, start=1000, status=DELIVERING), False, id="rows in flight do not count"),
+        pytest.param(many(1000, receiver="crm"), False, id="another receiver's rows do not count"),
+        pytest.param(many(9999, sender="crm"), False, id="9,999 waiting for the receiver from others"),
+        pytest.param(many(10_000, sender="crm"), True, id="10,000 waiting for the receiver from others"),
+    ],
+)
+def test_the_caps_count_only_what_is_waiting(rows, full):
+    queue = a_queue()
+    put(queue, *rows)
+    if full:
+        with pytest.raises(QueueFull):
+            queue.accept((a_job(20_000),), "k", {}, NOW_S)
+        assert (row(queue, 20_000), queue.answered("billing", "k", NOW_S)) == (None, None)
+    else:
+        assert queue.accept((a_job(20_000),), "k", {}, NOW_S) == Accepted({"shop": an_id(20_000)}, {})
+
+
+def test_one_full_receiver_refuses_the_whole_send():
+    queue = a_queue()
+    put(queue, *many(1000, receiver="crm"))
+    with pytest.raises(QueueFull):
+        queue.accept((a_job(20_000), a_job(20_001, receiver="crm")), None, {}, NOW_S)
+    assert row(queue, 20_000) is None
+
+
+def test_a_payload_is_stored_and_read_back_byte_for_byte():
+    queue = a_queue()
+    payload = '{"name": "ação ✓"}'
+    queue.accept((a_job(1, payload=payload),), None, {}, NOW_S)
+    with queue.claiming("shop", NOW_S) as claiming:
+        (job,) = claiming.candidates(4)
+    assert job.payload.encode() == payload.encode()
+    assert job == Waiting(an_id(1), JOB, "billing", "shop", "refund", payload, NOW_S + 3600)
+
+
+def test_get_returns_only_what_the_sender_sent():
+    queue = a_queue()
+    put(queue, dict(number=1), dict(number=2, sender="crm"), dict(number=3, status=DELIVERED, attempts=1, http_status=204))
+    assert queue.get("billing", (an_id(3), an_id(2), an_id(1), an_id(9))) == (a_record(3, DELIVERED, 1, 204), a_record(1))
+
+
+def test_page_lists_in_id_order_after_an_id_by_status_and_publication():
+    queue = a_queue()
+    put(queue, *many(102), dict(number=200, sender="crm"), dict(number=201, status=FAILED), dict(number=202, publication_id="p"))
+    assert [record.id for record in queue.page("billing", None, None, None)] == [an_id(n) for n in range(1, 102)]
+    assert [record.id for record in queue.page("billing", None, None, an_id(100))] == [an_id(101), an_id(102), an_id(201), an_id(202)]
+    assert [record.id for record in queue.page("billing", FAILED, None, None)] == [an_id(201)]
+    assert queue.page("billing", None, "p", None) == (Record(an_id(202), JOB, "billing", "shop", "refund", PENDING, 0, None, "p"),)
+
+
+def test_a_sender_cancels_only_its_own_pending_rows_once():
+    queue = a_queue()
+    put(queue, dict(number=1), dict(number=2, sender="crm"), dict(number=3, status=DELIVERING, attempts=1, lease_until=NOW_S + 60))
+    ids = (an_id(1), an_id(2), an_id(3))
+    assert queue.cancel("billing", ids, NOW_S + 5) == (a_record(1, CANCELLED),)
+    assert queue.cancel("billing", ids, NOW_S + 6) == ()
+    assert (row(queue, 1).finished_at, row(queue, 1).due_at) == (NOW_S + 5, None)
+    assert (row(queue, 2).status, row(queue, 3).status) == (PENDING, DELIVERING)
+
+
+def test_a_cancel_and_a_claim_cannot_both_win():
+    queue = a_queue()
+    put(queue, dict(number=1), dict(number=2))
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.take((an_id(1),), NOW_S) == {an_id(1): 1}
+    assert queue.cancel("billing", (an_id(1),), NOW_S) == ()
+    assert queue.cancel("billing", (an_id(2),), NOW_S) == (a_record(2, CANCELLED),)
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.take((an_id(2),), NOW_S) == {}
+        assert claiming.cancel((an_id(1),)) == ()
+    assert (row(queue, 1).status, row(queue, 2).status) == (DELIVERING, CANCELLED)
+
+
+def test_take_starts_an_attempt_and_clears_the_retry_time():
+    queue = a_queue()
+    put(queue, dict(number=1, attempts=2, due_at=NOW_S - 10))
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.take((an_id(1),), NOW_S + 7) == {an_id(1): 3}
+    taken = row(queue, 1)
+    assert (taken.status, taken.attempts, taken.lease_until, taken.due_at, taken.finished_at) == (
+        DELIVERING,
+        3,
+        NOW_S + 7 + LEASE,
+        None,
+        None,
+    )
+
+
+def test_take_passes_over_what_expired_by_then_and_another_receiver_s_rows():
+    queue = a_queue()
+    put(queue, dict(number=1, expires_at=NOW_S + 5), dict(number=2, receiver="crm"))
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.take((an_id(1), an_id(2)), NOW_S + 5) == {}
+    assert (row(queue, 1).status, row(queue, 2).status) == (PENDING, PENDING)
+
+
+def test_candidates_are_the_receiver_s_due_rows_oldest_first_up_to_the_limit():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1, accepted_at=NOW_S - 1),
+        dict(number=2, accepted_at=NOW_S - 3),
+        dict(number=3, accepted_at=NOW_S - 2),
+        dict(number=4, accepted_at=NOW_S - 9, due_at=NOW_S + 1),
+        dict(number=5, accepted_at=NOW_S - 9, expires_at=NOW_S),
+        dict(number=6, accepted_at=NOW_S - 9, receiver="crm"),
+        dict(number=7, accepted_at=NOW_S - 9, status=DELIVERING, lease_until=NOW_S + 60),
+    )
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert [job.id for job in claiming.candidates(2)] == [an_id(2), an_id(3)]
+        assert [job.id for job in claiming.candidates(9)] == [an_id(2), an_id(3), an_id(1)]
+        assert claiming.in_flight() == 1
+
+
+def test_a_claim_cancels_what_it_names_and_marks_it_final():
+    queue = a_queue()
+    put(queue, dict(number=1), dict(number=2, receiver="crm"))
+    with queue.claiming("shop", NOW_S + 3) as claiming:
+        assert claiming.cancel((an_id(1), an_id(2))) == (a_record(1, CANCELLED),)
+    assert (row(queue, 1).finished_at, row(queue, 1).due_at, row(queue, 2).status) == (NOW_S + 3, None, PENDING)
+
+
+def test_put_back_fails_the_sixth_attempt():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1, status=DELIVERING, attempts=6, lease_until=NOW_S),
+        dict(number=2, status=DELIVERING, attempts=5, lease_until=NOW_S - 1),
+        dict(number=3, status=DELIVERING, attempts=6, lease_until=NOW_S + 1),
+        dict(number=4, receiver="crm", status=DELIVERING, attempts=6, lease_until=NOW_S),
+    )
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.put_back() == (a_record(1, FAILED, 6),)
+        assert claiming.in_flight() == 1
+    failed, back = row(queue, 1), row(queue, 2)
+    assert (failed.finished_at, failed.lease_until, failed.due_at) == (NOW_S, None, None)
+    assert (back.status, back.attempts, back.due_at, back.lease_until, back.finished_at) == (PENDING, 5, NOW_S, None, None)
+    assert (row(queue, 3).status, row(queue, 4).status) == (DELIVERING, DELIVERING)
+
+
+def test_a_claim_another_dispatcher_holds_yields_nothing(monkeypatch):
+    queue = a_queue()
+    asked = []
+    monkeypatch.setattr(db_queue, "try_xact_lock", lambda session, key: asked.append(key) or False)
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming is None
+    assert asked == ["claim:shop"]
+
+
+def test_a_claim_that_raises_changes_nothing():
+    queue = a_queue()
+    put(queue, dict(number=1))
+
+    def claim_then_fail():
+        with queue.claiming("shop", NOW_S) as claiming:
+            claiming.take((an_id(1),), NOW_S)
+            raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        claim_then_fail()
+    assert (row(queue, 1).status, row(queue, 1).attempts) == (PENDING, 0)
+
+
+def test_pacing_is_not_built_yet():
+    queue = a_queue()
+    with queue.claiming("shop", NOW_S) as claiming:
+        with pytest.raises(NotImplementedError):
+            claiming.paced("hooks")
+        with pytest.raises(NotImplementedError):
+            claiming.wait(an_id(1), NOW_S)
+
+
+@pytest.mark.parametrize(
+    "status, due_at, final",
+    [
+        pytest.param(DELIVERED, None, True, id="delivered"),
+        pytest.param(FAILED, None, True, id="failed"),
+        pytest.param(PENDING, NOW_S + 70, False, id="pending for a retry"),
+    ],
+)
+def test_finish_writes_the_result_of_the_attempt_it_was_claimed_with(status, due_at, final):
+    queue = a_queue()
+    put(queue, dict(number=1, status=DELIVERING, attempts=2, lease_until=NOW_S + 60))
+    assert queue.finish(an_id(1), 2, status, 500, due_at, NOW_S + 10) == a_record(1, status, 2, 500)
+    done = row(queue, 1)
+    assert (done.lease_until, done.due_at, done.finished_at) == (None, due_at, NOW_S + 10 if final else None)
+
+
+def test_finish_changes_nothing_once_the_attempt_number_moved_on():
+    queue = a_queue()
+    put(queue, dict(number=1, status=DELIVERING, attempts=3, lease_until=NOW_S + 60), dict(number=2, status=PENDING, attempts=2))
+    assert queue.finish(an_id(1), 2, DELIVERED, 204, None, NOW_S) is None
+    assert queue.finish(an_id(2), 2, DELIVERED, 204, None, NOW_S) is None
+    assert queue.finish(an_id(9), 1, DELIVERED, 204, None, NOW_S) is None
+    assert (row(queue, 1).status, row(queue, 1).lease_until, row(queue, 2).status) == (DELIVERING, NOW_S + 60, PENDING)
+
+
+def test_due_lists_oldest_first_and_skips_disabled_receivers():
+    queue = a_queue()
+    an_app(queue, "shop")
+    an_app(queue, "off", disabled=True)
+    an_app(queue, "full")
+    an_app(queue, "gone-lease", disabled=True)
+    put(
+        queue,
+        dict(number=1, receiver="shop", accepted_at=NOW_S - 5),
+        dict(number=2, receiver="crm", accepted_at=NOW_S - 7),
+        dict(number=3, receiver="crm", accepted_at=NOW_S - 1),
+        dict(number=4, receiver="off", accepted_at=NOW_S - 9),
+        dict(number=5, receiver="later", accepted_at=NOW_S - 9, due_at=NOW_S + 1),
+        dict(number=6, receiver="old", accepted_at=NOW_S - 9, expires_at=NOW_S),
+        *many(4, start=10, receiver="full", status=DELIVERING, attempts=1, lease_until=NOW_S + 1, accepted_at=NOW_S - 20),
+        dict(number=20, receiver="full", accepted_at=NOW_S - 20),
+        dict(number=21, receiver="gone-lease", status=DELIVERING, attempts=1, lease_until=NOW_S, accepted_at=NOW_S - 6),
+        dict(number=22, receiver="done", status=DELIVERED, accepted_at=NOW_S - 30),
+    )
+    assert queue.due(NOW_S, 100) == ("crm", "gone-lease", "shop")
+    assert queue.due(NOW_S, 2) == ("crm", "gone-lease")
+
+
+def test_a_receiver_at_its_cap_is_listed_once_a_lease_runs_out():
+    queue = a_queue()
+    put(
+        queue,
+        *many(3, start=10, receiver="full", status=DELIVERING, attempts=1, lease_until=NOW_S + 1),
+        dict(number=13, receiver="full", status=DELIVERING, attempts=1, lease_until=NOW_S),
+        dict(number=20, receiver="full", accepted_at=NOW_S - 20),
+    )
+    assert queue.due(NOW_S, 100) == ("full",)
+    assert queue.due(NOW_S - 1, 100) == ()
+
+
+def test_expire_makes_waiting_rows_expired_and_never_one_in_flight():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1, expires_at=NOW_S),
+        dict(number=2, expires_at=NOW_S, attempts=2, due_at=NOW_S + 300),
+        dict(number=3, expires_at=NOW_S + 1),
+        dict(number=4, expires_at=NOW_S, status=DELIVERING, attempts=1, lease_until=NOW_S + 60),
+    )
+    assert queue.expire(NOW_S) == (a_record(1, EXPIRED), a_record(2, EXPIRED, 2))
+    assert queue.expire(NOW_S) == ()
+    assert (row(queue, 2).finished_at, row(queue, 2).due_at) == (NOW_S, None)
+    assert (row(queue, 3).status, row(queue, 4).status) == (PENDING, DELIVERING)
+
+
+def test_routes_and_cancel_route():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1),
+        dict(number=2),
+        dict(number=3, sender="crm"),
+        dict(number=4, status=DELIVERING, attempts=1, lease_until=NOW_S + 60),
+        dict(number=5, sender="old", status=FAILED),
+    )
+    assert queue.routes() == ((JOB, "billing", "shop", "refund"), (JOB, "crm", "shop", "refund"))
+    assert queue.cancel_route(JOB, "billing", "shop", "refund", NOW_S + 1) == (a_record(1, CANCELLED), a_record(2, CANCELLED))
+    assert queue.cancel_route(JOB, "billing", "shop", "refund", NOW_S + 2) == ()
+    assert (row(queue, 1).finished_at, row(queue, 3).status, row(queue, 4).status) == (NOW_S + 1, PENDING, DELIVERING)
+    assert queue.routes() == ((JOB, "crm", "shop", "refund"),)
+
+
+def test_forget_removes_payloads_after_3_days_records_after_30_and_keys_after_one():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1, status=DELIVERED, finished_at=NOW_S - 3 * DAY),
+        dict(number=2, status=FAILED, finished_at=NOW_S - 3 * DAY + 1),
+        dict(number=3, status=EXPIRED, finished_at=NOW_S - 30 * DAY),
+        dict(number=4, status=CANCELLED, finished_at=NOW_S - 30 * DAY + 1),
+        dict(number=5, accepted_at=NOW_S - 40 * DAY, expires_at=NOW_S + 10, key="old"),
+        dict(number=6, accepted_at=NOW_S - DAY, key="a-day"),
+        dict(number=7, accepted_at=NOW_S - DAY + 1, key="fresh"),
+    )
+    with Session(queue._engine) as session:
+        session.add(CreditKeyRow(app="billing", key="old", answer={}, at=NOW_S - DAY - 1))
+        session.add(CreditKeyRow(app="billing", key="fresh", answer={}, at=NOW_S - 10))
+        session.commit()
+    for _ in range(2):
+        queue.forget(NOW_S)
+    assert (row(queue, 1).payload, row(queue, 2).payload, row(queue, 4).payload) == (None, PAYLOAD, None)
+    assert (row(queue, 3), row(queue, 5).payload) == (None, PAYLOAD)
+    assert (row(queue, 5).key, row(queue, 6).key, row(queue, 7).key) == (None, None, "fresh")
+    with Session(queue._engine) as session:
+        assert session.exec(select(CreditKeyRow.key)).all() == ["fresh"]
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_the_sweep_holds_a_lock_no_app_can_be_named(monkeypatch, taken):
+    """An app's own lock is its name, which holds no colon."""
+    queue, asked = a_queue(), []
+
+    @contextmanager
+    def holding(engine, key):
+        asked.append(key)
+        yield taken
+
+    monkeypatch.setattr(db_queue, "holding", holding)
+    with queue.sweeping() as mine:
+        assert mine is taken
+    assert asked == ["relay:sweep"]
+
+
+def test_a_database_that_cannot_be_reached_is_unavailable(tmp_path):
+    queue = DbQueue(open_engine(f"sqlite:///{tmp_path}/missing/queue.db"))
+    with pytest.raises(Unavailable):
+        queue.due(NOW_S, 100)
+    with pytest.raises(Unavailable):
+        queue.accept((a_job(1),), "k", {}, NOW_S)
+    with pytest.raises(Unavailable), queue.claiming("shop", NOW_S) as claiming:
+        claiming.in_flight()
+    with pytest.raises(Unavailable):
+        queue.finish(an_id(1), 1, DELIVERED, 204, None, NOW_S)

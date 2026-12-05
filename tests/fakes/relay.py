@@ -50,7 +50,7 @@ class Queued:
 
 class FakeQueue:
     """Deliveries as `{id: Record}`, oldest first, with each job's `Waiting` in `jobs`, its retry time in `due_at`, its
-    lease in `leases`, and each answer by `(sender, key)` in `keys`, with the time it was given. `most_from_one` and
+    lease in `leases`, and each answer by `(sender, key)` in `keys` (which may be given), with the time it was given. `most_from_one` and
     `most_waiting` are the caps; `short`, an error, is raised by every `accept` as a balance that is short would;
     `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
     receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; `balances` the
@@ -71,9 +71,10 @@ class FakeQueue:
         sweep_busy=False,
         balances=None,
         failing=(),
+        keys=None,
     ):
         self.rows = {record.id: record for record in records}
-        self.jobs, self.keys, self.due_at, self.leases = {}, {}, {}, {}
+        self.jobs, self.keys, self.due_at, self.leases = {}, dict(keys or {}), {}, {}
         self.down, self.short, self.most_from_one, self.most_waiting = down, short, most_from_one, most_waiting
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
         self.balances, self.forgotten, self.failing = dict(balances or {}), [], set(failing)
@@ -83,12 +84,15 @@ class FakeQueue:
             self.rows[job.id] = Record(job.id, job.kind, job.sender, job.receiver, job.name, entry.status, entry.attempts, None, None)
             self.due_at[job.id], self.leases[job.id] = entry.due_at, entry.lease
 
+    def answered(self, sender, key, now):
+        self._answer()
+        accepted, at = self.keys.get((sender, key), (None, now - DAY))
+        return accepted if now - at < DAY else None
+
     def accept(self, jobs, key, spend, now):
         self._answer()
-        if key is not None and (jobs[0].sender, key) in self.keys:
-            accepted, at = self.keys[jobs[0].sender, key]
-            if now - at < DAY:
-                return accepted
+        if key is not None and (accepted := self.answered(jobs[0].sender, key, now)) is not None:
+            return accepted
         for job in jobs:
             waiting = [row for row in self.rows.values() if row.status == PENDING and row.receiver == job.receiver]
             if len(waiting) >= self.most_waiting or sum(row.sender == job.sender for row in waiting) >= self.most_from_one:

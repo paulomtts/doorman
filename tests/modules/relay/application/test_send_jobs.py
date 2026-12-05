@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.modules.relay.application.ports.queue import Accepted
 from app.modules.relay.contract import (
     DeliveriesRead,
     DeliveryView,
@@ -32,6 +33,9 @@ KEY_RULE = "A key is 1 to 100 characters, with no control or surrogate character
 BILLING_DISABLED = (PEERS[0], a_peer("billing", disabled=True, accepts={}), PEERS[2])
 BILLING_CUT_OFF = (PEERS[0], a_peer("billing", cut_off=NOW_S, accepts={}), PEERS[2])
 SHOP_DISABLED = (a_peer(disabled=True), *PEERS[1:])
+SHOP_WITHDRAWN = (a_peer(accepts={"refund": ("billing", ())}), *PEERS[1:])
+FIRST = Accepted({"shop": "first"}, {})
+DAY = 24 * 60 * 60
 
 
 def refund(*to, **fields):
@@ -95,6 +99,18 @@ def refund(*to, **fields):
         pytest.param(dict(peers=BILLING_CUT_OFF), refund(issued_at=NOW_S), Refused(), id="a token from the second of the cut-off"),
         pytest.param(dict(peers=BILLING_CUT_OFF), refund(issued_at=NOW_S + 1), Sent({"shop": AN_ID}, {}), id="a token after it"),
         pytest.param(dict(peers=PEERS[:1]), SendJobs("billing", ("shop",), "refund", PAYLOAD), Refused(), id="a sender that is gone"),
+        pytest.param(
+            dict(peers=SHOP_WITHDRAWN, keys={("billing", "k"): (FIRST, NOW_S - 60)}),
+            refund(key="k"),
+            Sent({"shop": "first"}, {}),
+            id="the same key after the target withdrew its consent answers the first",
+        ),
+        pytest.param(
+            dict(peers=SHOP_WITHDRAWN, keys={("billing", "k"): (FIRST, NOW_S - DAY)}),
+            refund(key="k"),
+            Unknown(),
+            id="a key a day old is new, and consent is checked",
+        ),
         pytest.param(dict(down=True), refund(), Unreachable(), id="the database is down"),
     ],
 )

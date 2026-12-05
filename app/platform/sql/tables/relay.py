@@ -1,0 +1,64 @@
+from sqlalchemy import Index, Text, UniqueConstraint
+from sqlmodel import JSON, BigInteger, Column, Field, SQLModel
+
+
+class DeliveryRow(SQLModel, table=True):
+    """One delivery of a job or of an event's copy to one receiver, and its status. Times are epoch seconds. `key` is
+    the sender's key for a job, cleared a day after it was accepted; an event's copy carries none."""
+
+    __tablename__ = "deliveries"
+    __table_args__ = (
+        Index("ix_deliveries_status_due_at", "status", "due_at"),
+        Index("ix_deliveries_status_lease_until", "status", "lease_until"),
+        Index("ix_deliveries_receiver_status", "receiver", "status"),
+        Index("ix_deliveries_sender_id", "sender", "id"),
+        Index("ix_deliveries_publication_id", "publication_id"),
+        Index("ix_deliveries_finished_at", "finished_at"),
+        UniqueConstraint("sender", "key", "receiver", name="uq_deliveries_sender_key_receiver"),
+    )
+    id: str = Field(primary_key=True)
+    kind: str
+    sender: str
+    receiver: str
+    name: str
+    publication_id: str | None = None
+    payload: str | None = Field(default=None, sa_type=Text)
+    """The JSON text sent; removed 3 days after a final status."""
+    status: str
+    attempts: int = 0
+    http_status: int | None = None
+    accepted_at: int = Field(sa_type=BigInteger)
+    expires_at: int = Field(sa_type=BigInteger)
+    due_at: int | None = Field(default=None, sa_type=BigInteger)
+    """When a `pending` row may be taken; None once it is not `pending`."""
+    lease_until: int | None = Field(default=None, sa_type=BigInteger)
+    finished_at: int | None = Field(default=None, sa_type=BigInteger)
+    key: str | None = None
+    spent: dict | None = Field(default=None, sa_column=Column(JSON))
+    refunded: bool = False
+
+
+class PublicationRow(SQLModel, table=True):
+    """One publish of an event, whose copies are deliveries."""
+
+    __tablename__ = "publications"
+    __table_args__ = (UniqueConstraint("publisher", "key", name="uq_publications_publisher_key"),)
+    id: str = Field(primary_key=True)
+    publisher: str
+    event: str
+    key: str | None = None
+    copies: int = 0
+    spent: dict | None = Field(default=None, sa_column=Column(JSON))
+    refunded: bool = False
+    accepted_at: int = Field(sa_type=BigInteger)
+
+
+class SubscriptionRow(SQLModel, table=True):
+    """An app's subscription to another app's event, and the endpoint its copies go to."""
+
+    __tablename__ = "subscriptions"
+    __table_args__ = (Index("ix_subscriptions_publisher_event", "publisher", "event"),)
+    subscriber: str = Field(primary_key=True)
+    publisher: str = Field(primary_key=True)
+    event: str = Field(primary_key=True)
+    endpoint: str

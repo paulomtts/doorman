@@ -57,6 +57,10 @@ class Claiming(Protocol):
 class Queue(Protocol):
     """Every delivery and its status. Times are epoch seconds."""
 
+    def answered(self, sender: str, key: str, now: int) -> Accepted | None:
+        """The answer a send by `sender` under `key` was given in the 24 hours before `now`; None when there is none."""
+        ...
+
     def accept(self, jobs: tuple[Waiting, ...], key: str | None, spend: Mapping[str, int], now: int) -> Accepted:
         """Queues the jobs, all of one sender, `pending` with no attempt, and takes `spend` from the sender's balances,
         in one transaction. A `(sender, key)` seen in the last 24 hours returns that send's answer and changes nothing;

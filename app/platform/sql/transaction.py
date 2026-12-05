@@ -1,8 +1,9 @@
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 from sqlalchemy import text
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
+from sqlmodel import SQLModel
 
 from app.kernel.errors import Unavailable
 from app.platform.sql import Engine, Session
@@ -24,3 +25,15 @@ def transaction(engine: Engine) -> Iterator[Session]:
             session.commit()
     except (OperationalError, InterfaceError) as error:
         raise Unavailable("The database did not answer.") from error
+
+
+def written(session: Session, rows: Iterable[SQLModel]) -> bool:
+    """Writes the rows at once; False, with the transaction rolled back, when a unique key refuses one because another
+    request wrote it first. The session may go on in a new transaction."""
+    session.add_all(rows)
+    try:
+        session.flush()
+    except IntegrityError:
+        session.rollback()
+        return False
+    return True

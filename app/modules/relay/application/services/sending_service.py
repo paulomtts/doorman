@@ -29,11 +29,15 @@ class SendingService:
         key: str | None,
         issued_at: int,
     ) -> Accepted:
-        """One job for each app named, each of which must take `name` from `app`. The sender is read again just before
-        the jobs are queued, so one disabled or cut off since its token was checked sends nothing."""
+        """One job for each app named, each of which must take `name` from `app`. A key the sender used in the last 24
+        hours gets that send's answer before anything else is read, even if consent changed since. The sender is read
+        again just before the jobs are queued, so one disabled or cut off since its token was checked sends nothing."""
         targets = DeliveryRules.check_targets(to)
         wait = DeliveryRules.check_send(name, payload, max_wait, key)
         DeliveryRules.check_spend(spend)
+        now = self._now()
+        if key is not None and (answer := self._queue.answered(app, key, now)) is not None:
+            return answer
         for target in targets:
             peer = self._peers.get(target)
             if peer is None or peer.takes(name, app) is None:
@@ -42,7 +46,6 @@ class SendingService:
         if sender is None:
             raise SenderRefused()
         sender.require_current(issued_at)
-        now = self._now()
         jobs = tuple(Waiting(DeliveryId(uuid.uuid4().hex), JOB, app, target, name, payload, now + wait) for target in targets)
         return self._queue.accept(jobs, key, dict(spend), now)
 

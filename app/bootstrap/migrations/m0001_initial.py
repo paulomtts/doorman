@@ -5,9 +5,24 @@ from app.platform.sql.tables.apps import AppRow
 from app.platform.sql.tables.credits import BalanceRow, CreditKeyRow
 from app.platform.sql.tables.rate_limits import HitRow
 from app.platform.sql.tables.registration_tokens import RegistrationTokenRow
+from app.platform.sql.tables.relay import DeliveryRow, PublicationRow, SubscriptionRow
 from app.platform.sql.tables.resources import GrantRow, ResourceRow
 
-TABLES = tuple(row.__table__ for row in (AppRow, RegistrationTokenRow, ResourceRow, GrantRow, HitRow, BalanceRow, CreditKeyRow))
+TABLES = tuple(
+    row.__table__
+    for row in (
+        AppRow,
+        RegistrationTokenRow,
+        ResourceRow,
+        GrantRow,
+        HitRow,
+        BalanceRow,
+        CreditKeyRow,
+        DeliveryRow,
+        PublicationRow,
+        SubscriptionRow,
+    )
+)
 
 
 def upgrade(engine: Engine) -> None:
