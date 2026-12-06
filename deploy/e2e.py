@@ -553,6 +553,24 @@ def deliveries_of(app: App, ids: list[str], held: str) -> dict[str, dict]:
     return {delivery["id"]: delivery for delivery in answer.json()["deliveries"]}
 
 
+def leased_until(id: str) -> int | None:
+    """The end of the lease of delivery `id` while it is `delivering` on attempt 1, read from the database; None
+    otherwise."""
+    query = f"SELECT lease_until FROM deliveries WHERE id = '{id}' AND status = 'delivering' AND attempts = 1"
+    command = ["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "keycloak", "-d", "doorman", "-Atc", query]
+    found = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60).stdout.strip()
+    return int(found) if found.isdigit() else None
+
+
+def state_in_database(id: str) -> tuple[str, int] | None:
+    """The status and attempts of delivery `id`, read from the database; None when it cannot be read."""
+    query = f"SELECT status || '|' || attempts FROM deliveries WHERE id = '{id}'"
+    command = ["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "keycloak", "-d", "doorman", "-Atc", query]
+    found = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60).stdout.strip()
+    status, _, attempts = found.partition("|")
+    return (status, int(attempts)) if attempts.isdigit() else None
+
+
 def until(check: object, seconds: float, every: float = 0.5) -> object:
     """Asks `check` until it answers something true, or `seconds` have passed; its last answer."""
     deadline, answer = time.monotonic() + seconds, None
@@ -575,7 +593,17 @@ async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> No
     """The dispatchers deliver, live: an app's job to itself arrives as sent and passes `deliveries.verify`; two
     dispatchers never hold more than 4 of one receiver's deliveries at once and deliver each once; a failed job waits
     for its retry and can be cancelled; one past its `max_wait` expires; a dispatcher killed mid-attempt leaves the
-    delivery to its lease, and it is tried again once the lease runs out. Nothing sent, and no token, is logged."""
+    delivery to its lease, and it is tried again once the lease runs out. Nothing sent, and no token, is logged.
+
+    The kill is timed from the claim, as the lease is: the lease ends 60 seconds after the claim began (its
+    `lease_until`, read from the database), and the delivery must read `delivering` on attempt 1 in every answer that
+    came back up to 57 seconds after the claim: the sender's reads every 3 seconds, and the database's own every
+    second, at least one of them in the last 10 of those seconds. An answer is timed when it came back. Measured on a
+    host whose disk stalled for up to about 20 seconds at a time: the claim's commit to the receiver's arrival 0.002 to
+    0.007 seconds; the claim's start, as the lease counts it (whole seconds), to the arrival 0.10 to 1.10 seconds; a
+    sender's read, which also writes its rate-limit count, asked within the 57 seconds came back 20 seconds later,
+    after attempt 2 had been taken, and in another run no sender's read came back in the last 12 seconds. A lease
+    shorter than about 45 seconds, or a retry, reads `pending` or attempt 2 in those last 10 seconds, and fails."""
     marker = f"q-{run}"
     before = app.call("GET", "/apps/self").json()
     endpoints = {
@@ -687,12 +715,33 @@ async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> No
         compose("up", "-d", "dispatcher")
         expect("the dispatchers are back", until(lambda: running_dispatchers() == 2, 30), True)
         if hung:
-            leased: list[tuple[str, int]] = []
-            while time.time() < hung[0]["at"] + 57:
+            lease_until = leased_until(hanging)
+            expect(
+                "attempt 1 reached the receiver within 2 seconds of its claim",
+                lease_until is not None and hung[0]["at"] - (lease_until - 60) <= 2,
+                True,
+            )
+            deadline = (lease_until or 0) - 3
+            answered: list[tuple[float, tuple[str, int] | None]] = []
+
+            def from_the_database() -> None:
+                while time.time() < deadline:
+                    answered.append((time.time(), state_in_database(hanging)))
+                    time.sleep(1)
+
+            reader = threading.Thread(target=from_the_database, daemon=True)
+            reader.start()
+            while time.time() < deadline:
                 seen = deliveries_of(app, [hanging], held())[hanging]
-                leased.append((seen["status"], seen["attempts"]))
+                answered.append((time.time(), (seen["status"], seen["attempts"])))
                 time.sleep(3)
-            expect("the killed attempt's delivery reads delivering until its lease runs out", set(leased), {("delivering", 1)})
+            reader.join(60)
+            answered = [(came, state) for came, state in answered if came < deadline]
+            expect(
+                "the killed attempt's delivery reads delivering until its lease runs out",
+                ({state for _, state in answered}, any(came >= deadline - 10 for came, _ in answered)),
+                ({("delivering", 1)}, True),
+            )
             second = receiver.wait_for(hanging, 2, max(0.0, killed + 75 - time.time()), 1)
             gap = second[1]["at"] - second[0]["at"] if len(second) > 1 else None
             expect("within 75 seconds of the kill it arrives again, as attempt 2", [record["attempt"] for record in second], [1, 2])
