@@ -1,0 +1,88 @@
+# Handoff: credits and delivery queue
+
+Branch `queue-and-credits`. Delete this file when the work it describes is merged.
+
+## State
+
+All 18 planned tasks are built, tested and committed: per-app credit balances, app-to-app jobs and events with a
+delivery queue (module `relay`), a separate dispatcher process (`app/worker/`), the SDK calls, the guide pages and the
+example app. The binding design is `docs/superpowers/specs/2026-12-05-queue-and-credits-design.md` and the plan is
+`docs/superpowers/plans/2026-12-05-queue-and-credits.md`.
+
+A final whole-branch review found nothing critical. Its Important findings are fixed in two commits (the claim round
+and delivery semantics, then the sweep and the dispatcher process). Those commits pass `xarch check --strict`, ruff,
+2545 server tests, 558 SDK tests, `mkdocs build --strict`, `alembic check` on Postgres 18 and `deploy/sdk_e2e.py`.
+
+## Open
+
+1. **One live check fails.** In `deploy/e2e.py`, "the killed attempt's delivery reads delivering until its lease runs
+   out". Attempt 2 arrived 63 s and 67 s after attempt 1 on a host with heavy disk stalls (the check allowed 3 s
+   slack). The cause is not proven. The last commit's working-tree edit (see the commit "WIP") changes the check to
+   time from the claim and adds a database read; it was not yet proven green. To settle it: measure the claim's
+   commit to the receiver's arrival and the arrival to the first read that is not `delivering`, at least three runs on a
+   quiet host. If the delay is the hand-out after a whole claim round (`DispatchService`, at most 5 s), hand each
+   receiver's attempts out as soon as its claim commits. If it is only host stalls, keep the corrected check. Never
+   make it pass by waiting longer for attempt 2. Then run the scoped re-review of the two fix commits (check also that
+   no test was weakened: each removed test name was renamed or split, and counts only went up).
+2. **Rewrite `docs/rules/proposed.md`** against the finished code, then get the maintainer's approval of the exact
+   wording, then apply it to `docs/rules/invariants.md` and write Lean 4 proofs in `docs/rules/lean/`.
+   - Remove process wording ("found by review", "measured during the build", "A review noted", "The build did not
+     wipe…"). Soften "mostly hurts itself".
+   - R-INV-07 "apart from doorman's own lines (R-INV-11)"; R-INV-08's Then clause is false and silently drops the
+     approved log-stream guarantee; R-INV-08 vs R-INV-11 on what a receiver sees; R-INV-10(5) a failed in-flight
+     attempt goes back to pending and the sweep cancels it; R-INV-10(1) a send may answer 404, not 401.
+   - P-34 consent timing (consent is read at most about 5 s + 13 s before a post); P-35 a 503 may have done both or
+     neither, resend with the same `key`; P-37 `create` refills first; P-38 `finish` ignores `lease_until`; sweep
+     timing; cite tests that actually assert the claim, and the right test file.
+   - Cut the owner questions from 17 to about 12 (merge Q2 into Q1, Q8 into Q13, Q11 into Q10, Q12 into Q17; drop Q16;
+     put the 429 half of Q14 in the rule text; add the claim-round and token-less-receiver items).
+3. **Maintainer decisions still open.**
+   - Disk use: payloads are kept 3 days after a job ends (the design's number). One app sending 64 KiB jobs at the
+     600-a-minute limit adds about 55 GB a day. Shorten the retention, clear the payload at the final status, or cap
+     pending bytes.
+   - Publisher visibility: the design says a publisher is told how many copies were made, not for whom. The code
+     returns `to` for each copy in `GET /deliveries?publication=` and writes delivery lines to the sender's log stream.
+     Change the code or relax the design. Docs and docstrings say nothing either way until this is answered.
+   - A refund to a deleted-and-recreated balance of the same name lands in the new one, capped at capacity.
+   - `compose.yaml` sets `ALLOW_LOCAL_CALLBACKS=true` (development only; production must not).
+4. After the wording is approved: the full gate again, an audit by fresh reviewers, `xarch check --strict`, and the
+   maintainer runs `xarch review` themselves.
+
+Deferred minors (can wait): `wait_for` docstring; count per create; SDK nits; port and label rules; clock leeway and
+`hash(Delivery)`; anycast blocks and NAT64 in the address check; `list` annotations on Python 3.14+; weak tests in the
+claim pacing; the opt-in Postgres proofs.
+
+## Things to know before running it
+
+- There is one baseline migration (`m0001_initial.py`) and no production data. Data from before this branch lacks the
+  new tables, the `publications.skipped` column and the realm's `doorman-callbacks` client: wipe the database and
+  Keycloak data once (see "Data made by an older version" in `docs/guide/operators.md`) and add
+  `DOORMAN_CALLBACKS_SECRET` to `.env`.
+- Live checks use a throwaway Compose project with an override file kept outside the repository. Registrations are
+  limited to 10 a minute per address: start `deploy/e2e.py` and `deploy/sdk_e2e.py` at least a minute apart. `e2e.py`
+  takes about 450 s.
+- The dispatcher is the only process that holds the callbacks secret. The API never does.
+
+## Gate
+
+```
+uv run xarch check --strict && uv run ruff check && uv run ruff format --check app tests deploy examples && uv run pytest -q
+(cd clients/python && uv run pytest -q && uv run ruff check)
+uv run --group docs mkdocs build --strict
+```
+
+## Rules of the house
+
+- Architecture: `AGENTS.md`. Run `xarch where <path>` before creating a file. Never loosen the profile or edit
+  `tests/architecture/test_rules.py`; a profile change needs the maintainer.
+- No `#` comments in `app/` or `tests/` (docstrings only).
+- The repository is public: no local paths, other projects, emails or secrets in committed files. Never read or print
+  `.env` values. Never send code to outside services, and `xarch review` is run by the maintainer only.
+- Fixes go to a coding subagent, not the main thread; design documents and Lean proofs are written by the strongest
+  model; every new rule's exact wording needs the maintainer's approval before any proof.
+
+## Not in git
+
+The task ledger, per-task briefs and reports, and review diffs lived in a git-ignored folder
+(`.superpowers/sdd/…`). They are not here. Everything needed to continue is in this file, the spec, the plan and the
+commit history (`git log 6a6f1be..HEAD`).
