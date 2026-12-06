@@ -20,9 +20,9 @@ Definition(
     ...,
     endpoints={"jobs": "https://shop.example.com/hooks/jobs",
                "billing": Endpoint("https://shop.example.com/hooks/billing", pace="hooks")},
-    accepts={"print-label": "jobs",                               # from shop itself only
-             "refund": Accept("billing", from_apps=["billing"])},  # from shop and from billing
-    publishes={"order-shipped": ["crm", "billing"]},              # the apps that may subscribe
+    accepts={"print-label": "jobs",                                # from shop itself only
+             "refund": Accept("billing", from_apps=["billing"])},  # from shop and from the app billing
+    publishes={"order-shipped": ["crm", "billing"]},               # the apps that may subscribe
 )
 ```
 
@@ -50,7 +50,8 @@ status = await doorman.deliveries.get(job.id)
 - `key` (1 to 100 characters) makes a send safe to repeat: the same app and key within 24 hours gets the first send's
   answer, and nothing new is queued or charged.
 - An app that does not exist, does not accept the job's name, or does not accept it from you: 404, the same for all
-  three. The receiver's queue full (below): 429.
+  three. The receiver's queue full (below): 429. A payload over 64 KiB: 413. A balance in `spend` short: 402
+  ([below](#pay-for-a-send)).
 
 **Send after your own database commits.** doorman cannot hold a send until your transaction commits. Commit first,
 then send with a key made from what you committed; if the send fails or times out, send it again with the same key:
@@ -81,7 +82,8 @@ held = await doorman.events.subscriptions()    # [Subscription(event, endpoint)]
   the publisher's and the subscriber's logs.
 - A subscription is to `<publisher>.<event>`, at one of your own endpoints. Subscribing again does nothing; with
   another endpoint it moves the subscription. A new subscriber gets only what is published afterwards. An event that
-  does not exist and one you may not hear both answer 404. `unsubscribe` cancels the copies still waiting for you.
+  does not exist and one you may not hear both answer 404; an endpoint you do not declare, 422. After `unsubscribe`,
+  the copies still waiting for you are cancelled.
 - An app holds at most 200 subscriptions (one more is 422). A subscription whose endpoint you have since removed, or
   whose publisher no longer lists you, makes no copy, but is still listed by `subscriptions()` and still counts toward
   the 200: remove it with `unsubscribe`.
@@ -95,7 +97,7 @@ and gives the delivery:
 @app.post("/hooks/jobs")
 async def hook(request: Request) -> Response:
     delivery = await doorman.deliveries.verify(request.headers, await request.body())
-    work.put_nowait(delivery)    # answer at once, work afterwards
+    work.put_nowait(delivery)    # an asyncio.Queue your own task reads: answer at once, work afterwards
     return Response(status_code=204)
 ```
 

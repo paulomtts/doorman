@@ -13,9 +13,8 @@ doorman signs people in to your apps and tells each app who may do what, so no a
 - **Logs.** Your app's log lines appear in one shared log viewer, under your app's name, beside every other app's.
 - **Credits.** Keep named balances that refill over time: take some before an action, give them back, or charge a
   cost known only afterwards.
-- **Jobs and events.** Send a job to your app or to another that accepts it, or publish an event that subscribed apps
-  receive. doorman posts each one to the receiver's address and tries again if it does not answer; a job can be paid
-  for from a balance.
+- **Jobs and events.** Send a job to your app or to another that accepts it, or publish an event to the apps
+  subscribed. doorman posts each one to the receiver's address, and tries again if it does not answer.
 - **Easy to plug in.** Describe your app in code and register it once. A Python SDK works with any framework or none;
   other languages call the HTTP API. Calls that change things take one value or a list.
 - **Operator control.** An operator lets each app in with a one-time token, and can disable an app, enable it again

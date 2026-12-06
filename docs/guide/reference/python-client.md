@@ -47,7 +47,7 @@ holds a secret, a password or a token.
 
 ## Limits
 
-doorman answers 429, with `retry_after`, past these, per app:
+doorman answers 429, with `retry_after`, past a rate, and 422 past a count of balances or subscriptions. Per app:
 
 | What | Limit |
 |---|---|

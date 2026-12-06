@@ -125,6 +125,9 @@ asyncio.run(main())
 
 Hand a renewed secret to the app's developer without printing it: the app and its Alloy need it, and a restart.
 
+Disabling an app cancels the jobs and event copies it sent that are still waiting, and returns their credits; what is
+sent to it waits while it is disabled, and may expire. Renewing a secret cancels nothing.
+
 **If an app's secret has leaked:** disable it, renew the secret, then enable it. Disabling first stops the holder at
 once, in doorman and in Keycloak, while the renewal may still wait for the app's lock. Then look at
 `await doorman.members.list()` and `await doorman.items.grants()` (as the app) for what the holder changed.

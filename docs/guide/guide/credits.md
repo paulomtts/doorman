@@ -91,7 +91,8 @@ the app's own, one set for all three calls, each 1 to 100 characters.
 `list` returns one page. While a page holds 100, pass its last name as `after` for the next one:
 
 ```python
-balances = page = await doorman.credits.list(prefix="user:")
+page = await doorman.credits.list(prefix="user:")
+balances = list(page)
 while len(page) == 100:
     page = await doorman.credits.list(prefix="user:", after=page[-1].name)
     balances += page
