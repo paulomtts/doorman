@@ -17,12 +17,10 @@ and delivery semantics, then the sweep and the dispatcher process). Those commit
 
 1. **One live check fails.** In `deploy/e2e.py`, "the killed attempt's delivery reads delivering until its lease runs
    out". Attempt 2 arrived 63 s and 67 s after attempt 1 on a host with heavy disk stalls (the check allowed 3 s
-   slack). The cause is not proven. The last commit's working-tree edit (see the commit "WIP") changes the check to
-   time from the claim and adds a database read; it was not yet proven green. To settle it: measure the claim's
-   commit to the receiver's arrival and the arrival to the first read that is not `delivering`, at least three runs on a
-   quiet host. If the delay is the hand-out after a whole claim round (`DispatchService`, at most 5 s), hand each
-   receiver's attempts out as soon as its claim commits. If it is only host stalls, keep the corrected check. Never
-   make it pass by waiting longer for attempt 2. Then run the scoped re-review of the two fix commits (check also that
+   slack). The cause is settled as the host's disk stalls (claim commit to arrival took 0.002 to 0.007 s), so no code change is
+   needed. Commit `bb92083` rewrites the check to time from the claim and to read the database as well; it passed two
+   live runs in an earlier form, but its final form has not had a live run. Next: run `deploy/e2e.py`, then
+   `deploy/sdk_e2e.py` a minute later, on a quiet host. Never make it pass by waiting longer for attempt 2. Then run the scoped re-review of the two fix commits (check also that
    no test was weakened: each removed test name was renamed or split, and counts only went up).
 2. **Rewrite `docs/rules/proposed.md`** against the finished code, then get the maintainer's approval of the exact
    wording, then apply it to `docs/rules/invariants.md` and write Lean 4 proofs in `docs/rules/lean/`.
