@@ -15,14 +15,19 @@ and delivery semantics, then the sweep and the dispatcher process). Those commit
 
 ## Open
 
-1. **The live checks pass; the scoped re-review is still to do.** On 2026-12-06, on commit `b2fdc1a`,
-   `deploy/e2e.py` passed all 293 checks and `deploy/sdk_e2e.py` all 112. That run includes the kill-proof check in
-   its final form (timed from the claim, reading the database as well); its earlier failure was the host's disk
-   stalls, and no code changed for it. Never make it pass by waiting longer for attempt 2. Next: the scoped re-review
-   of the two fix commits (check also that no test was weakened: each removed test name was renamed or split, and
-   counts only went up).
-   - **The storage change (decision 1 under item 3) has not had a live run.** It was made after that run and is
-     proven by the unit tests only. Run `deploy/e2e.py`, then `deploy/sdk_e2e.py` a minute later, before it is merged.
+1. **The live checks and the scoped re-review are done; three Low findings are open.** On 2026-12-06, on commit
+   `f987768` (the storage change included), `deploy/e2e.py` passed all 293 checks and `deploy/sdk_e2e.py` all 112.
+   The kill-proof check's earlier failure was the host's disk stalls; never make it pass by waiting longer for
+   attempt 2. The re-review of the two fix commits found nothing Critical or Important. The Low findings come from
+   reading the code and none is reproduced:
+   - A stop that lands as a claim round begins can outlast `stop_grace_period` (20 s) and have a post killed.
+   - While Keycloak does not answer, a receiver with no kept token that is listed first ends every round, so receivers
+     with a kept token wait too.
+   - `finish`: a commit that succeeded but was not acknowledged reads as lost, and its final log line is not written.
+   - Tests: no test was removed without a rename or split (server 2488 to 2545, SDK 556 to 558).
+   - Fixed after the review, same day: a fourth finding (a lapsed sixth attempt could be posted a seventh time) and
+     three loosened sweep assertions in `tests/worker/test_dispatcher.py`. 2557 server tests pass. Neither fix has had
+     a live run.
 2. **Rewrite `docs/rules/proposed.md`** against the finished code, then get the maintainer's approval of the exact
    wording, then apply it to `docs/rules/invariants.md` and write Lean 4 proofs in `docs/rules/lean/`.
    - Remove process wording ("found by review", "measured during the build", "A review noted", "The build did not

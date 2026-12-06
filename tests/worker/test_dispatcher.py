@@ -40,10 +40,10 @@ def relay(claims: list | None = None, deliver: object = None, sweep: object = No
 
 class Ticking:
     """A stop event and a clock together: each pause moves the clock on by the pause, and the loop is stopped once it
-    has gone round `rounds` times. Every pause is recorded."""
+    has gone round `rounds` times. Every pause is recorded. With `after`, a pause lasts until that event is set."""
 
-    def __init__(self, rounds: int, log: list | None = None):
-        self.rounds, self.now, self.pauses = rounds, 0.0, []
+    def __init__(self, rounds: int, log: list | None = None, after: threading.Event | None = None):
+        self.rounds, self.now, self.pauses, self.after = rounds, 0.0, [], after
         self.log = log if log is not None else []
 
     def clock(self) -> float:
@@ -57,6 +57,8 @@ class Ticking:
         self.pauses.append(seconds)
         self.log.append("pause")
         self.now += seconds
+        if self.after is not None:
+            self.after.wait(5)
         return False
 
 
@@ -143,40 +145,55 @@ def test_an_idle_round_is_followed_by_a_pause_and_a_busy_one_is_not():
     assert stop.pauses == [1.5]
 
 
-def running(dispatcher: Dispatcher, seconds: float) -> None:
-    """Runs the loop on a thread of its own for about `seconds`, then stops it and waits for it to end."""
-    stop = threading.Event()
-    loop = threading.Thread(target=dispatcher.run, args=(stop,))
-    loop.start()
-    time.sleep(seconds)
-    stop.set()
-    loop.join(10)
-    assert not loop.is_alive()
+class Turns(threading.Event):
+    """Stands in for the event the sweeper waits on between sweeps. A wait returns at once and is written down in
+    `log`, and the `turns`th one sets the event, which ends the sweeper, and `taken`. So the sweeps and the waits
+    between them are read in order, not timed."""
+
+    def __init__(self, turns: int, log: list):
+        super().__init__()
+        self.turns, self.log, self.taken = turns, log, threading.Event()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.log.append(timeout)
+        self.turns -= 1
+        if self.turns <= 0:
+            self.set()
+            self.taken.set()
+        return self.is_set()
 
 
-def test_the_sweep_runs_at_once_and_then_every_sweep_every_seconds():
-    """Every 30 seconds by default; here every 50 milliseconds."""
-    swept = []
-    fake = relay(sweep=lambda command: swept.append(time.monotonic()) or Swept(0, 0))
-    running(Dispatcher(fake, pause=0.01, sweep_every=0.05), 0.33)
-    gaps = [later - earlier for earlier, later in zip(swept, swept[1:], strict=False)]
-    assert len(swept) >= 3
-    assert all(gap >= 0.045 for gap in gaps)
-    assert {call.args for call in fake.sweep.call_args_list} == {(SweepQueue(),)}
-
-
-def test_a_sweep_another_dispatcher_is_running_or_that_raises_is_tried_at_the_next_turn():
-    answers = iter([Busy(), RuntimeError("the sweep broke"), Unreachable(), Swept(0, 0)])
+def swept(turns: int, *answers: object) -> tuple[Mock, list]:
+    """Runs the loop for one round, whose pause lasts until the sweeper has taken `turns` turns. The sweeps answer
+    `answers` in turn and then `Swept`. Returns the relay and, in order, each sweep and the seconds waited after it."""
+    left, log = iter(answers), []
 
     def sweep(command):
-        answer = next(answers, Swept(0, 0))
+        log.append("sweep")
+        answer = next(left, Swept(0, 0))
         if isinstance(answer, Exception):
             raise answer
         return answer
 
     fake = relay(sweep=sweep)
-    running(Dispatcher(fake, pause=0.01, sweep_every=0.02), 0.3)
-    assert fake.sweep.call_count >= 4
+    dispatcher = Dispatcher(fake, grace=1.0)
+    waits = dispatcher._stopping = Turns(turns, log)
+    dispatcher.run(Ticking(rounds=1, after=waits.taken))
+    return fake, log
+
+
+def test_the_sweep_runs_at_once_and_then_every_30_seconds():
+    fake, log = swept(3)
+
+    assert log == ["sweep", 30.0, "sweep", 30.0, "sweep", 30.0]
+    assert [call.args for call in fake.sweep.call_args_list] == [(SweepQueue(),)] * 3
+
+
+def test_a_sweep_another_dispatcher_is_running_or_that_raises_is_tried_at_the_next_turn():
+    """Never at once: each is followed by the same wait as a sweep that did its work."""
+    _, log = swept(4, Busy(), RuntimeError("the sweep broke"), Unreachable(), Swept(0, 0))
+
+    assert log == ["sweep", 30.0, "sweep", 30.0, "sweep", 30.0, "sweep", 30.0]
 
 
 def test_claims_go_on_while_a_sweep_hangs():
@@ -221,7 +238,8 @@ def test_an_unreachable_database_does_not_stop_the_loop():
 
 
 def test_an_unexpected_error_or_answer_does_not_stop_the_loop():
-    stop = Ticking(rounds=4)
+    waits = Turns(3, [])
+    stop = Ticking(rounds=4, after=waits.taken)
     answers = iter([RuntimeError("boom"), None, Claimed((attempt(1),)), ValueError("again")])
 
     def claim(command):
@@ -236,12 +254,14 @@ def test_an_unexpected_error_or_answer_does_not_stop_the_loop():
     fake = relay(sweep=sweep)
     fake.claim.side_effect = claim
     dispatcher = Dispatcher(fake, pause=40.0)
+    dispatcher._stopping = waits
 
     dispatcher.run(stop)
 
     assert dispatcher.drain(5)
     assert fake.claim.call_count == 4
     assert stop.pauses == [40.0, 40.0, 40.0]
+    assert fake.sweep.call_count == 3
     assert [call.args[0].attempt.id for call in fake.deliver.call_args_list] == ["d1"]
 
 

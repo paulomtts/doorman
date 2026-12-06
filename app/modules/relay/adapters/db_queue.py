@@ -477,10 +477,12 @@ class DbClaiming:
 
     def put_back(self) -> tuple[Record, ...]:
         """Passes over the rows another transaction holds, which it is changing (an attempt's result being written), so
-        a claim never waits for a delivery row."""
+        a claim never waits for a delivery row. A last attempt held while the first statement looked is left in flight
+        for a later claim to fail, never put back to be tried again."""
         lapsed = (col(D.receiver) == self._receiver, col(D.status) == DELIVERING, col(D.lease_until) <= self._now)
         failed = self._queue._change(self._session, (*lapsed, col(D.attempts) >= MOST_ATTEMPTS), _final(FAILED, self._now), waiting=False)
-        self._queue._change(self._session, lapsed, dict(status=PENDING, due_at=self._now, lease_until=None), waiting=False)
+        again = (*lapsed, col(D.attempts) < MOST_ATTEMPTS)
+        self._queue._change(self._session, again, dict(status=PENDING, due_at=self._now, lease_until=None), waiting=False)
         self.final += failed
         return tuple(self._queue._record(row) for row in failed)
 

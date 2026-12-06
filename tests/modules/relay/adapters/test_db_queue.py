@@ -327,6 +327,26 @@ def test_put_back_passes_over_the_rows_another_transaction_holds(monkeypatch):
     assert (len(statements), row(queue, 2).status) == (2, PENDING)
 
 
+def test_a_sixth_attempt_held_while_put_back_would_fail_it_is_never_tried_a_seventh_time(monkeypatch):
+    """Another transaction holds the row while the first statement looks for it and has let it go by the second: this
+    claim leaves it in flight, and the next one fails it. Only Postgres honours SKIP LOCKED; here the first statement is
+    made to pass over the row."""
+    queue, held, real_free = a_queue(), [an_id(1)], db_queue._free
+    put(queue, dict(number=1, **IN_FLIGHT))
+
+    def free(table, *conditions):
+        passed_over = [held.pop()] if held else []
+        return real_free(table, *conditions, table.id.not_in(passed_over))
+
+    monkeypatch.setattr(db_queue, "_free", free)
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.put_back() == ()
+        assert claiming.take(tuple(job.id for job in claiming.candidates(4)), NOW_S) == {}
+    assert (row(queue, 1).status, row(queue, 1).attempts) == (DELIVERING, 6)
+    with queue.claiming("shop", NOW_S + 1) as claiming:
+        assert claiming.put_back() == (a_record(1, FAILED, 6),)
+
+
 def test_a_claim_another_dispatcher_holds_yields_nothing(monkeypatch):
     queue = a_queue()
     asked = []
