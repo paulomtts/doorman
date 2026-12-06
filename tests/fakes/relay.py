@@ -31,14 +31,17 @@ GIVEN_BACK = (FAILED, EXPIRED, CANCELLED)
 
 class FakePeers:
     """The apps the relay can see, by name; any other does not exist. Reading one named in `unreadable` raises
-    `Unavailable`, as a database that fails would."""
+    `Unavailable`, as a database that fails would; one named in `broken` raises a `RuntimeError`, as a stored
+    definition that cannot be read would."""
 
-    def __init__(self, peers=(), unreadable=()):
-        self.peers, self.unreadable = {peer.name: peer for peer in peers}, set(unreadable)
+    def __init__(self, peers=(), unreadable=(), broken=()):
+        self.peers, self.unreadable, self.broken = {peer.name: peer for peer in peers}, set(unreadable), set(broken)
 
     def get(self, name):
         if name in self.unreadable:
             raise Unavailable()
+        if name in self.broken:
+            raise RuntimeError("A stored definition cannot be read.")
         return self.peers.get(name)
 
 
@@ -105,11 +108,12 @@ class FakeQueue:
     (`at` in epoch microseconds): `accept` takes its spend once a job and `publish` once if it makes a copy, from the
     sender's own, passing over a name it does not hold; what a job spent is in `spent` by ID, and what a publication
     spent in `paid` as `{id: (publisher, spent)}` (which may be given); a job made failed, expired or cancelled gives
-    it back, as `refund_publications` does a publication none of whose copies is left or was delivered, each once,
-    never above capacity. `steps` lists the sweep's steps in the order run, and a claim's `wait_route` and `paced`.
-    `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over; `claimed` the
-    receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; a claim paces from
-    the receiver's own `credits`, and `paced` lists the names of each call that took. `delivered_at` holds when each
+    it back, as `refund_publications` does a publication that has copies, all of them failed, expired or cancelled,
+    each once, never above capacity. `steps` lists the sweep's steps in the order run, and a claim's `wait_routes` and
+    `paced`. `down=True` makes every call raise `Unavailable`. `disabled` names the receivers `due` passes over;
+    `claimed` the receivers another dispatcher is claiming for; `sweep_busy` that another process holds the sweep; a
+    claim paces from the receiver's own `credits`, `read` lists the names of each `paces` call, and `paced` the names
+    of each call that took. `delivered_at` holds when each
     delivery was delivered. `forgotten` lists each time `forget` ran. `failing` names calls
     that raise `Unavailable`: a method's name, `claim:<receiver>` for the start of one receiver's claim, or
     `commit:<receiver>` for its commit (the fake's changes are not undone)."""
@@ -138,7 +142,7 @@ class FakeQueue:
         self.spent, self.paid, self.refunded, self.steps = {}, dict(paid or {}), set(), []
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
         self.forgotten, self.failing = [], set(failing)
-        self.delivered_at, self.paced = {}, []
+        self.delivered_at, self.paced, self.read = {}, [], []
         for entry in queued:
             self.add(entry)
 
@@ -220,11 +224,12 @@ class FakeQueue:
         return self._change((row for row in self.get(sender, ids) if row.status == PENDING), CANCELLED, now)
 
     def due(self, now, limit):
+        """Those with the fewest attempts in flight on a live lease first, then oldest first."""
         self._answer()
         found = [
             row.receiver for row in self.rows.values() if self._lost(row, now) or (self._due(row, now) and self._open(row.receiver, now))
         ]
-        return tuple(dict.fromkeys(found))[:limit]
+        return tuple(sorted(dict.fromkeys(found), key=lambda receiver: self._live(receiver, now)))[:limit]
 
     @contextmanager
     def claiming(self, receiver, now):
@@ -301,8 +306,11 @@ class FakeQueue:
 
     def _open(self, receiver, now):
         """Enabled, and with fewer than `MOST_IN_FLIGHT` attempts in flight on a live lease."""
-        live = sum(row.receiver == receiver and row.status == DELIVERING and not self._lost(row, now) for row in self.rows.values())
-        return receiver not in self.disabled and live < MOST_IN_FLIGHT
+        return receiver not in self.disabled and self._live(receiver, now) < MOST_IN_FLIGHT
+
+    def _live(self, receiver, now):
+        """The receiver's attempts in flight on a live lease."""
+        return sum(row.receiver == receiver and row.status == DELIVERING and not self._lost(row, now) for row in self.rows.values())
 
     def _lost(self, row, now):
         """In flight on a lease that has run out."""
@@ -407,6 +415,7 @@ class FakeClaiming:
         """What each of the receiver's balances of these names holds now, and the seconds until it would hold 1 again
         once that is spent."""
         self.queue._answer()
+        self.queue.read.append(tuple(balances))
         found, now = {}, self.now * MICRO
         for name in balances:
             if (self.receiver, name) in self.queue.credits:
@@ -427,11 +436,18 @@ class FakeClaiming:
         self.queue._answer()
         self.queue.due_at[id] = until
 
-    def wait_route(self, kind, sender, name, until):
+    def wait_routes(self, jobs, events, until, passed=()):
         self.queue._answer()
-        self.queue.steps.append("wait_route")
+        self.queue.steps.append("wait_routes")
         for row in self._mine():
-            if (row.kind, row.sender, row.name) == (kind, sender, name) and self.queue._due(row, self.now):
+            routed = row.name in jobs if row.kind == JOB else (row.sender, row.name) in events
+            if routed and row.id not in passed and self.queue._due(row, self.now):
+                self.queue.due_at[row.id] = until
+
+    def rest(self, until):
+        self.queue._answer()
+        for row in self._mine():
+            if self.queue._due(row, self.now):
                 self.queue.due_at[row.id] = until
 
     def take(self, ids, now):
@@ -449,17 +465,20 @@ class FakeClaiming:
 
 
 class FakeCallbackTokens:
-    """A token for each receiver, `token-for-<receiver>` unless `tokens` names one; none for those in `none_for`. With
-    `clock`, each call moves it on by `slow` seconds, as a slow Keycloak would."""
+    """A token for each receiver, `token-for-<receiver>` unless `tokens` names one; none for those in `none_for`, as
+    when Keycloak refuses one. `down=True` makes every call raise `Unavailable`, as a Keycloak that does not answer.
+    With `clock`, each call moves it on by `slow` seconds, as a slow Keycloak would."""
 
-    def __init__(self, tokens=None, none_for=(), clock=None, slow=0):
+    def __init__(self, tokens=None, none_for=(), clock=None, slow=0, down=False):
         self.tokens, self.none_for, self.asked = dict(tokens or {}), set(none_for), []
-        self.clock, self.slow = clock, slow
+        self.clock, self.slow, self.down = clock, slow, down
 
     def token_for(self, receiver):
         self.asked.append(receiver)
         if self.clock is not None:
             self.clock.advance(self.slow)
+        if self.down:
+            raise Unavailable()
         return None if receiver in self.none_for else self.tokens.get(receiver, f"token-for-{receiver}")
 
 

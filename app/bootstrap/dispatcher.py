@@ -28,7 +28,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = DispatcherSettings.from_env()
-    http = httpx.Client(timeout=10)
+    http = httpx.Client(timeout=10, trust_env=False)
     tokens = CallbackTokenClient(http, settings.keycloak_url, settings.keycloak_realm, settings.callbacks_secret)
     webhooks = Webhooks(webhook_client(), settings.allow_local_callbacks)
     relay = build_relay(open_engine(settings.database_url), SystemClock(), http, tokens, webhooks, Loki(http, settings.loki_url))

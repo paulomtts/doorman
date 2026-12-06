@@ -139,7 +139,8 @@ async def hook(request: Request) -> Response:
   within about 30 seconds; a disabled receiver gets nothing, and its deliveries wait and may expire. A secret renewal
   cancels nothing.
 - If the process delivering an attempt dies, the delivery is taken again within 60 seconds: the receiver may get it
-  twice, with the same ID.
+  twice, with the same ID. An attempt that could not start within 45 seconds of being claimed is not made, and is
+  taken again a minute after it was claimed; it counts as one of the six.
 - `delivering` is never cancelled or expired: a cancel that finds it in flight does not cancel it.
 
 ## 6. Read and cancel what you sent

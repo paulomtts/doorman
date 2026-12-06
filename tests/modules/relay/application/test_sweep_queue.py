@@ -260,8 +260,8 @@ def test_every_final_status_is_recorded_once_for_both_apps_and_never_the_payload
     )
     outcomes = Mock(spec=Outcomes)
     relay = controller(queue=queue, outcomes=outcomes, callbacks=FakeCallbacks({BILLING_URL: 204, JOBS_URL: 500}))
-    relay.deliver(DeliverAttempt(Attempt(an_id(1), "shop", 1, BILLING_URL, "token", secret)))
-    relay.deliver(DeliverAttempt(Attempt(an_id(2), "shop", 6, JOBS_URL, "token", secret)))
+    relay.deliver(DeliverAttempt(Attempt(an_id(1), "shop", 1, BILLING_URL, "token", secret, NOW_S + 60)))
+    relay.deliver(DeliverAttempt(Attempt(an_id(2), "shop", 6, JOBS_URL, "token", secret, NOW_S + 60)))
     relay.sweep(SweepQueue())
     calls = outcomes.record.call_args_list
     assert [(call.args[0].id, call.args[0].status) for call in calls] == [

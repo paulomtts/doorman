@@ -25,7 +25,7 @@ from app.worker.dispatcher import Dispatcher
 
 
 def attempt(number: int) -> Attempt:
-    return Attempt(DeliveryId(f"d{number}"), "shop", 1, "http://shop.example/hooks?k=v", "token-for-shop", '{"payload":1}')
+    return Attempt(DeliveryId(f"d{number}"), "shop", 1, "http://shop.example/hooks?k=v", "token-for-shop", '{"payload":1}', 0)
 
 
 def relay(claims: list | None = None, deliver: object = None, sweep: object = None) -> Mock:

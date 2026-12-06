@@ -34,6 +34,8 @@ class Attempt:
     """The callback token whose audience is the receiver."""
     body: str = field(repr=False)
     """The JSON text posted: the delivery's ID, kind, sender, name, payload and attempt number."""
+    lease_until: int
+    """When the attempt's lease ends, in epoch seconds: one not yet made 15 seconds before then is not made."""
 
 
 @dataclass(frozen=True)

@@ -1,8 +1,9 @@
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from time import sleep
 
-from sqlmodel import case, col, delete, exists, func, or_, select, union_all, update
+from sqlmodel import and_, case, col, delete, exists, func, or_, select, union_all, update
 
 from app.kernel.errors import Unavailable
 from app.kernel.logic.refill import MICRO, refilled, wait_for
@@ -43,6 +44,8 @@ SWEEP = "relay:sweep"
 """The sweep's lock. An app's own lock is its bare name, which never holds a colon."""
 GIVEN_BACK = (FAILED, EXPIRED, CANCELLED)
 """The final statuses in which a job gives back what it spent."""
+FINISH_PAUSES = (0.5, 1.5)
+"""Seconds waited before each new try of an attempt's result, when the database did not answer the one before."""
 D = DeliveryRow
 P = PublicationRow
 
@@ -50,14 +53,16 @@ P = PublicationRow
 class DbQueue:
     """Deliveries as rows of `deliveries`. Every change of status is one conditional statement that returns what it
     changed; rows changed many at a time are locked in ID order first, so two such statements never wait on each other
-    in turn. A send's or a publish's credits are taken, and a job's given back, in the transaction that queues it or
-    makes it final, so the two never disagree.
+    in turn. A send's or a publish's credits are taken in the transaction that queues it; a job's are given back in the
+    transaction that makes it failed, expired or cancelled, and a publication's by `refund_publications`, once every
+    one of its copies is, so the two never disagree.
 
     Every transaction takes its locks in one order: advisory locks first (a send's or a publish's key, then each
     receiver's `queue:` lock in name order; a claim's `claim:` lock and the sweep's `relay:sweep`, taken without
-    waiting), then publication rows by ID, then delivery rows by ID, then balance rows by app and name, all of them at
-    once and last: a claim gives back what it made final and takes its receiver's paces in one walk. `forget` alone
-    locks publication rows after delivery rows; it holds nothing another transaction waits on while it does."""
+    waiting), then publication rows by ID, then delivery rows by ID, then balance rows by app and name (names ordered
+    as bytes, in the database as in Python), all of them at once and last: a claim gives back what it made final and
+    takes its receiver's paces in one walk. Each step of `forget` is a transaction of its own that locks rows of one
+    table only."""
 
     def __init__(self, engine: Engine):
         self._engine = engine
@@ -124,19 +129,20 @@ class DbQueue:
 
     def due(self, now: int, limit: int) -> tuple[str, ...]:
         """One query: receivers with a lapsed lease, and those with a delivery due that are not disabled (a receiver
-        with no app row is not) and not already at `MOST_IN_FLIGHT` live leases, each by its oldest such row."""
+        with no app row is not) and not already at `MOST_IN_FLIGHT` live leases, by their live leases and then each by
+        its oldest such row."""
         lapsed = (
             select(col(D.receiver), func.min(D.accepted_at).label("oldest"))
             .where(col(D.status) == DELIVERING, col(D.lease_until) <= now)
             .group_by(col(D.receiver))
         )
-        busy = (
-            select(col(D.receiver))
+        live = (
+            select(col(D.receiver), func.count().label("leases"))
             .where(col(D.status) == DELIVERING, col(D.lease_until) > now)
             .group_by(col(D.receiver))
-            .having(func.count() >= MOST_IN_FLIGHT)
             .subquery()
         )
+        busy = select(live.c.receiver).where(live.c.leases >= MOST_IN_FLIGHT)
         waiting = (
             select(col(D.receiver), func.min(D.accepted_at).label("oldest"))
             .outerjoin(AppRow, col(AppRow.id) == col(D.receiver))
@@ -145,13 +151,18 @@ class DbQueue:
                 col(D.due_at) <= now,
                 col(D.expires_at) > now,
                 or_(col(AppRow.disabled).is_(None), col(AppRow.disabled).is_(False)),
-                col(D.receiver).not_in(select(busy.c.receiver)),
+                col(D.receiver).not_in(busy),
             )
             .group_by(col(D.receiver))
         )
         either = union_all(lapsed, waiting).subquery()
+        leases = func.coalesce(func.max(live.c.leases), 0)
         statement = (
-            select(either.c.receiver).group_by(either.c.receiver).order_by(func.min(either.c.oldest), either.c.receiver).limit(limit)
+            select(either.c.receiver)
+            .outerjoin(live, live.c.receiver == either.c.receiver)
+            .group_by(either.c.receiver)
+            .order_by(leases, func.min(either.c.oldest), either.c.receiver)
+            .limit(limit)
         )
         with transaction(self._engine) as session:
             return tuple(session.exec(statement).all())
@@ -167,11 +178,21 @@ class DbQueue:
             self._refund(session, claiming.final, now)
 
     def finish(self, id: str, attempts: int, status: str, http_status: int | None, due_at: int | None, now: int) -> Record | None:
+        """Tried again after each pause of `FINISH_PAUSES` while the database does not answer, so a short failure
+        does not leave the lease to run out and the attempt to be made again."""
         statement = (
             update(D)
             .where(col(D.id) == id, col(D.status) == DELIVERING, col(D.attempts) == attempts)
             .values(status=status, http_status=http_status, due_at=due_at, lease_until=None, finished_at=None if status == PENDING else now)
         )
+        for pause in FINISH_PAUSES:
+            try:
+                return self._finish(statement, status, now)
+            except Unavailable:
+                sleep(pause)
+        return self._finish(statement, status, now)
+
+    def _finish(self, statement, status: str, now: int) -> Record | None:
         with transaction(self._engine) as session:
             changed = self._returned(session, statement)
             if status in GIVEN_BACK:
@@ -374,9 +395,11 @@ class DbQueue:
         self._refund(session, changed, now)
         return tuple(self._record(row) for row in changed)
 
-    def _change(self, session: Session, conditions: tuple, values: dict) -> list[DeliveryRow]:
-        """Locks the rows that meet `conditions` in ID order, then changes those that still meet them."""
-        return self._returned(session, update(D).where(_in_order(D, *conditions), *conditions).values(**values))
+    def _change(self, session: Session, conditions: tuple, values: dict, waiting: bool = True) -> list[DeliveryRow]:
+        """Locks the rows that meet `conditions` in ID order, then changes those that still meet them; without
+        `waiting`, passing over the rows another transaction holds."""
+        locked = _in_order(D, *conditions) if waiting else _free(D, *conditions)
+        return self._returned(session, update(D).where(locked, *conditions).values(**values))
 
     def _returned(self, session: Session, statement) -> list[DeliveryRow]:
         rows = session.exec(statement.returning(D).execution_options(synchronize_session=False)).scalars().all()
@@ -428,9 +451,11 @@ class DbClaiming:
         """The rows this claim made final, whose jobs give back what they spent as the claim ends."""
 
     def put_back(self) -> tuple[Record, ...]:
+        """Passes over the rows another transaction holds, which it is changing (an attempt's result being written), so
+        a claim never waits for a delivery row."""
         lapsed = (col(D.receiver) == self._receiver, col(D.status) == DELIVERING, col(D.lease_until) <= self._now)
-        failed = self._queue._change(self._session, (*lapsed, col(D.attempts) >= MOST_ATTEMPTS), _final(FAILED, self._now))
-        self._queue._change(self._session, lapsed, dict(status=PENDING, due_at=self._now, lease_until=None))
+        failed = self._queue._change(self._session, (*lapsed, col(D.attempts) >= MOST_ATTEMPTS), _final(FAILED, self._now), waiting=False)
+        self._queue._change(self._session, lapsed, dict(status=PENDING, due_at=self._now, lease_until=None), waiting=False)
         self.final += failed
         return tuple(self._queue._record(row) for row in failed)
 
@@ -467,10 +492,25 @@ class DbClaiming:
             found[held.name] = _shared(held.amount, held.capacity, refill, held.at, now)
         return found
 
-    def wait_route(self, kind: str, sender: str, name: str, until: int) -> None:
-        """Rows another transaction holds are passed over, so the wait never waits on a lock; those are being changed."""
-        route = (col(D.receiver) == self._receiver, col(D.kind) == kind, col(D.sender) == sender, col(D.name) == name)
-        due = (*route, col(D.status) == PENDING, col(D.due_at) <= self._now)
+    def wait_routes(self, jobs: tuple[str, ...], events: tuple[tuple[str, str], ...], until: int, passed: tuple[str, ...] = ()) -> None:
+        """One statement. Rows another transaction holds are passed over, so the wait never waits on a lock; those are
+        being changed."""
+        routes = [and_(col(D.kind) == JOB, col(D.name).in_(jobs))] if jobs else []
+        routes += [and_(col(D.kind) == EVENT, col(D.sender) == sender, col(D.name) == name) for sender, name in events]
+        if not routes:
+            return
+        due = (
+            col(D.receiver) == self._receiver,
+            col(D.status) == PENDING,
+            col(D.due_at) <= self._now,
+            col(D.id).not_in(passed),
+            or_(*routes),
+        )
+        self._session.exec(update(D).where(_free(D, *due), *due).values(due_at=until).execution_options(synchronize_session=False))
+
+    def rest(self, until: int) -> None:
+        """As `wait_routes`, for every route."""
+        due = (col(D.receiver) == self._receiver, col(D.status) == PENDING, col(D.due_at) <= self._now)
         self._session.exec(update(D).where(_free(D, *due), *due).values(due_at=until).execution_options(synchronize_session=False))
 
     def paced(self, balances: tuple[str, ...]) -> tuple[int | None, ...]:

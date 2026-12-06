@@ -23,8 +23,8 @@ def in_flight(attempts=1, status=DELIVERING, lease=LIVE):
     return [queued(1, status=status, attempts=attempts, lease=lease)]
 
 
-def attempt(number=1):
-    return DeliverAttempt(Attempt(an_id(1), "shop", number, BILLING_URL, "token-for-shop", BODY))
+def attempt(number=1, lease=LIVE):
+    return DeliverAttempt(Attempt(an_id(1), "shop", number, BILLING_URL, "token-for-shop", BODY, lease))
 
 
 @pytest.mark.parametrize(
@@ -54,6 +54,18 @@ def attempt(number=1):
             id="a result after the lost sixth attempt failed is lost",
         ),
         pytest.param(dict(queued=in_flight(), callbacks=answering(204), down=True), attempt(), Unreachable(), id="the database is down"),
+        pytest.param(
+            dict(queued=in_flight(lease=NOW_S + 15), callbacks=answering(204)),
+            attempt(lease=NOW_S + 15),
+            Lost(),
+            id="an attempt with 15 seconds or less of its lease left is not made",
+        ),
+        pytest.param(
+            dict(queued=in_flight(lease=NOW_S + 16), callbacks=answering(204)),
+            attempt(lease=NOW_S + 16),
+            Delivered(),
+            id="an attempt with more than 15 seconds of its lease left is made",
+        ),
     ],
 )
 def test_deliver_attempt(given, when, then):
@@ -106,4 +118,12 @@ def test_a_late_answer_leaves_the_newer_attempt_untouched_and_records_nothing():
     before = (queue.rows[an_id(1)], queue.due_at[an_id(1)], queue.leases[an_id(1)])
     controller(queue=queue, outcomes=outcomes, callbacks=answering(204)).deliver(attempt(1))
     assert (queue.rows[an_id(1)], queue.due_at[an_id(1)], queue.leases[an_id(1)]) == before
+    outcomes.record.assert_not_called()
+
+
+def test_an_attempt_too_close_to_the_end_of_its_lease_posts_nothing_and_writes_nothing():
+    queue, callbacks, outcomes = FakeQueue(queued=in_flight(lease=NOW_S + 10)), answering(204), Mock(spec=Outcomes)
+    before = (queue.rows[an_id(1)], queue.due_at[an_id(1)], queue.leases[an_id(1)])
+    controller(queue=queue, outcomes=outcomes, callbacks=callbacks).deliver(attempt(lease=NOW_S + 10))
+    assert (callbacks.posts, (queue.rows[an_id(1)], queue.due_at[an_id(1)], queue.leases[an_id(1)])) == ([], before)
     outcomes.record.assert_not_called()

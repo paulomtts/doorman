@@ -39,6 +39,15 @@ class Peer:
         """Whether `subscriber` is listed for an event this app publishes."""
         return subscriber in self.publishes.get(event, ())
 
+    def paced_jobs(self, balance: str) -> tuple[str, ...]:
+        """The names of the jobs this app takes at a declared endpoint that `balance` paces."""
+        return tuple(job for job, (endpoint, _) in self.accepts.items() if self.paced_by(endpoint) == balance)
+
+    def paced_by(self, endpoint: str) -> str | None:
+        """The balance that paces the endpoint; None when none does or it is not declared."""
+        address = self.endpoints.get(endpoint)
+        return None if address is None else address[1]
+
     def address(self, endpoint: str) -> tuple[str, str | None] | None:
         """The endpoint's URL and the balance that paces it, or None when it is not declared."""
         return self.endpoints.get(endpoint)

@@ -1,12 +1,18 @@
+from sqlalchemy import String
 from sqlmodel import JSON, BigInteger, Column, Field, SQLModel
+
+BYTES = String().with_variant(String(collation="C"), "postgresql")
+"""Text ordered by its bytes, as Python orders it (code points, which UTF-8 bytes keep), so rows locked in the
+database's order and names sorted in Python are taken in the same order. SQLite orders text by its bytes already."""
 
 
 class BalanceRow(SQLModel, table=True):
-    """One of an app's balances as last written: `amount` as of the refill clock `at`, in epoch microseconds."""
+    """One of an app's balances as last written: `amount` as of the refill clock `at`, in epoch microseconds. Its rows
+    are locked by app and then by name, and the names are ordered as bytes."""
 
     __tablename__ = "balances"
-    app: str = Field(primary_key=True)
-    name: str = Field(primary_key=True)
+    app: str = Field(primary_key=True, sa_type=BYTES)
+    name: str = Field(primary_key=True, sa_type=BYTES)
     amount: int = Field(sa_type=BigInteger)
     capacity: int = Field(sa_type=BigInteger)
     mode: str

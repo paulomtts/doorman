@@ -37,7 +37,8 @@ class Claiming(Protocol):
     def put_back(self) -> tuple[Record, ...]:
         """Makes each of the receiver's `delivering` rows whose lease has run out `pending` again, due at once, its
         attempts as they are (the lost attempt counts), or `failed` when that was attempt `MOST_ATTEMPTS`; returns those
-        it made `failed`. Each change is conditional on the row still being `delivering` on that lease."""
+        it made `failed`. Each change is conditional on the row still being `delivering` on that lease; a row another
+        transaction holds is passed over, not waited for, and put back by a later claim."""
         ...
 
     def in_flight(self) -> int:
@@ -60,11 +61,19 @@ class Claiming(Protocol):
         nothing."""
         ...
 
-    def wait_route(self, kind: str, sender: str, name: str, until: int) -> None:
-        """Leaves every one of the receiver's `pending` rows of this route that is due now `pending`, its attempts as
-        they are, but due at `until`: a route short of its pace waits whole, so it never holds back the receiver's
-        other deliveries and its own rows stay in the order sent. Locks the rows it changes in ID order, passing over
-        any another transaction holds; call it before `paced`, which locks the balances last."""
+    def wait_routes(self, jobs: tuple[str, ...], events: tuple[tuple[str, str], ...], until: int, passed: tuple[str, ...] = ()) -> None:
+        """In one statement, leaves every one of the receiver's `pending` rows that is due now, a job named in `jobs`
+        (from any sender) or a copy of an event in `events` (as `(publisher, event)`), and not named in `passed`,
+        `pending`, its attempts as they are, but due at `until`: the routes a short pace paces wait whole, so they never
+        hold back the receiver's other deliveries and their own rows stay in the order sent. Locks the rows it changes
+        in ID order, passing over any another transaction holds; call it before `paced`, which locks the balances
+        last."""
+        ...
+
+    def rest(self, until: int) -> None:
+        """Leaves every one of the receiver's `pending` rows that is due now `pending`, its attempts as they are, but
+        due at `until`, as `wait_routes` does for some routes: the receiver leaves the receivers `due` lists until
+        then."""
         ...
 
     def paced(self, balances: tuple[str, ...]) -> tuple[int | None, ...]:
@@ -72,7 +81,7 @@ class Claiming(Protocol):
         receiver's balance of that name: 0 when it was taken or the receiver holds no such balance, else the seconds
         until it would hold 1, None when it never would by itself. What the claim made `failed` or `cancelled` so far is
         given back in the same step, so that every balance the claim changes is locked once, by app and then by name,
-        after its delivery rows: call it at most once, after `put_back`, `cancel` and `wait_route`."""
+        after its delivery rows: call it at most once, after `put_back`, `cancel` and `wait_routes`."""
         ...
 
     def wait(self, id: str, until: int) -> None:
@@ -123,12 +132,13 @@ class Queue(Protocol):
         """Writes the publication and queues its copies, each of kind `event` from `publisher` to one subscriber,
         `pending` with no attempt and no key, in one transaction. It counts what waits for each subscriber and leaves
         out every copy whose receiver already has `MOST_WAITING` pending, or `MOST_FROM_ONE` from this publisher:
-        `full` names those subscribers, `made` counts the rows written; a publish is never refused for a full
-        queue. `spend` is taken once from the publisher's balances, as `accept` takes it, when at least one copy is
-        written; with none, nothing is taken, a short balance refuses nothing, and `charged` is empty. What it took is
-        given back by `refund_publications`. A `(publisher, key)` seen in
-        the last 24 hours returns that publish's answer, its skips included, and changes nothing: an answer whose ID is
-        not `publication` is such a one. Takes the same `queue:` locks as `accept`, so the caps are exact."""
+        `full` names those subscribers, `made` counts the rows written; a publish is never refused for a full queue.
+        `spend` is taken once from the publisher's balances, as `accept` takes it, when at least one copy is written;
+        with none, nothing is taken, a short balance refuses nothing, and `charged` is empty. What it took is given
+        back by `refund_publications` once every copy is `failed`, `expired` or `cancelled`, and never when one was
+        delivered. A `(publisher, key)` seen in the last 24 hours returns that publish's answer, its skips included,
+        and changes nothing: an answer whose ID is not `publication` is such a one. Takes the same `queue:` locks as
+        `accept`, so the caps are exact."""
         ...
 
     def get(self, sender: str, ids: tuple[str, ...]) -> tuple[Record, ...]:
@@ -145,11 +155,13 @@ class Queue(Protocol):
         ...
 
     def due(self, now: int, limit: int) -> tuple[str, ...]:
-        """Up to `limit` receivers, each once, oldest first by their oldest such row, that have either a `delivering`
-        row whose lease has run out (`lease_until <= now`), whatever the receiver's state, disabled or gone included; or
-        a `pending` row whose retry time has passed (`due_at <= now`) and whose `expires_at` has not
-        (`expires_at > now`), while the receiver is not disabled and has fewer than `MOST_IN_FLIGHT` `delivering` rows
-        on a live lease. A receiver with no app row is not disabled: its jobs are listed, to be cancelled."""
+        """Up to `limit` receivers, each once, that have either a `delivering` row whose lease has run out
+        (`lease_until <= now`), whatever the receiver's state, disabled or gone included; or a `pending` row whose retry
+        time has passed (`due_at <= now`) and whose `expires_at` has not (`expires_at > now`), while the receiver is
+        not disabled and has fewer than `MOST_IN_FLIGHT` `delivering` rows on a live lease. Those with the fewest
+        `delivering` rows on a live lease come first, so a receiver whose attempts hang cannot take every free thread
+        from the others; among them, oldest first by their oldest such row. A receiver with no app row is not
+        disabled: its jobs are listed, to be cancelled."""
         ...
 
     def claiming(self, receiver: str, now: int) -> AbstractContextManager[Claiming | None]:
@@ -162,7 +174,8 @@ class Queue(Protocol):
         """Writes an attempt's result, in one statement, only if the row is still `delivering` on attempt `attempts`:
         its status, the answer's status, the retry time (None for a final status), and no lease. None, changing
         nothing, when the row moved on: its lease ran out and it was put back, taken again or failed. A job made
-        `failed` gives back what it spent, in the same transaction; a row already final gives back nothing."""
+        `failed` gives back what it spent, in the same transaction; a row already final gives back nothing. Tried
+        again a few times over about two seconds while the database does not answer, then `Unavailable`."""
         ...
 
     def sweeping(self) -> AbstractContextManager[bool]:

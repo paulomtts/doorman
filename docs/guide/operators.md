@@ -181,6 +181,11 @@ lock, so one delivery is taken by one dispatcher at a time.
 |---|---|
 | At most 4 attempts in flight to one receiver | 20 threads, so at most 20 attempts in flight |
 | The sweep (expiry, cancels, refunds, removing old records) runs in one at a time, every 30 seconds | Its own cache of callback tokens, each kept until a minute before it ends |
+| A receiver Keycloak gives no callback token waits a minute before it is tried again | A claim round visits receivers for at most about 5 seconds; while Keycloak does not answer, it ends after one |
+
+A lease is a time written by the dispatcher that took the attempt, by its own clock, and read by the others, by
+theirs, to know when it ran out: **every dispatcher's clock must be synced** (NTP). One whose clock runs ahead puts
+back attempts still in flight, so their deliveries may be posted twice.
 
 ## Not done yet
 

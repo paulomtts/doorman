@@ -29,6 +29,8 @@ BILLING_PUBLISHES = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund"
 BILLING_STOPS_LISTING = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund": ("crm",)}), PEERS[2])
 HEARD = Subscription("billing", "refund", "shop", "jobs")
 """`shop` hears `billing.refund` at its endpoint `jobs`, not at `billing`, where it takes the job `refund`."""
+HEARD_PACED = Subscription("billing", "refund", "shop", "billing")
+"""`shop` hears `billing.refund` at its endpoint `billing`, paced by `hooks`."""
 
 
 def body(number, attempt=1, payload=PAYLOAD, kind="job"):
@@ -37,12 +39,12 @@ def body(number, attempt=1, payload=PAYLOAD, kind="job"):
 
 def copy_attempt(number):
     """The first attempt of an event's copy, to `shop`'s endpoint `jobs`."""
-    return Attempt(an_id(number), "shop", 1, JOBS_URL, "token-for-shop", body(number, kind=EVENT))
+    return Attempt(an_id(number), "shop", 1, JOBS_URL, "token-for-shop", body(number, kind=EVENT), NOW_S + LEASE)
 
 
-def attempt(number, attempt=1, receiver="shop"):
+def attempt(number, attempt=1, receiver="shop", claimed_at=NOW_S):
     url = BILLING_URL if receiver == "shop" else JOBS_URL
-    return Attempt(an_id(number), receiver, attempt, url, f"token-for-{receiver}", body(number, attempt))
+    return Attempt(an_id(number), receiver, attempt, url, f"token-for-{receiver}", body(number, attempt), claimed_at + LEASE)
 
 
 def shop(*numbers, **fields):
@@ -68,7 +70,7 @@ def own_label(*numbers, **fields):
 
 def label_attempt(number, attempt=1):
     sent = f'{{"id":"{an_id(number)}","kind":"job","sender":"shop","name":"print-label","payload":{PAYLOAD},"attempt":{attempt}}}'
-    return Attempt(an_id(number), "shop", attempt, JOBS_URL, "token-for-shop", sent)
+    return Attempt(an_id(number), "shop", attempt, JOBS_URL, "token-for-shop", sent, NOW_S + LEASE)
 
 
 @pytest.mark.parametrize(
@@ -191,14 +193,44 @@ def label_attempt(number, attempt=1):
         pytest.param(
             dict(queued=[*shop(1), *crm(2)], failing={"claim:shop"}),
             ClaimDeliveries(20),
+            Claimed((attempt(2, receiver="crm"),)),
+            id="a receiver whose claim fails is passed over, and the next is claimed",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], failing={"claim:shop", "claim:crm"}),
+            ClaimDeliveries(20),
             Unreachable(),
-            id="the database fails before anything was claimed",
+            id="every receiver's claim fails",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], broken={"shop"}),
+            ClaimDeliveries(20),
+            Claimed((attempt(2, receiver="crm"),)),
+            id="a receiver whose claim raises anything else is passed over, and the next is claimed",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], tokens=FakeCallbackTokens(down=True)),
+            ClaimDeliveries(20),
+            Claimed(()),
+            id="Keycloak does not answer: the round ends, and that is not the database",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1, 2, 3, status=DELIVERING, attempts=1, lease=LIVE), *shop(4), *crm(5)]),
+            ClaimDeliveries(1),
+            Claimed((attempt(5, receiver="crm"),)),
+            id="a receiver with fewer attempts in flight comes before one with an older backlog",
         ),
         pytest.param(
             dict(queued=[*shop(1), *crm(2)], failing={"commit:crm"}),
             ClaimDeliveries(20),
             Claimed((attempt(1),)),
             id="a claim whose commit fails hands out none of its attempts",
+        ),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], failing={"commit:shop"}),
+            ClaimDeliveries(20),
+            Claimed((attempt(2, receiver="crm"),)),
+            id="a claim whose commit fails is passed over, and the next is claimed",
         ),
         pytest.param(
             dict(queued=shop(1), failing={"commit:shop"}), ClaimDeliveries(20), Unreachable(), id="the only claim fails to commit"
@@ -209,7 +241,13 @@ def label_attempt(number, attempt=1):
             Claimed((attempt(1),)),
             id="what was claimed before a receiver could not be read is handed out",
         ),
-        pytest.param(dict(queued=shop(1), unreadable={"shop"}), ClaimDeliveries(20), Unreachable(), id="the first receiver cannot be read"),
+        pytest.param(dict(queued=shop(1), unreadable={"shop"}), ClaimDeliveries(20), Unreachable(), id="the only receiver cannot be read"),
+        pytest.param(
+            dict(queued=[*shop(1), *crm(2)], unreadable={"shop"}),
+            ClaimDeliveries(20),
+            Claimed((attempt(2, receiver="crm"),)),
+            id="a receiver that cannot be read is passed over, and the next is claimed",
+        ),
         pytest.param(dict(queued=shop(1), down=True), ClaimDeliveries(20), Unreachable(), id="the database is down"),
         pytest.param(
             dict(queued=shop(1, kind=EVENT), peers=BILLING_PUBLISHES, subscribed=[HEARD]),
@@ -367,7 +405,8 @@ def test_time_is_read_again_for_each_receiver_and_for_the_lease():
     clock = FakeClock(NOW)
     queue = FakeQueue(queued=[*shop(1), *crm(2, expires_at=NOW_S + 5)])
     claimed = controller(queue=queue, clock=clock, tokens=FakeCallbackTokens(clock=clock, slow=10)).claim(ClaimDeliveries(20))
-    assert (claimed, queue.leases[an_id(1)], queue.rows[an_id(2)].attempts) == (Claimed((attempt(1),)), NOW_S + 10 + LEASE, 0)
+    expected = Claimed((attempt(1, claimed_at=NOW_S + 10),))
+    assert (claimed, queue.leases[an_id(1)], queue.rows[an_id(2)].attempts) == (expected, NOW_S + 10 + LEASE, 0)
 
 
 def test_a_delivery_that_expires_while_the_token_is_fetched_is_not_taken():
@@ -401,7 +440,7 @@ def test_a_lost_sixth_attempt_fails_and_is_recorded():
 
 
 def test_an_attempt_never_shows_its_url_token_or_payload():
-    secret = Attempt(an_id(1), "shop", 1, "https://shop.example/hook?key=s3cret", "tok3n", body(1, payload='{"card": "4242"}'))
+    secret = Attempt(an_id(1), "shop", 1, "https://shop.example/hook?key=s3cret", "tok3n", body(1, payload='{"card": "4242"}'), NOW_S)
     shown = repr(Claimed((secret,))) + repr(DeliverAttempt(secret))
     assert not any(text in shown for text in ("s3cret", "tok3n", "4242"))
 
@@ -508,14 +547,15 @@ def test_no_credit_is_taken_for_deliveries_made_to_wait():
 
 
 def test_a_short_pace_makes_every_due_delivery_of_each_short_route_wait():
-    """`refund` from `billing` and from `shop` are two routes, both short; the row due later keeps its time."""
+    """`refund` from `billing` and from `shop` are two routes, both short, made to wait together; the row due later
+    keeps its time."""
     queue = FakeQueue(
         queued=[*shop(1, 2, 3, 4, 5, 6), *shop(7, sender="shop"), *shop(8, attempts=1, due_at=NOW_S + 300)],
         credits={HOOKS: balance(0, refill=EVERY_30_S)},
     )
     controller(queue=queue).claim(ClaimDeliveries(20))
     assert [queue.due_at[an_id(n)] for n in range(1, 9)] == [NOW_S + 30] * 7 + [NOW_S + 300]
-    assert queue.steps.count("wait_route") == 2
+    assert queue.steps.count("wait_routes") == 1
     assert all(queue.rows[an_id(n)].attempts == 0 for n in range(1, 8))
 
 
@@ -523,7 +563,7 @@ def test_a_route_is_made_to_wait_before_any_balance_is_locked():
     """The route's rows are locked by the wait, so it comes before `paced`, which locks the balances last."""
     queue = FakeQueue(queued=[*shop(1, 2), *shop(3, sender="shop", name="refund")], credits={HOOKS: balance(1)})
     controller(queue=queue).claim(ClaimDeliveries(20))
-    assert (queue.steps, queue.paced) == (["wait_route", "wait_route", "paced"], [("hooks",)])
+    assert (queue.steps, queue.paced) == (["wait_routes", "paced"], [("hooks",)])
 
 
 def test_a_full_balance_that_refills_makes_the_rest_wait_until_its_next_credit():
@@ -611,3 +651,79 @@ def test_the_claim_ends_when_every_due_delivery_is_paced_and_short():
     assert (claimed.attempts, queue.paced) == ((), [])
     assert {queue.due_at[an_id(n)] for n in range(1, 41)} == {NOW_S + 60}
     assert all(queue.rows[an_id(n)].attempts == 0 for n in range(1, 41))
+
+
+def test_a_round_visits_no_further_receiver_once_5_seconds_have_passed():
+    """Each token takes Keycloak 3 seconds: `shop` is visited at once and `crm` after 3 seconds; by `desk`'s turn 6
+    seconds have passed, so the round ends and hands out what it claimed."""
+    clock = FakeClock(NOW)
+    queue, tokens = FakeQueue(queued=[*shop(1), *crm(2), *desk(3)]), FakeCallbackTokens(clock=clock, slow=3)
+    claimed = controller(peers=WITH_DESK, queue=queue, clock=clock, tokens=tokens).claim(ClaimDeliveries(20))
+    assert claimed == Claimed((attempt(1, claimed_at=NOW_S + 3), attempt(2, receiver="crm", claimed_at=NOW_S + 6)))
+    assert (tokens.asked, queue.rows[an_id(3)].status) == (["shop", "crm"], PENDING)
+
+
+def test_a_receiver_keycloak_gives_no_token_waits_a_minute_and_leaves_the_due_list():
+    queue = FakeQueue(queued=shop(1, 2))
+    controller(queue=queue, tokens=FakeCallbackTokens(none_for=("shop",))).claim(ClaimDeliveries(20))
+    assert [(queue.rows[an_id(n)].status, queue.rows[an_id(n)].attempts, queue.due_at[an_id(n)]) for n in (1, 2)] == [
+        (PENDING, 0, NOW_S + 60)
+    ] * 2
+    assert queue.due(NOW_S + 59, 100) == ()
+    assert queue.due(NOW_S + 60, 100) == ("shop",)
+
+
+def test_while_keycloak_does_not_answer_the_first_receiver_s_lapsed_lease_is_put_back_and_its_deliveries_wait_their_turn():
+    queue = FakeQueue(queued=[*shop(1), *shop(2, status=DELIVERING, attempts=1, lease=NOW_S), *crm(3)])
+    tokens = FakeCallbackTokens(down=True)
+    claimed = controller(queue=queue, tokens=tokens).claim(ClaimDeliveries(20))
+    assert (claimed, tokens.asked) == (Claimed(()), ["shop"])
+    assert [(queue.rows[an_id(n)].status, queue.due_at[an_id(n)]) for n in (1, 2, 3)] == [
+        (PENDING, None),
+        (PENDING, NOW_S),
+        (PENDING, None),
+    ]
+
+
+def test_when_every_receiver_s_claim_raises_the_error_is_raised():
+    with pytest.raises(RuntimeError):
+        controller(queued=[*shop(1), *crm(2)], broken={"shop", "crm"}).claim(ClaimDeliveries(20))
+
+
+def test_a_receiver_passed_over_for_an_error_keeps_its_deliveries_as_they_were():
+    queue = FakeQueue(queued=[*shop(1), *crm(2)], failing={"commit:shop"})
+    controller(queue=queue).claim(ClaimDeliveries(20))
+    assert (queue.rows[an_id(2)].status, queue.rows[an_id(2)].attempts) == (DELIVERING, 1)
+
+
+def test_a_short_pace_makes_every_due_delivery_it_paces_wait_in_one_statement():
+    """Forty routes share the pace `hooks`, which holds nothing: one statement makes them all wait, not one a route."""
+    queue = FakeQueue(queued=spread(40), credits={HOOKS: balance(0)})
+    controller(peers=(routed(40), *PEERS[1:]), queue=queue).claim(ClaimDeliveries(20))
+    assert queue.steps == ["wait_routes"]
+    assert {queue.due_at[an_id(n)] for n in range(1, 41)} == {NOW_S + 60}
+
+
+def test_a_short_pace_makes_the_event_copies_it_paces_wait_too():
+    """`shop` hears `billing.refund` at its endpoint `billing`, paced by `hooks` as the job `refund` is: a short job
+    makes the copies wait with it, and the copy of an event heard elsewhere goes."""
+    subscribed = [HEARD_PACED, Subscription("crm", "notice", "shop", "jobs")]
+    peers = (PEERS[0], a_peer("billing", accepts={}, publishes={"refund": ("shop",)}), a_peer("crm", publishes={"notice": ("shop",)}))
+    copies = [queued(2, kind=EVENT), queued(3, kind=EVENT, sender="crm", name="notice")]
+    queue = FakeQueue(queued=[*shop(1), *copies], credits={HOOKS: balance(0)})
+    claimed = controller(peers=peers, queue=queue, subscribed=subscribed).claim(ClaimDeliveries(20))
+    assert [one.id for one in claimed.attempts] == [an_id(3)]
+    assert (queue.due_at[an_id(1)], queue.due_at[an_id(2)], queue.steps) == (NOW_S + 60, NOW_S + 60, ["wait_routes"])
+
+
+def test_a_pace_that_names_no_balance_is_read_once():
+    """`calls` names no balance of `shop`'s; the short `hooks` makes the claim read on, and `calls` is not read again."""
+    queue = FakeQueue(queued=[*spread(1), *shop(2, 3, 4), *spread(1, start=5, route_start=1)], credits={HOOKS: balance(0)})
+    claimed = controller(peers=(routed(2, pace="calls"), *PEERS[1:]), queue=queue).claim(ClaimDeliveries(20))
+    assert ([one.id for one in claimed.attempts], queue.read) == ([an_id(1), an_id(5)], [("calls", "hooks")])
+
+
+def test_a_receiver_passed_over_is_logged_with_its_error_s_kind_only(caplog):
+    controller(queued=[*shop(1), *crm(2)], broken={"shop"}).claim(ClaimDeliveries(20))
+    assert "The claim for shop raised RuntimeError" in caplog.text
+    assert "cannot be read" not in caplog.text

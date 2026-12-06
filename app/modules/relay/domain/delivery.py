@@ -24,6 +24,14 @@ RECEIVERS_A_ROUND = 100
 """Receivers a claim lists to visit, oldest first, until its room is used."""
 PACE_WAIT = 60
 """Seconds a delivery short of its receiver's pace waits when the balance would never hold a credit by itself."""
+TOKEN_WAIT = 60
+"""Seconds a receiver's due deliveries wait when Keycloak refuses a callback token for it, so it leaves the receivers
+due and does not come first in every round."""
+LONGEST_ROUND = 5
+"""Seconds after a claim round began that it visits no further receiver and hands out what it claimed."""
+LEASE_LEFT = 15
+"""Seconds of its lease an attempt must still have to be made: the longest attempt, a name looked up in 3 seconds and
+a post of 10, and time to write its result."""
 LONGEST_ID = 100
 """Characters of an ID a caller names."""
 MOST_SPENT, LONGEST_BALANCE, MOST_CREDITS = 100, 200, 10**12

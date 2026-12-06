@@ -33,6 +33,7 @@ def controller(
     callbacks=None,
     clock=None,
     unreadable=(),
+    broken=(),
     subscribed=(),
     subscriptions=None,
     **settings,
@@ -40,8 +41,8 @@ def controller(
     """`queue`, when given, is a `FakeQueue` to share between calls; otherwise one holding `records`, with `settings`
     (`down`, `credits`, the caps, `queued`, ...). `subscriptions`, when given, is a `FakeSubscriptions` to share;
     otherwise one holding the `Subscription`s in `subscribed`. `clock`, when given, is used instead of one stopped at
-    `now`; reading a peer named in `unreadable` fails. Unless `settings` say otherwise, `due` passes over the disabled
-    peers, as the database does."""
+    `now`; reading a peer named in `unreadable` fails, and one named in `broken` raises a `RuntimeError`. Unless
+    `settings` say otherwise, `due` passes over the disabled peers, as the database does."""
     if queue is None:
         settings.setdefault("disabled", {peer.name for peer in peers if peer.disabled})
         queue = FakeQueue(records, **settings)
@@ -52,7 +53,7 @@ def controller(
     subscriptions = subscriptions if subscriptions is not None else FakeSubscriptions(subscribed)
     return RelayController(
         SendingService(FakePeers(peers, unreadable), queue, subscriptions, outcomes, clock),
-        DispatchService(FakePeers(peers, unreadable), queue, subscriptions, tokens, callbacks, outcomes, clock),
+        DispatchService(FakePeers(peers, unreadable, broken), queue, subscriptions, tokens, callbacks, outcomes, clock),
         SubscriptionService(FakePeers(peers, unreadable), subscriptions),
     )
 

@@ -20,21 +20,30 @@ LONGEST_CONNECT, LONGEST_ATTEMPT = 3.0, 10.0
 """Seconds to resolve a name, and to connect; seconds an attempt may take in all."""
 
 
+class TokenRefused(Exception):
+    """Keycloak answered a callback token request and gave no token: it will refuse the same request again."""
+
+
 class CallbackTokenClient:
     """Tokens from Keycloak's token endpoint, as `doorman-callbacks`, each for the one app its scope names. Neither the
     secret nor a token is logged or shown."""
 
     def __init__(self, http: httpx.Client, base_url: str, realm: str, secret: str | None):
+        """`http` must take no proxy setting from the environment when a secret is given, so the secret goes to
+        Keycloak alone."""
+        if secret is not None and http.trust_env:
+            raise ValueError("A client that holds the callbacks secret must not take settings from the environment.")
         self._http, self._secret = http, secret
         self._url = f"{base_url}/realms/{realm}/protocol/openid-connect/token"
         self._kept: dict[str, tuple[str, float]] = {}
         self._keeping = threading.Lock()
 
-    def token(self, app: str) -> str | None:
-        """A token with `scope=callback-<app>`, reused until `KEPT_UNTIL` seconds before it ends; None with no secret or
-        when Keycloak gives none. Raises `Unavailable` when Keycloak does not answer in time or fails."""
+    def token(self, app: str) -> str:
+        """A token with `scope=callback-<app>`, reused until `KEPT_UNTIL` seconds before it ends. Raises `TokenRefused`
+        with no secret, or when Keycloak answers with no usable token (a 4xx other than 429, or an answer that holds
+        none); `Unavailable` when Keycloak does not answer in time, fails or asks to slow down."""
         if self._secret is None:
-            return None
+            raise TokenRefused("No callback token is asked for without the secret.")
         with self._keeping:
             kept = self._kept.get(app)
         if kept is not None and time.monotonic() < kept[1]:
@@ -50,13 +59,13 @@ class CallbackTokenClient:
         except httpx.HTTPError as error:
             logger.warning("Keycloak did not answer a callback token request: %s", type(error).__name__)
             raise Unavailable("Keycloak did not answer.") from None
-        if response.status_code >= 500:
+        if response.status_code >= 500 or response.status_code == 429:
             logger.warning("Keycloak answered %s to a callback token request.", response.status_code)
             raise Unavailable(f"Keycloak answered {response.status_code}.")
         token, lasts = self._read(response)
         if token is None:
             logger.warning("Keycloak gave no callback token for %s (%s).", app, response.status_code)
-            return None
+            raise TokenRefused(f"Keycloak gave no callback token ({response.status_code}).")
         with self._keeping:
             self._kept[app] = (token, time.monotonic() + lasts - KEPT_UNTIL)
         return token

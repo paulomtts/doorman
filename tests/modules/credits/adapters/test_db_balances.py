@@ -1,5 +1,7 @@
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
 from sqlmodel import SQLModel, delete, select
 
 from app.kernel.errors import Unavailable
@@ -277,3 +279,11 @@ def test_a_balance_deleted_while_create_waits_for_the_app_is_made_anew(monkeypat
     monkeypatch.setattr(db_balances, "xact_lock", deleted_meanwhile)
     balances.create("billing", ("a",), 10, Refill(), None, T)
     assert row(balances, "a").amount == 10
+
+
+def test_balance_names_are_ordered_as_bytes_on_postgres_as_python_sorts_them():
+    """Rows are locked in the database's order of names and in Python's elsewhere: with any collation but "C", `B` and
+    `a` would be locked in opposite orders by two steps over the same balances, and could deadlock."""
+    created = str(CreateTable(BalanceRow.__table__).compile(dialect=postgresql.dialect()))
+    assert 'name VARCHAR COLLATE "C" NOT NULL' in created
+    assert sorted(["a", "B", "é", "Z"]) == ["B", "Z", "a", "é"]

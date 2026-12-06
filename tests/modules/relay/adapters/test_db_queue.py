@@ -3,7 +3,8 @@ from contextlib import contextmanager
 import pytest
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
-from sqlmodel import SQLModel, insert, select
+from sqlalchemy.pool import QueuePool
+from sqlmodel import SQLModel, create_engine, insert, select
 
 from app.kernel.errors import Unavailable
 from app.kernel.logic.refill import MICRO
@@ -309,6 +310,23 @@ def test_put_back_fails_the_sixth_attempt():
     assert (row(queue, 3).status, row(queue, 4).status) == (DELIVERING, DELIVERING)
 
 
+def test_put_back_passes_over_the_rows_another_transaction_holds(monkeypatch):
+    """A lapsed lease another transaction holds is being changed by it: the claim passes over it rather than wait, so
+    one held row never stalls a claim round. Only Postgres honours SKIP LOCKED; here the statement is looked at."""
+    queue, statements = a_queue(), []
+    put(
+        queue,
+        dict(number=1, status=DELIVERING, attempts=6, lease_until=NOW_S),
+        dict(number=2, status=DELIVERING, attempts=1, lease_until=NOW_S),
+    )
+    monkeypatch.setattr(db_queue, "_in_order", lambda *rest: pytest.fail("put_back waits for a row lock"))
+    real_free = db_queue._free
+    monkeypatch.setattr(db_queue, "_free", lambda *rest: statements.append(rest) or real_free(*rest))
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.put_back() == (a_record(1, FAILED, 6),)
+    assert (len(statements), row(queue, 2).status) == (2, PENDING)
+
+
 def test_a_claim_another_dispatcher_holds_yields_nothing(monkeypatch):
     queue = a_queue()
     asked = []
@@ -346,24 +364,45 @@ def test_paces_reads_what_the_receiver_s_balances_hold_without_locking_them():
     assert amounts(queue)[("shop", "a")] == 2
 
 
-def test_wait_route_waits_every_due_pending_row_of_that_route_to_the_receiver_only():
+def test_wait_routes_waits_every_due_pending_row_of_those_jobs_and_events_to_the_receiver_only():
+    """Jobs by name from any sender, copies by publisher and event; those passed over and those due later keep their
+    time."""
     queue = a_queue()
     put(
         queue,
         dict(number=1, accepted_at=NOW_S - 9),
-        dict(number=2),
+        dict(number=2, sender="crm"),
         dict(number=3, attempts=1, due_at=NOW_S + 300),
         dict(number=4, status=DELIVERING, attempts=1, lease_until=NOW_S + 60, due_at=None),
-        dict(number=5, sender="crm"),
+        dict(number=5),
         dict(number=6, name="print-label"),
         dict(number=7, receiver="crm"),
         dict(number=8, kind=EVENT),
+        dict(number=9, kind=EVENT, sender="crm", name="notice"),
+        dict(number=10, kind=EVENT, name="notice"),
     )
     with queue.claiming("shop", NOW_S) as claiming:
         claiming.candidates(1)
-        claiming.wait_route(JOB, "billing", "refund", NOW_S + 30)
-    assert [row(queue, n).due_at for n in range(1, 9)] == [NOW_S + 30, NOW_S + 30, NOW_S + 300, None] + [NOW_S] * 4
-    assert [(row(queue, n).status, row(queue, n).attempts) for n in (1, 2)] == [(PENDING, 0)] * 2
+        claiming.wait_routes(("refund",), (("crm", "notice"),), NOW_S + 30, (an_id(5),))
+    waited = [NOW_S + 30, NOW_S + 30, NOW_S + 300, None, NOW_S, NOW_S, NOW_S, NOW_S, NOW_S + 30, NOW_S]
+    assert [row(queue, n).due_at for n in range(1, 11)] == waited
+    assert [(row(queue, n).status, row(queue, n).attempts) for n in (1, 2, 9)] == [(PENDING, 0)] * 3
+
+
+def test_rest_waits_every_due_pending_row_of_the_receiver_only():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1),
+        dict(number=2, kind=EVENT, name="notice"),
+        dict(number=3, attempts=1, due_at=NOW_S + 300),
+        dict(number=4, status=DELIVERING, attempts=1, lease_until=NOW_S + 60, due_at=None),
+        dict(number=5, receiver="crm"),
+    )
+    with queue.claiming("shop", NOW_S) as claiming:
+        claiming.rest(NOW_S + 60)
+    assert [row(queue, n).due_at for n in range(1, 6)] == [NOW_S + 60, NOW_S + 60, NOW_S + 300, None, NOW_S]
+    assert queue.due(NOW_S, 100) == ("crm",)
 
 
 def test_wait_leaves_a_candidate_pending_with_its_attempts_but_due_later():
@@ -489,6 +528,46 @@ def test_finish_writes_the_result_of_the_attempt_it_was_claimed_with(status, due
     assert (done.lease_until, done.due_at, done.finished_at) == (None, due_at, NOW_S + 10 if final else None)
 
 
+def failing_commits(monkeypatch, times):
+    """Makes the next `times` commits fail as a database that does not answer; the pauses between tries are kept."""
+    real, failed, paused = Session.commit, [], []
+
+    def commit(session):
+        if len(failed) < times:
+            failed.append(1)
+            raise OperationalError("COMMIT", {}, Exception("gone"))
+        real(session)
+
+    monkeypatch.setattr(Session, "commit", commit)
+    monkeypatch.setattr(db_queue, "sleep", paused.append)
+    return paused
+
+
+def test_finish_is_tried_again_when_the_database_does_not_answer(monkeypatch):
+    queue = a_queue()
+    put(queue, dict(number=1, status=DELIVERING, attempts=2, lease_until=NOW_S + 60))
+    paused = failing_commits(monkeypatch, 2)
+    assert queue.finish(an_id(1), 2, DELIVERED, 204, None, NOW_S + 10) == a_record(1, DELIVERED, 2, 204)
+    assert (row(queue, 1).status, paused) == (DELIVERED, [0.5, 1.5])
+
+
+def test_finish_gives_up_after_three_tries(monkeypatch):
+    queue = a_queue()
+    put(queue, dict(number=1, status=DELIVERING, attempts=2, lease_until=NOW_S + 60))
+    paused = failing_commits(monkeypatch, 3)
+    with pytest.raises(Unavailable):
+        queue.finish(an_id(1), 2, DELIVERED, 204, None, NOW_S + 10)
+    monkeypatch.undo()
+    assert (row(queue, 1).status, paused) == (DELIVERING, [0.5, 1.5])
+
+
+def test_an_exhausted_pool_is_unavailable():
+    engine = create_engine("sqlite://", poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=0.05)
+    queue = DbQueue(engine)
+    with engine.connect(), pytest.raises(Unavailable):
+        queue.due(NOW_S, 100)
+
+
 def test_finish_changes_nothing_once_the_attempt_number_moved_on():
     queue = a_queue()
     put(queue, dict(number=1, status=DELIVERING, attempts=3, lease_until=NOW_S + 60), dict(number=2, status=PENDING, attempts=2))
@@ -519,6 +598,22 @@ def test_due_lists_oldest_first_and_skips_disabled_receivers():
     )
     assert queue.due(NOW_S, 100) == ("crm", "gone-lease", "shop")
     assert queue.due(NOW_S, 2) == ("crm", "gone-lease")
+
+
+def test_due_lists_the_receivers_with_fewer_attempts_in_flight_first():
+    """`shop` has the oldest backlog but 3 attempts in flight, `crm` 1, `desk` none: a freed thread goes to the one
+    with the fewest, so a few hung receivers cannot hold every thread."""
+    queue = a_queue()
+    put(
+        queue,
+        *many(3, start=10, receiver="shop", status=DELIVERING, attempts=1, lease_until=NOW_S + 30, accepted_at=NOW_S - 50),
+        dict(number=20, receiver="shop", accepted_at=NOW_S - 40),
+        dict(number=21, receiver="crm", status=DELIVERING, attempts=1, lease_until=NOW_S + 30, accepted_at=NOW_S - 30),
+        dict(number=22, receiver="crm", accepted_at=NOW_S - 30),
+        dict(number=23, receiver="desk", accepted_at=NOW_S - 5),
+        dict(number=24, receiver="lapsed", status=DELIVERING, attempts=1, lease_until=NOW_S, accepted_at=NOW_S - 1),
+    )
+    assert queue.due(NOW_S, 100) == ("desk", "lapsed", "crm", "shop")
 
 
 def test_a_receiver_at_its_cap_is_listed_once_a_lease_runs_out():

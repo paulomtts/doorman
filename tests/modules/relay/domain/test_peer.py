@@ -69,3 +69,18 @@ def test_an_enabled_app_on_a_token_from_after_its_cut_off_is_current():
 def test_a_disabled_or_cut_off_sender_is_refused(disabled, issued_at):
     with pytest.raises(SenderRefused):
         a_peer(disabled=disabled, cut_off=CUT_OFF).require_current(issued_at)
+
+
+@pytest.mark.parametrize(
+    "balance, jobs",
+    [
+        pytest.param("hooks", ("refund",), id="the jobs taken at the endpoints it paces"),
+        pytest.param("calls", (), id="a balance that paces no endpoint paces no job"),
+    ],
+)
+def test_paced_jobs(balance, jobs):
+    assert a_peer().paced_jobs(balance) == jobs
+
+
+def test_a_job_whose_endpoint_is_not_declared_is_paced_by_nothing():
+    assert (a_peer(endpoints={"jobs": SHOP_ENDPOINTS["jobs"]}).paced_jobs("hooks"), a_peer().paced_by("gone")) == ((), None)
