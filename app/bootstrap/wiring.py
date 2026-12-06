@@ -41,7 +41,7 @@ from app.modules.relay.application.controller import RelayController
 from app.modules.relay.application.services.dispatch_service import DispatchService
 from app.modules.relay.application.services.sending_service import SendingService
 from app.modules.relay.application.services.subscription_service import SubscriptionService
-from app.platform.callbacks import CallbackTokenClient, Webhooks, webhook_client
+from app.platform.callbacks import CallbackTokenClient, Webhooks
 from app.platform.keycloak import KeycloakAdmin
 from app.platform.loki import Loki
 from app.platform.openfga import OpenFga
@@ -85,16 +85,14 @@ def build(
     logs = LogsController(IntakeService(LokiBatchReader(), store, clock, DbSenders(engine), AppsDataQuota(controller)))
     credits = CreditsController(BalanceService(DbBalances(engine), clock))
     tokens = CallbackTokenClient(http, settings.keycloak_url, settings.keycloak_realm, secret=None)
-    webhooks = Webhooks(webhook_client(), settings.allow_local_callbacks)
-    return controller, access, logs, credits, build_relay(engine, clock, http, tokens, webhooks, loki)
+    webhooks = Webhooks(None, settings.allow_local_callbacks)
+    return controller, access, logs, credits, build_relay(engine, clock, tokens, webhooks, loki)
 
 
-def build_relay(
-    engine: Engine, clock: Clock, http: httpx.Client, tokens: CallbackTokenClient, webhooks: Webhooks, loki: Loki
-) -> RelayController:
+def build_relay(engine: Engine, clock: Clock, tokens: CallbackTokenClient, webhooks: Webhooks, loki: Loki) -> RelayController:
     """The relay, for the API and for the dispatcher alike. The API gives a token client with no secret, so it never
-    holds the `doorman-callbacks` secret and asks Keycloak for no callback token: delivering is the dispatcher's.
-    `http` is the shared client the others were built on; the relay's own parts call out only through them."""
+    holds the `doorman-callbacks` secret and asks Keycloak for no callback token, and webhooks with no client, which
+    make none as they never post: delivering is the dispatcher's."""
     peers, queue, subscriptions, outcomes = DbPeers(engine), DbQueue(engine), DbSubscriptions(engine), LokiOutcomes(loki)
     sending = SendingService(peers, queue, subscriptions, outcomes, clock)
     dispatch = DispatchService(peers, queue, subscriptions, KeycloakCallbackTokens(tokens), HttpCallbacks(webhooks), outcomes, clock)

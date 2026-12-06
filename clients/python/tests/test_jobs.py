@@ -102,6 +102,13 @@ async def test_an_answer_that_misses_a_target_is_an_error(doorman, server):
         await doorman.jobs.send(["shop", "crm"], "print-label")
 
 
+async def test_a_key_replayed_for_other_apps_says_so(doorman, server):
+    """doorman answers a key seen within the day with the first send's answer, which names the first send's apps."""
+    server.on("POST", "/jobs", sent({"shop": "d1"}))
+    with pytest.raises(DoormanError, match="already used within the last day for a send to other apps"):
+        await doorman.jobs.send("crm", "print-label", key="label:7")
+
+
 @pytest.mark.parametrize(
     "call, words",
     [

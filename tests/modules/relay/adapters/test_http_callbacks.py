@@ -245,3 +245,18 @@ def test_neither_the_token_nor_the_body_nor_the_query_shows_in_a_log(caplog):
         HttpCallbacks(StubWebhooks()).post(URL, TOKEN, BODY)
         webhooks.post(URL, PUBLIC, TOKEN, BODY)
     assert not any(secret in caplog.text for secret in (TOKEN, "ação", "run=1"))
+
+
+def test_webhooks_given_no_client_make_one_only_when_they_first_post(monkeypatch):
+    """The API holds the relay but never posts: it makes no client it would never use or close."""
+    made = []
+
+    def webhook_client():
+        made.append(1)
+        return httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(204)), trust_env=False)
+
+    monkeypatch.setattr(callbacks, "webhook_client", webhook_client)
+    webhooks = Webhooks(None, allow_local=True)
+    assert made == []
+    assert [webhooks.post("http://shop:8000/hooks", None, "token", b"{}") for _ in range(2)] == [204, 204]
+    assert made == [1]

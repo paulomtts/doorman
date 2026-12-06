@@ -71,7 +71,8 @@ class Jobs:
 
         Raises `DoormanError`: 404 when an app does not exist or does not accept this job from this app (doorman does
         not say which), 402 when a balance in `spend` is short (with `retry_after` when it will refill), 413 for a
-        payload too large, 429 when the receiver has too many jobs waiting.
+        payload too large, 429 when the receiver has too many jobs waiting; with no status, when `key` was already
+        used within the last day for a send to other apps, which then queued nothing new.
         """
         targets = _targets(to)
         if not isinstance(name, str):
@@ -79,7 +80,11 @@ class Jobs:
         body = {"to": to if isinstance(to, str) else list(targets), "name": name} | _message(payload, max_wait, spend, key)
         answer = json_of(await self._calls.call("POST", "/jobs", json=body))
         ids, charged = answer.get("ids"), answer.get("charged")
-        if not isinstance(ids, dict) or not all(isinstance(ids.get(target), str) for target in targets) or not isinstance(charged, dict):
+        if not isinstance(ids, dict) or not all(isinstance(each, str) for each in ids.values()) or not isinstance(charged, dict):
+            raise DoormanError(None, "doorman did not answer with a job for every app named.")
+        if key is not None and set(ids) != set(targets):
+            raise DoormanError(None, "This key was already used within the last day for a send to other apps; nothing new was queued.")
+        if not all(target in ids for target in targets):
             raise DoormanError(None, "doorman did not answer with a job for every app named.")
         return Sent([ids[target] for target in targets] if several(to) else ids[to], dict(charged))
 

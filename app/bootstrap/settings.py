@@ -39,7 +39,7 @@ class Settings:
 
 @dataclass(frozen=True)
 class DispatcherSettings:
-    """What the dispatcher reads: fewer than the API, and the one secret the API never holds, `doorman-callbacks'`."""
+    """What the dispatcher reads: fewer than the API, and the one secret the API never holds, that of `doorman-callbacks`."""
 
     database_url: str
     keycloak_url: str

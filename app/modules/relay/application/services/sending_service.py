@@ -109,7 +109,7 @@ class SendingService:
         """Cancels those named that `app` sent and that still wait, recording them all at once; returns their IDs."""
         cancelled = tuple(self._queue.cancel(app, DeliveryRules.check_ids(ids), self._now()))
         if cancelled:
-            self._outcomes.cancelled(cancelled)
+            self._outcomes.records(cancelled)
         return tuple(record.id for record in cancelled)
 
     def _view(self, record: Record) -> DeliveryView:

@@ -267,6 +267,23 @@ def test_a_delete_locks_its_rows_in_name_order_before_deleting(monkeypatch):
     assert (taken, balances.page("billing", "", None, T)) == ([("select", True), "delete"], ())
 
 
+def test_a_delete_deletes_only_the_rows_it_locked(monkeypatch):
+    """A balance made by another request after the delete locked its rows (here `b`, made as the rows are read) was not
+    locked by the delete, and is kept."""
+    balances = balances_of("a")
+    rows = DbBalances._rows
+
+    def made_meanwhile(self, session, app, names, lock=True):
+        found = rows(self, session, app, names, lock)
+        session.add(BalanceRow(app="billing", name="b", amount=1, capacity=1, mode="never", refill_amount=0, refill_per=0, at=T))
+        session.flush()
+        return found
+
+    monkeypatch.setattr(DbBalances, "_rows", made_meanwhile)
+    balances.delete("billing", ("a", "b"))
+    assert (row(balances, "a"), row(balances, "b").amount) == (None, 1)
+
+
 def test_a_balance_deleted_while_create_waits_for_the_app_is_made_anew(monkeypatch):
     """Another request deletes `a` and commits while this create waits for the app's lock: the create reads the rows
     only once it holds the lock, so it makes `a` anew within the ceiling instead of inserting a name twice."""

@@ -120,6 +120,7 @@ async def test_headers_without_one_bearer_token_are_refused(doorman, server, hea
         pytest.param(json.dumps({key: value for key, value in BODY.items() if key != "id"}), id="no ID"),
         pytest.param(json.dumps(BODY | {"id": 7}), id="an ID that is not text"),
         pytest.param(json.dumps(BODY | {"kind": None}), id="a kind that is not text"),
+        pytest.param(json.dumps(BODY | {"kind": "order"}), id="a kind doorman never sends"),
         pytest.param(json.dumps(BODY | {"sender": ["shop"]}), id="a sender that is not text"),
         pytest.param(json.dumps(BODY | {"name": {}}), id="a name that is not text"),
         pytest.param(json.dumps(BODY | {"attempt": "2"}), id="an attempt that is not a number"),

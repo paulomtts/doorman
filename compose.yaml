@@ -138,6 +138,8 @@ services:
       ALLOW_LOCAL_CALLBACKS: "true"
     deploy:
       replicas: 2
+    # A stop waits up to 15 seconds for the attempts in flight (13 at most each); killed sooner, they would be made again.
+    stop_grace_period: 20s
     depends_on:
       doorman:
         condition: service_healthy

@@ -91,11 +91,13 @@ class Webhooks:
     included; no redirect is followed and the answer's body is never read. Nothing of a URL, a token or a body is
     logged."""
 
-    def __init__(self, http: httpx.Client, allow_local: bool):
-        """`http` must take no proxy or certificate setting from the environment: `webhook_client()` makes one."""
-        if http.trust_env:
+    def __init__(self, http: httpx.Client | None, allow_local: bool):
+        """`http` must take no proxy or certificate setting from the environment: `webhook_client()` makes one, as it
+        is made on the first post when none is given, so a process that never posts makes none."""
+        if http is not None and http.trust_env:
             raise ValueError("A webhook client must not take settings from the environment.")
         self._http, self.allow_local = http, allow_local
+        self._making = threading.Lock()
 
     def resolve(self, host: str, port: int) -> tuple[str, ...]:
         """Every address the name has now, each once; none when it has none or the answer takes over `LONGEST_CONNECT`
@@ -128,7 +130,8 @@ class Webhooks:
                 headers["Host"] = target.netloc.decode("ascii")
                 extensions["sni_hostname"] = target.host
                 target = target.copy_with(host=address)
-            request = self._http.build_request(
+            http = self._client()
+            request = http.build_request(
                 "POST",
                 target,
                 content=body,
@@ -137,11 +140,17 @@ class Webhooks:
                 timeout=httpx.Timeout(LONGEST_ATTEMPT, connect=LONGEST_CONNECT),
             )
             with deadline:
-                response = self._http.send(request, stream=True, follow_redirects=False)
+                response = http.send(request, stream=True, follow_redirects=False)
                 response.close()
         except httpx.HTTPError, httpx.InvalidURL, UnicodeError:
             return None
         return None if deadline.passed else response.status_code
+
+    def _client(self) -> httpx.Client:
+        with self._making:
+            if self._http is None:
+                self._http = webhook_client()
+            return self._http
 
 
 def webhook_client() -> httpx.Client:

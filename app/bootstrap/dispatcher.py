@@ -19,6 +19,8 @@ from app.platform.sql import open_engine
 from app.worker.dispatcher import Dispatcher
 
 log = logging.getLogger("app.bootstrap.dispatcher")
+THREADS = 20
+"""Attempts in flight at once."""
 
 
 def main() -> None:
@@ -31,12 +33,13 @@ def main() -> None:
     http = httpx.Client(timeout=10, trust_env=False)
     tokens = CallbackTokenClient(http, settings.keycloak_url, settings.keycloak_realm, settings.callbacks_secret)
     webhooks = Webhooks(webhook_client(), settings.allow_local_callbacks)
-    relay = build_relay(open_engine(settings.database_url), SystemClock(), http, tokens, webhooks, Loki(http, settings.loki_url))
+    engine = open_engine(settings.database_url, pool_size=THREADS + 5, bounded=True)
+    relay = build_relay(engine, SystemClock(), tokens, webhooks, Loki(http, settings.loki_url))
     stop = threading.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda number, frame: stop.set())
     log.info("The dispatcher is running.")
-    Dispatcher(relay).run(stop)
+    Dispatcher(relay, threads=THREADS).run(stop)
     log.info("The dispatcher stopped.")
 
 

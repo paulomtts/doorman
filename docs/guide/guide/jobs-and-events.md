@@ -48,7 +48,8 @@ status = await doorman.deliveries.get(job.id)
 - `payload` is any JSON value, at most 64 KiB once encoded.
 - `max_wait` is 1 to 604,800 seconds (7 days), and 7 days when left out. A job not delivered by then is `expired`.
 - `key` (1 to 100 characters) makes a send safe to repeat: the same app and key within 24 hours gets the first send's
-  answer, and nothing new is queued or charged.
+  answer, and nothing new is queued or charged. The SDK raises `DoormanError` when that first send went to other
+  apps.
 - An app that does not exist, does not accept the job's name, or does not accept it from you: 404, the same for all
   three. The receiver's queue full (below): 429. A payload over 64 KiB: 413. A balance in `spend` short: 402
   ([below](#pay-for-a-send)).

@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 
 from app.kernel.errors import Unavailable
 from app.kernel.time import Clock
@@ -59,7 +60,8 @@ class DispatchService:
         whose claim another dispatcher holds is passed over. A claim's attempts are handed out, and what it made final
         recorded, only once its transaction has committed. A receiver whose claim fails, for any reason, is passed over
         and the round goes on; only when every receiver visited failed and nothing was claimed is the last failure
-        raised. Reading an app counts as the database. `Outcomes.record` never raises."""
+        raised. Reading an app counts as the database. What one receiver's claim made final is recorded in one call,
+        which never raises."""
         if room <= 0:
             return ()
         began = self._now()
@@ -78,8 +80,8 @@ class DispatchService:
                 failures.append(error)
                 continue
             attempts += claimed
-            for record in final:
-                self._outcomes.record(record)
+            if final:
+                self._outcomes.records(tuple(final))
             if unanswered:
                 break
         if failures and len(failures) == visited and not attempts:
@@ -108,25 +110,29 @@ class DispatchService:
         """Expires what waited past its `max_wait`, cancels what lost its sender or consent (a job gives back what it
         spent as it is made final), gives back what each publication spent once all of its copies are failed, expired
         or cancelled, forgets what is old, and returns how many it expired and cancelled; None, with nothing done, when
-        another process is sweeping. What each step made final is recorded as soon as that step is done, so a later
-        failure loses none of its lines."""
+        another process is sweeping. Expiring and cancelling go a bounded step at a time, each a transaction of its
+        own, until a step changes nothing; what each step made final is recorded, in one call, as soon as that step is
+        done, so a later failure loses none of its lines."""
         with self._queue.sweeping() as mine:
             if not mine:
                 return None
             now, peers = self._now(), {}
-            expired = self._queue.expire(now)
-            for record in expired:
-                self._outcomes.record(record)
+            expired = self._stepped(lambda: self._queue.expire(now))
             cancelled = 0
             for kind, sender, receiver, name in self._queue.routes():
                 if self._endpoint(kind, sender, receiver, name, peers) is None:
-                    changed = self._queue.cancel_route(kind, sender, receiver, name, now)
-                    for record in changed:
-                        self._outcomes.record(record)
-                    cancelled += len(changed)
+                    cancelled += self._stepped(lambda: self._queue.cancel_route(kind, sender, receiver, name, now))
             self._queue.refund_publications(now)
             self._queue.forget(now)
-            return len(expired), cancelled
+            return expired, cancelled
+
+    def _stepped(self, step: Callable[[], tuple[Record, ...]]) -> int:
+        """Runs `step` until it changes nothing, recording what each run made final; how many it made final in all."""
+        made = 0
+        while changed := step():
+            self._outcomes.records(changed)
+            made += len(changed)
+        return made
 
     def _visit(self, receiver: str, room: int, peers: dict[str, Peer | None], final: list[Record]) -> tuple[list[Attempt], bool]:
         """One receiver's claim, its token fetched first: the attempts it claimed, handed back only once its

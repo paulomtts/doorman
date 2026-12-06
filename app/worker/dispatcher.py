@@ -1,7 +1,6 @@
 import logging
 import threading
 import time
-from collections.abc import Callable
 from typing import Protocol
 
 from app.modules.relay.application.controller import RelayController
@@ -20,9 +19,9 @@ from app.modules.relay.contract import (
 
 log = logging.getLogger(__name__)
 
-GRACE = 8.0
-"""Seconds a stop waits for the attempts in flight; one still running then is left, and its lease runs out. Compose
-waits 10 seconds before it kills."""
+GRACE = 15.0
+"""Seconds a stop waits for the attempts in flight, the longest of which takes 13, and for a sweep under way; one still
+running then is left, and its lease runs out. Compose waits 20 seconds before it kills."""
 
 
 class Stop(Protocol):
@@ -33,25 +32,16 @@ class Stop(Protocol):
 
 
 class Dispatcher:
-    """Claims attempts for its free threads, hands each to a thread of its own, and sweeps the queue now and then. It
-    decides nothing: the relay controller says what is due and writes what came of each attempt. Whatever comes out
-    of the controller, an unexpected answer or an exception, is logged by its kind only and the loop goes on; no URL,
-    token or payload is ever logged."""
+    """Claims attempts for its free threads, hands each to a thread of its own, and sweeps the queue now and then on a
+    thread of its own, so a slow sweep never holds back the claims. It decides nothing: the relay controller says what
+    is due and writes what came of each attempt. Whatever comes out of the controller, an unexpected answer or an
+    exception, is logged by its kind only and the loop goes on; no URL, token or payload is ever logged."""
 
-    def __init__(
-        self,
-        relay: RelayController,
-        threads: int = 20,
-        pause: float = 1.0,
-        sweep_every: float = 30.0,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-        grace: float = GRACE,
-    ):
-        self._relay, self._threads, self._pause, self._sweep_every = relay, threads, pause, sweep_every
-        self._clock, self._grace = clock, grace
+    def __init__(self, relay: RelayController, threads: int = 20, pause: float = 1.0, sweep_every: float = 30.0, *, grace: float = GRACE):
+        self._relay, self._threads, self._pause, self._sweep_every, self._grace = relay, threads, pause, sweep_every, grace
         self._busy, self._changed = 0, threading.Condition()
         self._reachable = True
+        self._stopping = threading.Event()
 
     def round(self) -> int:
         """Claims for the threads that are free, hands each attempt to one, and says how many it claimed. With no
@@ -83,18 +73,21 @@ class Dispatcher:
             return self._changed.wait_for(lambda: self._busy == 0, timeout)
 
     def run(self, stop: Stop) -> None:
-        """Rounds until `stop` is set: a pause only after a round that claimed nothing, and a sweep every
-        `sweep_every` seconds. Once stopped it claims nothing more and waits for the attempts in flight, but not
-        longer than the grace; an attempt still running is left to finish or to lose its lease."""
-        due = self._clock()
+        """Rounds until `stop` is set, a pause only after a round that claimed nothing, while a thread of its own
+        sweeps at once and then `sweep_every` seconds after each sweep ends. Once stopped it claims nothing more,
+        starts no sweep, and waits for the attempts in flight and a sweep under way, but not longer than the grace in
+        all; an attempt still running is left to finish or to lose its lease, and a sweep to end with the process,
+        each of its steps having committed or not."""
+        sweeper = threading.Thread(target=self._sweeping, name="sweep", daemon=True)
+        sweeper.start()
         while not stop.is_set():
-            if self._clock() >= due:
-                self._sweep()
-                due = self._clock() + self._sweep_every
             if self.round() == 0:
                 stop.wait(self._pause)
+        self._stopping.set()
+        until = time.monotonic() + self._grace
         if not self.drain(self._grace):
             log.warning("Stopped with attempts still in flight; their leases will run out.")
+        sweeper.join(max(until - time.monotonic(), 0))
 
     def _start(self, attempt: Attempt) -> None:
         with self._changed:
@@ -124,6 +117,12 @@ class Dispatcher:
         with self._changed:
             self._busy -= 1
             self._changed.notify_all()
+
+    def _sweeping(self) -> None:
+        """Sweeps, then waits `sweep_every` seconds, until the loop stops."""
+        while not self._stopping.is_set():
+            self._sweep()
+            self._stopping.wait(self._sweep_every)
 
     def _sweep(self) -> None:
         try:

@@ -387,7 +387,7 @@ def test_without_a_token_a_job_that_lost_its_consent_is_still_cancelled_and_reco
     controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes, tokens=FakeCallbackTokens(none_for=("shop",))).claim(
         ClaimDeliveries(20)
     )
-    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+    outcomes.records.assert_called_once_with((queue.rows[an_id(1)],))
     assert queue.rows[an_id(1)].status == CANCELLED
 
 
@@ -398,7 +398,7 @@ def test_a_claim_whose_commit_fails_hands_out_and_records_nothing_of_it():
     )
     claimed = controller(queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
     assert claimed == Claimed((attempt(1),))
-    outcomes.record.assert_not_called()
+    outcomes.records.assert_not_called()
 
 
 def test_time_is_read_again_for_each_receiver_and_for_the_lease():
@@ -429,14 +429,14 @@ def test_a_job_that_lost_its_consent_is_cancelled_and_recorded_not_delivered(pee
     queue, outcomes = FakeQueue(queued=shop(1)), Mock(spec=Outcomes)
     controller(peers=peers, queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
     assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (CANCELLED, 0)
-    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+    outcomes.records.assert_called_once_with((queue.rows[an_id(1)],))
 
 
 def test_a_lost_sixth_attempt_fails_and_is_recorded():
     queue, outcomes = FakeQueue(queued=shop(1, status=DELIVERING, attempts=6, lease=NOW_S)), Mock(spec=Outcomes)
     controller(queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
     assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (FAILED, 6)
-    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+    outcomes.records.assert_called_once_with((queue.rows[an_id(1)],))
 
 
 def test_an_attempt_never_shows_its_url_token_or_payload():
@@ -458,7 +458,7 @@ def test_an_event_copy_that_lost_its_consent_is_cancelled_and_recorded(peers, su
     queue, outcomes = FakeQueue(queued=shop(1, kind=EVENT)), Mock(spec=Outcomes)
     controller(peers=peers, queue=queue, outcomes=outcomes, subscribed=subscribed).claim(ClaimDeliveries(20))
     assert (queue.rows[an_id(1)].status, queue.rows[an_id(1)].attempts) == (CANCELLED, 0)
-    outcomes.record.assert_called_once_with(queue.rows[an_id(1)])
+    outcomes.records.assert_called_once_with((queue.rows[an_id(1)],))
 
 
 def test_each_paced_attempt_takes_one_from_the_receiver_s_balance_only():
@@ -727,3 +727,10 @@ def test_a_receiver_passed_over_is_logged_with_its_error_s_kind_only(caplog):
     controller(queued=[*shop(1), *crm(2)], broken={"shop"}).claim(ClaimDeliveries(20))
     assert "The claim for shop raised RuntimeError" in caplog.text
     assert "cannot be read" not in caplog.text
+
+
+def test_what_one_receiver_s_claim_made_final_is_recorded_in_one_call():
+    queue, outcomes = FakeQueue(queued=[*shop(1, 2), *shop(3, status=DELIVERING, attempts=6, lease=NOW_S)]), Mock(spec=Outcomes)
+    controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).claim(ClaimDeliveries(20))
+    outcomes.records.assert_called_once_with(tuple(queue.rows[an_id(n)] for n in (3, 1, 2)))
+    outcomes.record.assert_not_called()

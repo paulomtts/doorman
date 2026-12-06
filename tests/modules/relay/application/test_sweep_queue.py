@@ -101,6 +101,11 @@ def test_sweep_queue(given, when, then):
     assert controller(**given).sweep(when) == then
 
 
+def recorded(outcomes):
+    """Every delivery the sweep recorded, in the order recorded."""
+    return [record for call in outcomes.records.call_args_list for record in call.args[0]]
+
+
 def test_each_expired_and_cancelled_delivery_is_recorded_once():
     queue, outcomes = (
         FakeQueue(queued=[queued(1, expires_at=PAST), queued(2), queued(3, sender="shop", name="print-label")]),
@@ -108,7 +113,8 @@ def test_each_expired_and_cancelled_delivery_is_recorded_once():
     )
     controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue())
     assert [row.status for row in queue.rows.values()] == [EXPIRED, CANCELLED, PENDING]
-    assert outcomes.record.call_args_list == [((queue.rows[an_id(1)],),), ((queue.rows[an_id(2)],),)]
+    assert recorded(outcomes) == [queue.rows[an_id(1)], queue.rows[an_id(2)]]
+    outcomes.record.assert_not_called()
 
 
 def test_a_busy_sweep_changes_nothing():
@@ -116,14 +122,14 @@ def test_a_busy_sweep_changes_nothing():
     before = dict(queue.rows)
     controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue())
     assert (queue.rows, queue.forgotten) == (before, [])
-    outcomes.record.assert_not_called()
+    outcomes.records.assert_not_called()
 
 
 def test_a_second_sweep_changes_nothing_more():
     queue, outcomes = FakeQueue(queued=[queued(1, expires_at=PAST), queued(2)]), Mock(spec=Outcomes)
     relay = controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes)
     assert [relay.sweep(SweepQueue()), relay.sweep(SweepQueue())] == [Swept(1, 1), Swept(0, 0)]
-    assert outcomes.record.call_count == 2
+    assert len(recorded(outcomes)) == 2
 
 
 def test_a_sweep_forgets_what_is_old():
@@ -133,17 +139,17 @@ def test_a_sweep_forgets_what_is_old():
 
 
 @pytest.mark.parametrize(
-    "failing, recorded",
+    "failing, made_final",
     [
         pytest.param("cancel_route", [1], id="expired ones, when cancelling fails"),
         pytest.param("refund_publications", [1, 2], id="expired and cancelled ones, when refunding publications fails"),
         pytest.param("forget", [1, 2], id="expired and cancelled ones, when forgetting fails"),
     ],
 )
-def test_what_a_failed_sweep_already_made_final_is_recorded(failing, recorded):
+def test_what_a_failed_sweep_already_made_final_is_recorded(failing, made_final):
     queue, outcomes = FakeQueue(queued=[queued(1, expires_at=PAST), queued(2)], failing={failing}), Mock(spec=Outcomes)
     assert controller(peers=BILLING_DISABLED, queue=queue, outcomes=outcomes).sweep(SweepQueue()) == Unreachable()
-    assert outcomes.record.call_args_list == [((queue.rows[an_id(n)],),) for n in recorded]
+    assert recorded(outcomes) == [queue.rows[an_id(n)] for n in made_final]
 
 
 LABELS = ("billing", "labels")
@@ -264,13 +270,27 @@ def test_every_final_status_is_recorded_once_for_both_apps_and_never_the_payload
     relay.deliver(DeliverAttempt(Attempt(an_id(2), "shop", 6, JOBS_URL, "token", secret, NOW_S + 60)))
     relay.sweep(SweepQueue())
     calls = outcomes.record.call_args_list
-    assert [(call.args[0].id, call.args[0].status) for call in calls] == [
+    assert all(len(call.args) == 1 and not call.kwargs and isinstance(call.args[0], Record) for call in calls)
+    every = [call.args[0] for call in calls] + recorded(outcomes)
+    assert [(one.id, one.status) for one in every] == [
         (an_id(1), DELIVERED),
         (an_id(2), FAILED),
         (an_id(3), EXPIRED),
         (an_id(4), CANCELLED),
     ]
-    assert all(len(call.args) == 1 and not call.kwargs and isinstance(call.args[0], Record) for call in calls)
-    assert [(call.args[0].sender, call.args[0].receiver) for call in calls] == [("billing", "shop")] * 3 + [("crm", "shop")]
+    assert all(isinstance(one, Record) for one in every)
+    assert [(one.sender, one.receiver) for one in every] == [("billing", "shop")] * 3 + [("crm", "shop")]
     assert "payload" not in {field.name for field in fields(Record)}
-    assert "never-logged" not in repr(calls)
+    assert "never-logged" not in repr(calls) + repr(outcomes.records.call_args_list)
+
+
+def test_the_sweep_expires_and_cancels_in_steps_each_recorded_in_one_call():
+    """Two rows a step: five expired in three steps, three cancelled in two, each step's records in one call."""
+    stale = [queued(n, expires_at=PAST) for n in range(1, 6)]
+    lost = [queued(n, sender="crm", receiver="shop") for n in range(6, 9)]
+    queue, outcomes = FakeQueue(queued=[*stale, *lost], step=2), Mock(spec=Outcomes)
+    assert controller(peers=(PEERS[0], PEERS[1]), queue=queue, outcomes=outcomes).sweep(SweepQueue()) == Swept(5, 3)
+    assert [len(call.args[0]) for call in outcomes.records.call_args_list] == [2, 2, 1, 2, 1]
+    assert queue.steps.count("expire") == 4
+    assert queue.steps.count("cancel_route") == 3
+    outcomes.record.assert_not_called()

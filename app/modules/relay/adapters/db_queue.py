@@ -44,6 +44,8 @@ SWEEP = "relay:sweep"
 """The sweep's lock. An app's own lock is its bare name, which never holds a colon."""
 GIVEN_BACK = (FAILED, EXPIRED, CANCELLED)
 """The final statuses in which a job gives back what it spent."""
+SWEEP_STEP = 1000
+"""Rows one step of the sweep makes final, in a transaction of its own."""
 FINISH_PAUSES = (0.5, 1.5)
 """Seconds waited before each new try of an attempt's result, when the database did not answer the one before."""
 D = DeliveryRow
@@ -206,7 +208,7 @@ class DbQueue:
 
     def expire(self, now: int) -> tuple[Record, ...]:
         with transaction(self._engine) as session:
-            return self._made_final(session, (col(D.status) == PENDING, col(D.expires_at) <= now), EXPIRED, now)
+            return self._made_final(session, (col(D.status) == PENDING, col(D.expires_at) <= now), EXPIRED, now, SWEEP_STEP)
 
     def routes(self) -> tuple[tuple[str, str, str, str], ...]:
         route = (col(D.kind), col(D.sender), col(D.receiver), col(D.name))
@@ -217,16 +219,27 @@ class DbQueue:
     def cancel_route(self, kind: str, sender: str, receiver: str, name: str, now: int) -> tuple[Record, ...]:
         route = (col(D.kind) == kind, col(D.sender) == sender, col(D.receiver) == receiver, col(D.name) == name)
         with transaction(self._engine) as session:
-            return self._made_final(session, (*route, col(D.status) == PENDING), CANCELLED, now)
+            return self._made_final(session, (*route, col(D.status) == PENDING), CANCELLED, now, SWEEP_STEP)
 
     def refund_publications(self, now: int) -> int:
-        """Looks at each paid publication not given back that still has a copy, none of whose copies is still to be
-        tried or was delivered. Copies only ever move on to a final status, so one found so stays so. A publication
-        with no copy left is never given back: its copies, a delivered one among them, may have been removed by
-        `forget` while it was kept, so what is left of it is no evidence."""
-        settled = ~exists().where(col(D.publication_id) == col(P.id), col(D.status).in_((PENDING, DELIVERING, DELIVERED)))
+        """First marks settled, in a transaction of its own, each paid publication not given back that has a delivered
+        copy: it can never be given back, so the scan, which the sweep makes every 30 seconds, passes it over from then
+        on. Then looks at each paid publication neither given back nor settled that still has a copy, none of whose
+        copies is still to be tried or was delivered. Copies only ever move on to a final status, so one found so stays
+        so. A publication with no copy left is never given back: its copies, a delivered one among them, may have been
+        removed by `forget` while it was kept, so what is left of it is no evidence."""
+        weighed = (col(P.refunded).is_(False), col(P.settled).is_(False), col(P.spent).is_not(None))
+        delivered = exists().where(col(D.publication_id) == col(P.id), col(D.status) == DELIVERED)
+        with transaction(self._engine) as session:
+            session.exec(
+                update(P)
+                .where(_in_order(P, *weighed, delivered), *weighed, delivered)
+                .values(settled=True)
+                .execution_options(synchronize_session=False)
+            )
+        unsettled = ~exists().where(col(D.publication_id) == col(P.id), col(D.status).in_((PENDING, DELIVERING, DELIVERED)))
         held = exists().where(col(D.publication_id) == col(P.id))
-        due = (col(P.refunded).is_(False), col(P.spent).is_not(None), col(P.copies) > 0, held, settled)
+        due = (*weighed, col(P.copies) > 0, held, unsettled)
         with transaction(self._engine) as session:
             found = session.exec(select(P.id, P.publisher, P.spent).where(*due).order_by(col(P.id)).with_for_update()).all()
             owed = [(id, publisher, spent) for id, publisher, spent in found if spent]
@@ -389,16 +402,24 @@ class DbQueue:
             if waiting >= MOST_WAITING or from_sender >= MOST_FROM_ONE
         }
 
-    def _made_final(self, session: Session, conditions: tuple, status: str, now: int) -> tuple[Record, ...]:
-        """Makes the rows that meet `conditions` final with `status`, giving back what each job among them spent."""
-        changed = self._change(session, conditions, _final(status, now))
+    def _made_final(self, session: Session, conditions: tuple, status: str, now: int, most: int | None = None) -> tuple[Record, ...]:
+        """Makes the rows that meet `conditions` final with `status`, the `most` of lowest ID when given, giving back
+        what each job among them spent."""
+        changed = self._change(session, conditions, _final(status, now), most=most)
         self._refund(session, changed, now)
         return tuple(self._record(row) for row in changed)
 
-    def _change(self, session: Session, conditions: tuple, values: dict, waiting: bool = True) -> list[DeliveryRow]:
+    def _change(
+        self, session: Session, conditions: tuple, values: dict, waiting: bool = True, most: int | None = None
+    ) -> list[DeliveryRow]:
         """Locks the rows that meet `conditions` in ID order, then changes those that still meet them; without
-        `waiting`, passing over the rows another transaction holds."""
-        locked = _in_order(D, *conditions) if waiting else _free(D, *conditions)
+        `waiting`, passing over the rows another transaction holds. With `most`, only that many of lowest ID: they are
+        locked by a statement of their own, since Postgres may run a limited subquery again for each row it updates,
+        each time past the rows already changed, and so change them all."""
+        if most is not None:
+            locked = col(D.id).in_(session.exec(select(D.id).where(*conditions).order_by(col(D.id)).limit(most).with_for_update()).all())
+        else:
+            locked = _in_order(D, *conditions) if waiting else _free(D, *conditions)
         return self._returned(session, update(D).where(locked, *conditions).values(**values))
 
     def _returned(self, session: Session, statement) -> list[DeliveryRow]:

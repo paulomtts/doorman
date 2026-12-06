@@ -79,9 +79,11 @@ class DbBalances:
             return tuple(self._balance(row, now) for row in rows)
 
     def delete(self, app: str, names: tuple[str, ...]) -> None:
+        """Deletes only the rows it locked: one another request made meanwhile is kept."""
         with transaction(self._engine) as session:
-            self._rows(session, app, names)
-            session.exec(delete(BalanceRow).where(col(BalanceRow.app) == app, col(BalanceRow.name).in_(names)))
+            locked = self._rows(session, app, names)
+            if locked:
+                session.exec(delete(BalanceRow).where(col(BalanceRow.app) == app, col(BalanceRow.name).in_(list(locked))))
 
     def _rows(self, session: Session, app: str, names: tuple[str, ...], lock: bool = True) -> dict[str, BalanceRow]:
         """The app's rows named, locked in name order unless only read. Every writer takes its locks in one order: a

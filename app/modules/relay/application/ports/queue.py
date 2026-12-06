@@ -184,8 +184,9 @@ class Queue(Protocol):
         ...
 
     def expire(self, now: int) -> tuple[Record, ...]:
-        """Makes every `pending` row whose `expires_at` has come `expired`; returns those it changed. A `delivering`
-        row is never expired. In a transaction of its own, committed before it returns."""
+        """Makes `pending` rows whose `expires_at` has come `expired`, a bounded step of them (about a thousand),
+        lowest ID first; returns those it changed, none once there are none left. A `delivering` row is never expired.
+        In a transaction of its own, committed before it returns: call it again until it returns none."""
         ...
 
     def routes(self) -> tuple[tuple[str, str, str, str], ...]:
@@ -193,16 +194,18 @@ class Queue(Protocol):
         ...
 
     def cancel_route(self, kind: str, sender: str, receiver: str, name: str, now: int) -> tuple[Record, ...]:
-        """Makes every `pending` row of this route `cancelled`; returns those it changed. In a transaction of its own,
-        committed before it returns."""
+        """Makes `pending` rows of this route `cancelled`, a bounded step of them as `expire` does; returns those it
+        changed, none once there are none left. In a transaction of its own, committed before it returns: call it again
+        until it returns none."""
         ...
 
     def refund_publications(self, now: int) -> int:
         """Gives back to its publisher's balances what each publication spent, once, when every one of its copies is
         `failed`, `expired` or `cancelled`, and returns how many it gave back. A copy is never given back on its own,
-        and a publication none of whose copies is left is never given back. In a transaction of its own; run before
-        `forget`, which removes no copy of a publication until all of them are final, so none is removed before its
-        publication was weighed."""
+        and a publication none of whose copies is left is never given back. A paid publication one of whose copies was
+        delivered is never given back either: it is marked so once, and not weighed again. Each of these steps is a
+        transaction of its own; run before `forget`, which removes no copy of a publication until all of them are
+        final, so none is removed before its publication was weighed."""
         ...
 
     def forget(self, now: int) -> None:

@@ -13,6 +13,7 @@ from doorman_client.paths import MOST_CHANGES, listed, segment, several
 from doorman_client.transport import AppCalls, json_of
 
 TEXT_FIELDS = ("id", "kind", "sender", "name")
+KINDS = ("job", "event")
 REFUSED = "This is not a delivery from doorman."
 
 
@@ -183,6 +184,8 @@ def read(body: bytes | str) -> Delivery | None:
     texts = {name: parsed.get(name) for name in TEXT_FIELDS}
     attempt = parsed.get("attempt")
     if not all(isinstance(text, str) for text in texts.values()) or not isinstance(attempt, int) or isinstance(attempt, bool):
+        return None
+    if texts["kind"] not in KINDS:
         return None
     return Delivery(**texts, payload=parsed["payload"], attempt=attempt)
 

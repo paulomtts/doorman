@@ -660,6 +660,17 @@ def test_routes_and_cancel_route():
     assert queue.routes() == ((JOB, "crm", "shop", "refund"),)
 
 
+def test_expire_and_cancel_route_change_a_bounded_step_of_rows_at_a_time_lowest_id_first(monkeypatch):
+    monkeypatch.setattr(db_queue, "SWEEP_STEP", 2)
+    queue = a_queue()
+    put(queue, *many(5, expires_at=NOW_S), *many(3, start=10, sender="crm"))
+    assert [len(queue.expire(NOW_S)) for _ in range(4)] == [2, 2, 1, 0]
+    first = queue.cancel_route(JOB, "crm", "shop", "refund", NOW_S)
+    assert [one.id for one in first] == [an_id(10), an_id(11)]
+    assert [len(queue.cancel_route(JOB, "crm", "shop", "refund", NOW_S)) for _ in range(2)] == [1, 0]
+    assert {row(queue, n).status for n in range(1, 6)} == {EXPIRED}
+
+
 def test_forget_removes_payloads_after_3_days_records_after_30_and_keys_after_one():
     queue = a_queue()
     put(
@@ -701,7 +712,8 @@ def test_the_sweep_holds_a_lock_no_app_can_be_named(monkeypatch, taken):
     assert asked == ["relay:sweep"]
 
 
-def test_a_database_that_cannot_be_reached_is_unavailable(tmp_path):
+def test_a_database_that_cannot_be_reached_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_queue, "sleep", lambda seconds: None)
     queue = DbQueue(open_engine(f"sqlite:///{tmp_path}/missing/queue.db"))
     with pytest.raises(Unavailable):
         queue.due(NOW_S, 100)
@@ -1255,7 +1267,7 @@ def test_a_copy_finished_before_its_publication_was_accepted_leaves_nothing_to_r
     assert (queue.refund_publications(NOW_S + 30 * DAY), amounts(queue)) == (0, {("shop", "labels"): 1})
 
 
-def test_a_publication_that_spent_nothing_is_not_even_looked_at(monkeypatch):
+def test_a_publication_that_spent_nothing_is_not_even_looked_at():
     queue = a_queue()
     paid_publication(queue, spent={})
     queue.cancel("shop", (an_id(1), an_id(2)), NOW_S + 1)
@@ -1265,3 +1277,47 @@ def test_a_publication_that_spent_nothing_is_not_even_looked_at(monkeypatch):
     event.listen(queue._engine, "before_cursor_execute", lambda conn, cursor, statement, *rest: statements.append(statement))
     queue.refund_publications(NOW_S + 2)
     assert any("publications.spent IS NOT NULL" in statement for statement in statements)
+
+
+@pytest.mark.parametrize("other", [DELIVERED, PENDING, FAILED], ids=["and another delivered", "and another pending", "and another failed"])
+def test_a_paid_publication_with_a_delivered_copy_is_settled_and_never_weighed_again(other):
+    """It can never be given back, so it leaves the scan the sweep makes every 30 seconds."""
+    queue = a_queue()
+    paid_publication(queue)
+    deliver(queue, 1, DELIVERED)
+    if other != PENDING:
+        deliver(queue, 2, other)
+    assert queue.refund_publications(NOW_S + 4000) == 0
+    assert (publication(queue, "p1").settled, publication(queue, "p1").refunded, amounts(queue)) == (True, False, {("shop", "labels"): 1})
+    statements = []
+    event.listen(queue._engine, "before_cursor_execute", lambda conn, cursor, statement, *rest: statements.append(statement))
+    queue.refund_publications(NOW_S + 4001)
+    assert all(
+        "publications.settled IS 0" in statement or "publications.settled = 0" in statement or "NOT publications.settled" in statement
+        for statement in statements
+        if "FROM publications" in statement
+    )
+
+
+def test_a_paid_publication_with_no_copy_delivered_yet_is_not_settled():
+    queue = a_queue()
+    paid_publication(queue)
+    deliver(queue, 1, FAILED)
+    assert (queue.refund_publications(NOW_S + 4000), publication(queue, "p1").settled) == (0, False)
+
+
+@pytest.mark.parametrize(
+    "table, name, where",
+    [
+        pytest.param(PublicationRow, "ix_publications_open", "NOT refunded AND NOT settled AND spent IS NOT NULL", id="the refund scan"),
+        pytest.param(PublicationRow, "ix_publications_accepted_at", None, id="forgetting publications"),
+        pytest.param(PublicationRow, "ix_publications_keyed_accepted_at", "key IS NOT NULL", id="forgetting publications' keys"),
+        pytest.param(DeliveryRow, "ix_deliveries_keyed_accepted_at", "key IS NOT NULL", id="forgetting jobs' keys"),
+        pytest.param(DeliveryRow, "ix_deliveries_payload_finished_at", "payload IS NOT NULL", id="forgetting payloads"),
+    ],
+)
+def test_the_sweep_s_scans_have_indexes_of_their_own(table, name, where):
+    found = {index.name: index for index in table.__table__.indexes}[name]
+    for dialect in ("postgresql", "sqlite"):
+        held = found.dialect_options[dialect]["where"]
+        assert (None if held is None else str(held)) == where

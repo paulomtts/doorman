@@ -116,7 +116,8 @@ class FakeQueue:
     of each call that took. `delivered_at` holds when each
     delivery was delivered. `forgotten` lists each time `forget` ran. `failing` names calls
     that raise `Unavailable`: a method's name, `claim:<receiver>` for the start of one receiver's claim, or
-    `commit:<receiver>` for its commit (the fake's changes are not undone)."""
+    `commit:<receiver>` for its commit (the fake's changes are not undone). `step`, when given, is the most rows one
+    `expire` or `cancel_route` changes."""
 
     def __init__(
         self,
@@ -133,6 +134,7 @@ class FakeQueue:
         keys=None,
         publications=None,
         paid=None,
+        step=None,
     ):
         self.rows = {record.id: record for record in records}
         self.jobs, self.keys, self.due_at, self.leases = {}, dict(keys or {}), {}, {}
@@ -141,7 +143,7 @@ class FakeQueue:
         self.credits = {held: list(row) for held, row in (credits or {}).items()}
         self.spent, self.paid, self.refunded, self.steps = {}, dict(paid or {}), set(), []
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
-        self.forgotten, self.failing = [], set(failing)
+        self.forgotten, self.failing, self.step = [], set(failing), step
         self.delivered_at, self.paced, self.read = {}, [], []
         for entry in queued:
             self.add(entry)
@@ -257,7 +259,8 @@ class FakeQueue:
     def expire(self, now):
         self._answer("expire")
         self.steps.append("expire")
-        return self._change((row for row in self.rows.values() if row.status == PENDING and self._expired(row, now)), EXPIRED, now)
+        found = [row for row in self.rows.values() if row.status == PENDING and self._expired(row, now)]
+        return self._change(found[: self.step], EXPIRED, now)
 
     def routes(self):
         self._answer()
@@ -267,11 +270,8 @@ class FakeQueue:
         self._answer("cancel_route")
         self.steps.append("cancel_route")
         route = (kind, sender, receiver, name)
-        return self._change(
-            (row for row in self.rows.values() if row.status == PENDING and (row.kind, row.sender, row.receiver, row.name) == route),
-            CANCELLED,
-            now,
-        )
+        found = [row for row in self.rows.values() if row.status == PENDING and (row.kind, row.sender, row.receiver, row.name) == route]
+        return self._change(found[: self.step], CANCELLED, now)
 
     def refund_publications(self, now):
         self._answer("refund_publications")

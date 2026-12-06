@@ -1,5 +1,10 @@
-from sqlalchemy import Index, Text, UniqueConstraint
+from sqlalchemy import Index, Text, UniqueConstraint, text
 from sqlmodel import JSON, BigInteger, Column, Field, SQLModel
+
+
+def _partial(name: str, column: str, where: str) -> Index:
+    """An index of the rows that meet `where` only, on Postgres and on SQLite alike."""
+    return Index(name, column, postgresql_where=text(where), sqlite_where=text(where))
 
 
 class DeliveryRow(SQLModel, table=True):
@@ -14,6 +19,8 @@ class DeliveryRow(SQLModel, table=True):
         Index("ix_deliveries_sender_id", "sender", "id"),
         Index("ix_deliveries_publication_id", "publication_id"),
         Index("ix_deliveries_finished_at", "finished_at"),
+        _partial("ix_deliveries_payload_finished_at", "finished_at", "payload IS NOT NULL"),
+        _partial("ix_deliveries_keyed_accepted_at", "accepted_at", "key IS NOT NULL"),
         UniqueConstraint("sender", "key", "receiver", name="uq_deliveries_sender_key_receiver"),
     )
     id: str = Field(primary_key=True)
@@ -44,7 +51,12 @@ class PublicationRow(SQLModel, table=True):
     accepted; the row is deleted 30 days after it was accepted, once none of its copies is left."""
 
     __tablename__ = "publications"
-    __table_args__ = (UniqueConstraint("publisher", "key", name="uq_publications_publisher_key"),)
+    __table_args__ = (
+        UniqueConstraint("publisher", "key", name="uq_publications_publisher_key"),
+        Index("ix_publications_accepted_at", "accepted_at"),
+        _partial("ix_publications_keyed_accepted_at", "accepted_at", "key IS NOT NULL"),
+        _partial("ix_publications_open", "id", "NOT refunded AND NOT settled AND spent IS NOT NULL"),
+    )
     id: str = Field(primary_key=True)
     publisher: str
     event: str
@@ -56,6 +68,8 @@ class PublicationRow(SQLModel, table=True):
     spent: dict | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
     """What was taken from each of the sender's balances; SQL NULL, not JSON `null`, when nothing was."""
     refunded: bool = False
+    settled: bool = False
+    """A copy was delivered, so what it spent is never given back and the refund scan passes it over. Internal."""
     accepted_at: int = Field(sa_type=BigInteger)
 
 

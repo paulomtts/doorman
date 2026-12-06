@@ -21,7 +21,7 @@ from app.modules.relay.contract import (
     Swept,
     Unreachable,
 )
-from app.worker.dispatcher import Dispatcher
+from app.worker.dispatcher import GRACE, Dispatcher
 
 
 def attempt(number: int) -> Attempt:
@@ -135,7 +135,7 @@ def test_an_idle_round_is_followed_by_a_pause_and_a_busy_one_is_not():
 
     fake = relay()
     fake.claim.side_effect = claim
-    dispatcher = Dispatcher(fake, pause=1.5, clock=stop.clock)
+    dispatcher = Dispatcher(fake, pause=1.5)
 
     dispatcher.run(stop)
 
@@ -143,33 +143,76 @@ def test_an_idle_round_is_followed_by_a_pause_and_a_busy_one_is_not():
     assert stop.pauses == [1.5]
 
 
-def test_the_sweep_runs_every_30_seconds():
-    stop = Ticking(rounds=10)
-    fake = relay()
-    dispatcher = Dispatcher(fake, pause=10.0, clock=stop.clock)
+def running(dispatcher: Dispatcher, seconds: float) -> None:
+    """Runs the loop on a thread of its own for about `seconds`, then stops it and waits for it to end."""
+    stop = threading.Event()
+    loop = threading.Thread(target=dispatcher.run, args=(stop,))
+    loop.start()
+    time.sleep(seconds)
+    stop.set()
+    loop.join(10)
+    assert not loop.is_alive()
 
-    dispatcher.run(stop)
 
-    assert stop.now == 100.0
-    assert fake.sweep.call_count == 4
+def test_the_sweep_runs_at_once_and_then_every_sweep_every_seconds():
+    """Every 30 seconds by default; here every 50 milliseconds."""
+    swept = []
+    fake = relay(sweep=lambda command: swept.append(time.monotonic()) or Swept(0, 0))
+    running(Dispatcher(fake, pause=0.01, sweep_every=0.05), 0.33)
+    gaps = [later - earlier for earlier, later in zip(swept, swept[1:], strict=False)]
+    assert len(swept) >= 3
+    assert all(gap >= 0.045 for gap in gaps)
     assert {call.args for call in fake.sweep.call_args_list} == {(SweepQueue(),)}
 
 
-def test_a_sweep_another_dispatcher_is_running_waits_for_the_next_turn():
-    stop = Ticking(rounds=4)
-    fake = relay(sweep=lambda command: Busy())
-    dispatcher = Dispatcher(fake, pause=10.0, clock=stop.clock)
+def test_a_sweep_another_dispatcher_is_running_or_that_raises_is_tried_at_the_next_turn():
+    answers = iter([Busy(), RuntimeError("the sweep broke"), Unreachable(), Swept(0, 0)])
 
+    def sweep(command):
+        answer = next(answers, Swept(0, 0))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    fake = relay(sweep=sweep)
+    running(Dispatcher(fake, pause=0.01, sweep_every=0.02), 0.3)
+    assert fake.sweep.call_count >= 4
+
+
+def test_claims_go_on_while_a_sweep_hangs():
+    """The sweep has a thread of its own: a slow sweep (a log server that does not answer, thousands of rows to
+    expire) never holds back the claims."""
+    sweeping, release, claimed_during_sweep = threading.Event(), threading.Event(), []
+
+    def sweep(command):
+        sweeping.set()
+        release.wait(2)
+        sweeping.clear()
+        return Swept(0, 0)
+
+    def claim(command):
+        sweeping.wait(1)
+        claimed_during_sweep.append(sweeping.is_set())
+        return Claimed(())
+
+    fake = relay(sweep=sweep)
+    fake.claim.side_effect = claim
+    stop = Ticking(rounds=3)
+    dispatcher = Dispatcher(fake, pause=1.0, grace=0.2)
     dispatcher.run(stop)
+    release.set()
+    assert claimed_during_sweep == [True, True, True]
 
-    assert fake.sweep.call_count == 2
+
+def test_a_stop_waits_at_most_15_seconds_for_the_attempts_in_flight():
+    assert GRACE == 15.0
 
 
 def test_an_unreachable_database_does_not_stop_the_loop():
     stop = Ticking(rounds=5)
     fake = relay(sweep=lambda command: Unreachable())
     fake.claim.side_effect = lambda command: Unreachable()
-    dispatcher = Dispatcher(fake, pause=1.0, clock=stop.clock)
+    dispatcher = Dispatcher(fake, pause=1.0)
 
     dispatcher.run(stop)
 
@@ -192,14 +235,13 @@ def test_an_unexpected_error_or_answer_does_not_stop_the_loop():
 
     fake = relay(sweep=sweep)
     fake.claim.side_effect = claim
-    dispatcher = Dispatcher(fake, pause=40.0, clock=stop.clock)
+    dispatcher = Dispatcher(fake, pause=40.0)
 
     dispatcher.run(stop)
 
     assert dispatcher.drain(5)
     assert fake.claim.call_count == 4
     assert stop.pauses == [40.0, 40.0, 40.0]
-    assert fake.sweep.call_count == 3
     assert [call.args[0].attempt.id for call in fake.deliver.call_args_list] == ["d1"]
 
 

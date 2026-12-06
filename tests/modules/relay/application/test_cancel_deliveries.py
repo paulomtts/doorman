@@ -55,7 +55,7 @@ def test_a_cancelled_delivery_is_recorded_once():
     relay = controller(records=ROWS, outcomes=outcomes)
     relay.cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 8))))
     relay.cancel(CancelDeliveries("billing", (an_id(1),)))
-    outcomes.cancelled.assert_called_once_with((a_record(1, status=CANCELLED),))
+    outcomes.records.assert_called_once_with((a_record(1, status=CANCELLED),))
     outcomes.record.assert_not_called()
 
 
@@ -64,7 +64,7 @@ def test_every_delivery_a_cancel_stops_is_recorded_in_one_call():
     outcomes = Mock(spec=Outcomes)
     relay = controller(records=records(100), outcomes=outcomes)
     relay.cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 101))))
-    outcomes.cancelled.assert_called_once_with(tuple(a_record(i, status=CANCELLED) for i in range(1, 101)))
+    outcomes.records.assert_called_once_with(tuple(a_record(i, status=CANCELLED) for i in range(1, 101)))
     outcomes.record.assert_not_called()
 
 

@@ -10,7 +10,10 @@ from app.platform.loki import Loki, LokiRefused
 
 logger = logging.getLogger(__name__)
 REQUEST_WAIT = 2.0
-"""Seconds a push made inside an app's request (a publish's skips, a cancel's lines) may wait at each step."""
+"""Seconds a push may wait at each step: it is made inside an app's request (a publish's skips, a cancel's lines), a
+claim round or the sweep, which must not stall on the log server."""
+MOST_A_PUSH = 1000
+"""Lines one push holds."""
 
 
 class LokiOutcomes:
@@ -22,14 +25,19 @@ class LokiOutcomes:
         self._loki = loki
 
     def record(self, delivery: Record) -> None:
-        self._push(_streams([delivery]), "The line for a delivery's final status was lost: Loki did not take it.")
+        self._push(_streams(_lines([delivery])), "The line for a delivery's final status was lost: Loki did not take it.")
 
-    def cancelled(self, deliveries: tuple[Record, ...]) -> None:
-        """One push for the whole cancel, waiting at most `REQUEST_WAIT`: it is made in the cancelling app's request."""
-        self._push(_streams(deliveries), "The lines for cancelled deliveries were lost: Loki did not take them.", REQUEST_WAIT)
+    def records(self, deliveries: tuple[Record, ...]) -> None:
+        """Pushes of `MOST_A_PUSH` lines at most, each waiting at most `REQUEST_WAIT`; one Loki does not take is lost
+        and the next is still made."""
+        lines = _lines(deliveries)
+        for start in range(0, len(lines), MOST_A_PUSH):
+            self._push(
+                _streams(lines[start : start + MOST_A_PUSH]), "Lines for deliveries' final statuses were lost: Loki did not take them."
+            )
 
     def skipped(self, publication: PublicationId, publisher: str, subscribers: tuple[str, ...], event: str) -> None:
-        """One push for the whole publish, waiting at most `REQUEST_WAIT`: it is made in the publisher's request."""
+        """One push for the whole publish: it is made in the publisher's request."""
         streams: dict[str, list[list[str]]] = {}
         at = str(time.time_ns())
         for subscriber in subscribers:
@@ -46,23 +54,22 @@ class LokiOutcomes:
             for app in dict.fromkeys((publisher, subscriber)):
                 streams.setdefault(app, []).append([at, line])
         lost = "The lines for subscribers left out of a publish were lost: Loki did not take them."
-        self._push([{"stream": {"app": app}, "values": values} for app, values in streams.items()], lost, REQUEST_WAIT)
+        self._push([{"stream": {"app": app}, "values": values} for app, values in streams.items()], lost)
 
-    def _push(self, streams: list[dict], lost: str, timeout: float | None = None) -> None:
-        """`lost` is logged, and nothing raised, when Loki does not take the streams."""
+    def _push(self, streams: list[dict], lost: str) -> None:
+        """Waits at most `REQUEST_WAIT` at each step. `lost` is logged, and nothing raised, when Loki does not take the
+        streams, or the push fails in any other way."""
         try:
-            if timeout is None:
-                self._loki.push(streams)
-            else:
-                self._loki.push(streams, timeout=timeout)
+            self._loki.push(streams, timeout=REQUEST_WAIT)
         except Unavailable, LokiRefused:
             logger.warning(lost)
+        except Exception as error:
+            logger.warning("%s (%s)", lost, type(error).__name__)
 
 
-def _streams(deliveries: Iterable[Record]) -> list[dict]:
-    """Each delivery's line in its sender's stream and in its receiver's, once when they are the same app."""
-    streams: dict[str, list[list[str]]] = {}
-    at = str(time.time_ns())
+def _lines(deliveries: Iterable[Record]) -> list[tuple[str, str]]:
+    """Each delivery's line, as `(app, line)`, for its sender and for its receiver, once when they are the same app."""
+    lines = []
     for delivery in deliveries:
         line = json.dumps(
             {
@@ -76,6 +83,14 @@ def _streams(deliveries: Iterable[Record]) -> list[dict]:
                 "http_status": delivery.http_status,
             }
         )
-        for app in dict.fromkeys((delivery.sender, delivery.receiver)):
-            streams.setdefault(app, []).append([at, line])
+        lines += [(app, line) for app in dict.fromkeys((delivery.sender, delivery.receiver))]
+    return lines
+
+
+def _streams(lines: Iterable[tuple[str, str]]) -> list[dict]:
+    """The lines in one stream for each app, in the order first met, all stamped now."""
+    streams: dict[str, list[list[str]]] = {}
+    at = str(time.time_ns())
+    for app, line in lines:
+        streams.setdefault(app, []).append([at, line])
     return [{"stream": {"app": app}, "values": values} for app, values in streams.items()]

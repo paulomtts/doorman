@@ -10,7 +10,9 @@ from app.modules.apps.contract import (
     AppId,
     Authenticate,
     AuthenticateOperator,
+    GiveBack,
     Limited,
+    Passed,
     Refused,
     Throttle,
     Unreachable,
@@ -71,15 +73,22 @@ def per_change(request: Request, apps: AppsController, app: str, changes: int) -
 
 def per_entry(request: Request, apps: AppsController, app: str, kind: str, entries: int, per_app: int, per_address: int) -> None:
     """The door counted one, so the rest of a call's entries are counted here, against the app's and the address's
-    limits of that kind, before anything is done. Over a limit, the whole call is refused and what it would have
-    added is given back."""
+    limits of that kind, before anything is done. Over a limit, the whole call is refused and nothing it would have
+    added is kept: a limit that refuses counts nothing, and what the app's limit counted before the address's refused
+    is given back, one at a time (at most `MOST_CHANGES` - 1, and only when the address's limit refuses)."""
     extra = entries - 1
     if extra <= 0:
         return
+    counted: list[tuple[str, int]] = []
     for key, allowed in ((f"{kind}app:{app}", per_app), (f"{kind}ip:{address_of(request)}", per_address)):
         match apps.throttle(Throttle(key, allowed, 60, extra, counts_refused=False)):
             case Limited(retry_after):
+                for held, window in counted:
+                    for _ in range(extra):
+                        apps.give_back(GiveBack(held, window))
                 raise HTTPException(429, "Too many requests.", {"Retry-After": str(retry_after)})
+            case Passed(window):
+                counted.append((key, window))
 
 
 def address_of(request: Request) -> str:
