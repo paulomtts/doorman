@@ -27,7 +27,7 @@ await doorman.credits.charge("ai:user-42", 40)         # a cost known only after
 - Every call but `list` takes one name or a list of up to 100. `take`, `give` and `charge` also take a mapping,
   `{name: amount}`. With several, doorman does all of them or none.
 - A name is 1 to 200 characters, with no control characters. doorman gives it no meaning, and no other app sees it.
-- A capacity is 1 to 1,000,000,000,000; amounts are whole numbers, 1 or more.
+- A capacity is 1 to 1,000,000,000,000; amounts are whole numbers from 1 to 1,000,000,000,000.
 - A name doorman does not hold raises `DoormanError` with status 404 for `take`, `give`, `charge` and `read`, so a
   misspelled name never passes for an empty balance. Taking more than the capacity is a 422.
 

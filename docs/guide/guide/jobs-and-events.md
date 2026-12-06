@@ -35,7 +35,7 @@ Definition(
 - Names of endpoints, jobs and events: a lowercase letter, then up to 39 lowercase letters, digits or hyphens.
 - A list names at most 50 apps. An app named need not be registered yet.
 - An update that removes an endpoint still named in `accepts` is refused. Removing a job, an event or an app from a
-  list is allowed, and what was waiting because of it is cancelled.
+  list is allowed, and what was waiting because of it is cancelled within about 30 seconds.
 
 ## 2. Send a job
 
@@ -83,7 +83,7 @@ held = await doorman.events.subscriptions()    # [Subscription(event, endpoint)]
 - A subscription is to `<publisher>.<event>`, at one of your own endpoints. Subscribing again does nothing; with
   another endpoint it moves the subscription. A new subscriber gets only what is published afterwards. An event that
   does not exist and one you may not hear both answer 404; an endpoint you do not declare, 422. After `unsubscribe`,
-  the copies still waiting for you are cancelled.
+  the copies still waiting for you are cancelled within about 30 seconds.
 - An app holds at most 200 subscriptions (one more is 422). A subscription whose endpoint you have since removed, or
   whose publisher no longer lists you, makes no copy, but is still listed by `subscriptions()` and still counts toward
   the 200: remove it with `unsubscribe`.
@@ -135,8 +135,9 @@ async def hook(request: Request) -> Response:
   minutes in all, unless `max_wait` ends it sooner. `max_wait` counts from the send, waits between retries included.
 - At most 4 attempts are in flight to one receiver at a time; the rest wait.
 - Whether the receiver still accepts the job, the subscription, and whether the sender is enabled are read again at
-  every attempt. A delivery that lost them is cancelled. A disabled sender's waiting deliveries are cancelled; a
-  disabled receiver gets nothing, and its deliveries wait and may expire. A secret renewal cancels nothing.
+  every attempt. A delivery that lost them is cancelled. A disabled sender's waiting deliveries are cancelled
+  within about 30 seconds; a disabled receiver gets nothing, and its deliveries wait and may expire. A secret renewal
+  cancels nothing.
 - If the process delivering an attempt dies, the delivery is taken again within 60 seconds: the receiver may get it
   twice, with the same ID.
 - `delivering` is never cancelled or expired: a cancel that finds it in flight does not cancel it.

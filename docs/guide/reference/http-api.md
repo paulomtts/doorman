@@ -84,11 +84,11 @@ All with the app's own token; a person's token is refused.
 | `GET /deliveries?status=&publication=&after=` | What the app sent, 100 a page, in ID order: `{"deliveries": [...], "next": "…" or null}` |
 | `POST /deliveries/cancel` `{ids}` | Cancels each that is still `pending`: `{"cancelled": [ids]}` |
 
-Credits, jobs and events also answer 404 for a balance the app does not hold (take, give, charge, read), for an app that
-does not exist or does not accept the job from the sender, for an event the app may not hear, and for reading a
-delivery it did not send; 402 when a balance in `spend` is short, with `Retry-After` when it will refill; 413 for a payload over 64 KiB;
-422 for an event the publisher does not list, an endpoint the app does not declare, or a value out of range; 429 when
-the receiver has too many deliveries waiting.
+Credits, jobs and events also answer 404 for a balance the app does not hold (take, give, charge, read), for an app
+that does not exist or does not accept the job from the sender, for an event the app may not hear, and for reading a
+delivery it did not send; 402 when a balance in `spend` is short, with `Retry-After` when it will refill; 413 for a
+payload over 64 KiB; 422 for an event the publisher does not list, an endpoint the app does not declare, or a value
+out of range; 429 when the receiver has too many deliveries waiting.
 
 Operators only: `POST /registration-tokens` `{name}`, `POST /apps/{app}/disable`, `/enable`, `/secret`.
 

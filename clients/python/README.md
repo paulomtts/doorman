@@ -242,8 +242,8 @@ await doorman.credits.delete("ai:user-42")
 
 Refill is `Never()`, `Steady(amount, per=seconds)` or `Reset(DAILY)` (`WEEKLY`, `MONTHLY`). Every call but `list`
 takes one name or a list of up to 100, and `take`, `give` and `charge` a mapping `{name: amount}`: all or none. A
-short `take` is `ok=False`, not an error; a name doorman does not hold is a 404. `list` returns one page: while a page
-holds 100, pass its last name as `after` for the next.
+short `take` is `ok=False`, not an error; `take`, `give`, `charge` and `read` answer 404 for a name doorman does not
+hold. `list` returns one page: while a page holds 100, pass its last name as `after` for the next.
 
 ## Jobs and events
 
@@ -269,7 +269,7 @@ status = await doorman.deliveries.get(job.id)  # DeliveryStatus; also list(statu
 @app.post("/hooks/jobs")  # the endpoint
 async def hook(request: Request) -> Response:
     delivery = await doorman.deliveries.verify(request.headers, await request.body())  # Delivery, or Unauthenticated
-    ...  # answer 2xx within 10 seconds; work afterwards
+    work.put_nowait(delivery)  # an asyncio.Queue your own task reads: answer 2xx within 10 seconds
     return Response(status_code=204)
 ```
 

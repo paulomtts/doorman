@@ -86,7 +86,7 @@ class Jobs:
 
 @dataclass(frozen=True)
 class Published:
-    """What a publish queued: how many copies, never for whom.
+    """What a publish queued: the copies made and the subscribers skipped.
 
     Attributes:
         id: The publication's ID; `deliveries.list(publication=id)` lists its copies.

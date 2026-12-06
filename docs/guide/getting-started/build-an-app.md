@@ -433,7 +433,8 @@ Share a note again: `docker compose logs notes` shows the delivery's line.
 ???+ question "Why a job, and why `verify`?"
     doorman keeps the job and posts it to the endpoint, trying again while the app does not answer with a 2xx.
     `verify` checks the callback token that comes with each delivery; anything else raises `Unauthenticated`, which
-    the exception handler answers with a 401. A delivery may arrive more than once, always with the same ID. `http://notes:9100` is the container's name on
+    the exception handler answers with a 401. A delivery may arrive more than once, always with the same ID.
+    `http://notes:9100` is the container's name on
     doorman's Docker network: the local stack allows plain HTTP there, a server does not
     ([Jobs and events](../guide/jobs-and-events.md)).
 

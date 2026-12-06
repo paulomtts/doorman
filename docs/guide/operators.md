@@ -125,8 +125,8 @@ asyncio.run(main())
 
 Hand a renewed secret to the app's developer without printing it: the app and its Alloy need it, and a restart.
 
-Disabling an app cancels the jobs and event copies it sent that are still waiting, and returns their credits; what is
-sent to it waits while it is disabled, and may expire. Renewing a secret cancels nothing.
+Disabling an app cancels, within about 30 seconds, the jobs and event copies it sent that are still waiting, and
+returns their credits; what is sent to it waits while it is disabled, and may expire. Renewing a secret cancels nothing.
 
 **If an app's secret has leaked:** disable it, renew the secret, then enable it. Disabling first stops the holder at
 once, in doorman and in Keycloak, while the renewal may still wait for the app's lock. Then look at
@@ -194,10 +194,10 @@ lock, so one delivery is taken by one dispatcher at a time.
 - **Database migrations**: Alembic is installed with no revisions (`alembic.ini`, `app/bootstrap/migrations/`, an
   empty `versions/`); tables are still created on first start, and a schema change means updating the local database
   by hand. `env.py` reads `DATABASE_URL` and compares against `m0001_initial.TABLES`; `uv run alembic check` (or
-  `docker compose exec doorman /srv/.venv/bin/alembic check`) says whether the database matches. The first revision is generated
-  (`uv run alembic revision --autogenerate`) when going to production, and since the tables will already exist, the
-  database is marked as at it (`alembic stamp <revision>`, once `alembic check` finds nothing to change) instead of
-  running it.
+  `docker compose exec doorman /srv/.venv/bin/alembic check`) says whether the database matches. The first revision
+  is generated (`uv run alembic revision --autogenerate`) when going to production, and since the tables will already
+  exist, the database is marked as at it (`alembic stamp <revision>`, once `alembic check` finds nothing to change)
+  instead of running it.
 - **Logs at scale**: pushed logs share Loki's one tenant and its 16 MiB/s ingestion limit with this machine's own.
   Each app may store 60 MiB a minute (1 MiB/s on average, up to twice that across a minute's boundary), so sixteen apps
   at full rate, or eight across a boundary, can crowd this machine's logs out. Not bounded yet: how many apps push at

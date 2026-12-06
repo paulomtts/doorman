@@ -126,7 +126,7 @@ def publish(
     relay: RelayController = Depends(relay_controller),
 ) -> dict:
     """One copy of the event for each app subscribed to it that the app's definition lets hear it. The publisher is
-    told how many copies were made and how many subscribers were skipped for a full queue, never which."""
+    told how many copies were made and how many subscribers were skipped for a full queue."""
     command = PublishEvent(caller.app, event, _encoded(payload), max_wait, spend or {}, key, caller.issued_at)
     match relay.publish(command):
         case Published(id, copies, skipped, charged):

@@ -58,7 +58,7 @@ Register it once, with a one-time token from an operator: `uv run doorman regist
 You need Docker and uv.
 
 ```sh
-cp .env.example .env   # first time only; fill in every value (an older .env needs DOORMAN_CALLBACKS_SECRET)
+cp .env.example .env   # first time only; fill in every value (older data: see the operators guide)
 docker compose up -d --build
 uv run --project clients/python python deploy/e2e.py   # optional end-to-end check, about a minute
 ```
