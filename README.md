@@ -11,6 +11,11 @@ doorman signs people in to your apps and tells each app who may do what, so no a
 - **Who can do what.** Declare your kinds of items, their actions and your roles. Ask whether a person may act on an
   item, share one item with one person, and list the items a person can see.
 - **Logs.** Your app's log lines appear in one shared log viewer, under your app's name, beside every other app's.
+- **Credits.** Keep named balances that refill over time: take some before an action, give them back, or charge a
+  cost known only afterwards.
+- **Jobs and events.** Send a job to your app or to another that accepts it, or publish an event that subscribed apps
+  receive. doorman posts each one to the receiver's address and tries again if it does not answer; a job can be paid
+  for from a balance.
 - **Easy to plug in.** Describe your app in code and register it once. A Python SDK works with any framework or none;
   other languages call the HTTP API. Calls that change things take one value or a list.
 - **Operator control.** An operator lets each app in with a one-time token, and can disable an app, enable it again
@@ -27,6 +32,8 @@ doorman = Doorman(Definition(
     resources={"note": ["read", "write"]},
     roles={"owner": ["note:read", "note:write"], "reader": ["note:read"]},
     branding=Branding(title="Notes", accent="#7e57c2"),
+    endpoints={"jobs": "https://notes.example.com/hooks/jobs"},
+    accepts={"note-shared": "jobs"},
 ))
 
 # In your request handlers, whatever the framework:
@@ -39,6 +46,10 @@ await doorman.require(user, "note:write", note_id)   # raises unless doorman say
 ana = await doorman.members.invite("ana@example.com")  # a new account is emailed a link
 await doorman.items.grant("note", note_id, ana, "reader")
 readable = [i async for i in doorman.items.visible_to(user, "note:read")]
+
+taken = await doorman.credits.take("exports")          # taken.ok: whether there was enough
+await doorman.jobs.send("notes", "note-shared", {"note": note_id})
+delivery = await doorman.deliveries.verify(headers, body)  # in the route at /hooks/jobs
 ```
 
 Register it once, with a one-time token from an operator: `uv run doorman register myapp.main:doorman`.
@@ -48,7 +59,7 @@ Register it once, with a one-time token from an operator: `uv run doorman regist
 You need Docker and uv.
 
 ```sh
-cp .env.example .env   # first time only; fill in every value
+cp .env.example .env   # first time only; fill in every value (an older .env needs DOORMAN_CALLBACKS_SECRET)
 docker compose up -d --build
 uv run --project clients/python python deploy/e2e.py   # optional end-to-end check, about a minute
 ```

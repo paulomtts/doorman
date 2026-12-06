@@ -82,6 +82,8 @@ nav:
       - Sign people in: guide/sign-in.md
       - Items, permissions and members: guide/permissions.md
       - Logs: guide/logs.md
+      - Credits: guide/credits.md
+      - Jobs and events: guide/jobs-and-events.md
   - Reference:
       - Python SDK: reference/python-client.md
       - HTTP API: reference/http-api.md

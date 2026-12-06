@@ -13,8 +13,8 @@ listed in [HTTP API](http-api.md) and at <http://localhost:8000/docs>.
 | `doorman.items` | `register`, `delete`, `grant`, `revoke`, `can`, `visible_to`, `grants`: [items](../guide/permissions.md) |
 | `doorman.members` | `invite`, `add_role`, `remove_role`, `remove`, `list` |
 | `doorman.definition` | `read`, `update`, `matches`: [the definition](../guide/definition.md) |
-| `doorman.credits` | `create`, `take`, `give`, `charge`, `read`, `list`, `delete`: named balances of credits |
-| `doorman.jobs` | `send`: a job to one app or several, delivered to each by doorman |
+| `doorman.credits` | `create`, `take`, `give`, `charge`, `read`, `list`, `delete`: [named balances of credits](../guide/credits.md) |
+| `doorman.jobs` | `send`: a job to one app or several, delivered to each by doorman ([jobs and events](../guide/jobs-and-events.md)) |
 | `doorman.events` | `publish`, `subscribe`, `unsubscribe`, `subscriptions`: events delivered to each app subscribed |
 | `doorman.deliveries` | `get`, `list`, `cancel` for the deliveries the app sent; `verify` for one doorman delivers to it |
 | `doorman.logs.send(lines)` | Log lines from code; `JsonFormatter` formats `logging` as JSON |
@@ -55,9 +55,11 @@ doorman answers 429, with `retry_after`, past these, per app:
 | Changes (each entry of a list counts) | 600 a minute, at most 100 a call |
 | `members.list`, `items.grants` | 10 a minute |
 | Invitations | 200 a day; one address 3 a minute and 10 a day |
-| Credits (each name of a call counts; a `list` counts once) | 6,000 a minute, 12,000 from one address; at most 100 a call |
+| Credits (each distinct name of a call counts; a page of `list` counts once) | 6,000 a minute, 12,000 from one address; at most 100 names a call; 1,000,000 balances an app |
 | Sends (each app a job is sent to counts) and publishes (one each) | 600 a minute, 1,200 from one address; at most 100 apps a call |
-| Subscribing and unsubscribing (each event counts, as a change) | at most 100 events a call; 200 subscriptions an app |
+| Subscribing and unsubscribing (each distinct event counts, as a change) | at most 100 events a call; 200 subscriptions an app, unused ones included |
+| `deliveries.get` and `deliveries.cancel` with a list (each distinct ID counts, as a change) | at most 100 IDs a call |
+| Deliveries waiting for one receiver | 1,000 from one sender, 10,000 in all: a send over it is refused, a subscriber over it is skipped by a publish |
 | Log pushes | 300 a minute, 60 MiB of lines a minute |
 | Registrations | 10 a minute from one address |
 
@@ -107,6 +109,8 @@ encoded as compact UTF-8 JSON: over it, 413.
 ::: doorman_client.Jobs
 
 ::: doorman_client.Sent
+
+::: doorman_client.Spend
 
 ::: doorman_client.Events
 
