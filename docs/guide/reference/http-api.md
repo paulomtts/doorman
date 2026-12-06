@@ -81,7 +81,7 @@ All with the app's own token; a person's token is refused.
 | `GET /subscriptions` | `{"subscriptions": [{event, endpoint}]}` |
 | `GET /deliveries/{id}` | One delivery the app sent: `id`, `kind`, `to`, `name`, `status`, `attempts`, `http_status`, `publication` |
 | `POST /deliveries/read` `{ids}` | Up to 100 of them: `{"deliveries": [...]}`, in the order named |
-| `GET /deliveries?status=&publication=&after=` | What the app sent, 100 a page, in ID order: `{"deliveries": [...], "next": "…" or null}` |
+| `GET /deliveries?status=&publication=&after=` | What the app sent, 100 a page, in ID order: `{"deliveries": [...], "next": "…" or null}`. With `publication=`, an event's copies, each with the subscriber it went to in `to` |
 | `POST /deliveries/cancel` `{ids}` | Cancels each that is still `pending`: `{"cancelled": [ids]}` |
 
 Credits, jobs and events also answer 404 for a balance the app does not hold (take, give, charge, read), for an app
@@ -167,7 +167,7 @@ Subscribing and unsubscribing count once for each distinct event, and `POST /del
 | Balances | 1,000,000 an app (422 past it); a name 1 to 200 characters; a capacity 1 to 1,000,000,000,000 |
 | Attempts | 6, retried after 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours; each at most 13 seconds (3 to look the name up, then 10) |
 | In flight | 4 attempts at a time to one receiver; 20 per dispatcher process |
-| Kept | A payload until 3 days after its delivery is final; the delivery until 30 days after |
+| Kept | A payload until its delivery is final (`delivered`, `failed`, `expired` or `cancelled`); the delivery until 30 days after |
 
 - Over a limit, the answer is 429, with `Retry-After` saying when the window (a minute, or the UTC day) ends.
 - A call with lists counts once for each change, against the app's and the address's counters, and each address it

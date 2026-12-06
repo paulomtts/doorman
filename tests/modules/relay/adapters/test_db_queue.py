@@ -671,7 +671,8 @@ def test_expire_and_cancel_route_change_a_bounded_step_of_rows_at_a_time_lowest_
     assert {row(queue, n).status for n in range(1, 6)} == {EXPIRED}
 
 
-def test_forget_removes_payloads_after_3_days_records_after_30_and_keys_after_one():
+def test_forget_removes_a_payload_a_final_delivery_still_has_records_after_30_days_and_keys_after_one():
+    """A final row with a payload is one an older version made final: every change to a final status removes it."""
     queue = a_queue()
     put(
         queue,
@@ -689,7 +690,7 @@ def test_forget_removes_payloads_after_3_days_records_after_30_and_keys_after_on
         session.commit()
     for _ in range(2):
         queue.forget(NOW_S)
-    assert (row(queue, 1).payload, row(queue, 2).payload, row(queue, 4).payload) == (None, PAYLOAD, None)
+    assert (row(queue, 1).payload, row(queue, 2).payload, row(queue, 4).payload) == (None, None, None)
     assert (row(queue, 3), row(queue, 5).payload) == (None, PAYLOAD)
     assert (row(queue, 5).key, row(queue, 6).key, row(queue, 7).key) == (None, None, "fresh")
     with Session(queue._engine) as session:
@@ -1054,6 +1055,60 @@ def test_a_failed_an_expired_and_a_cancelled_job_each_give_the_credits_back_once
     assert (row(queue, 1).status, row(queue, 1).refunded, amounts(queue)) == (status, True, {("billing", "labels"): 5})
 
 
+def delivered_by_finish(queue):
+    return (queue.finish(an_id(1), 6, DELIVERED, 204, None, NOW_S + 1),)
+
+
+@pytest.mark.parametrize(
+    "stands, change, status",
+    [
+        pytest.param(IN_FLIGHT | dict(lease_until=NOW_S + 60), delivered_by_finish, DELIVERED, id="an attempt delivers it"),
+        pytest.param(IN_FLIGHT | dict(lease_until=NOW_S + 60), failed_by_finish, FAILED, id="the last attempt fails"),
+        pytest.param(IN_FLIGHT, failed_by_put_back, FAILED, id="a lapsed lease on the last attempt fails"),
+        pytest.param({}, expired, EXPIRED, id="the sweep expires it"),
+        pytest.param({}, cancelled_by_sender, CANCELLED, id="the sender cancels"),
+        pytest.param({}, cancelled_in_a_claim, CANCELLED, id="a claim cancels what lost its consent"),
+        pytest.param({}, cancelled_by_route, CANCELLED, id="the sweep cancels a route that lost its consent"),
+    ],
+)
+def test_the_change_that_makes_a_delivery_final_removes_its_payload(stands, change, status):
+    queue = a_queue()
+    put(queue, dict(number=1, **stands), dict(number=2, sender="crm", receiver="crm", expires_at=NOW_S + 7200))
+    assert [record.status for record in change(queue)] == [status]
+    assert (row(queue, 1).status, row(queue, 1).payload, row(queue, 2).payload) == (status, None, PAYLOAD)
+
+
+def retried_by_finish(queue):
+    queue.finish(an_id(1), 2, PENDING, 500, NOW_S + 1, NOW_S + 1)
+
+
+@pytest.mark.parametrize(
+    "stands, change",
+    [
+        pytest.param(dict(lease_until=NOW_S + 60), retried_by_finish, id="an attempt that is to be made again"),
+        pytest.param({}, failed_by_put_back, id="a lapsed lease before the last attempt"),
+    ],
+)
+def test_a_delivery_put_back_to_be_tried_again_keeps_its_payload_for_the_next_attempt(stands, change):
+    queue = a_queue()
+    put(queue, dict(number=1, **IN_FLIGHT | dict(attempts=2) | stands))
+    change(queue)
+    assert (row(queue, 1).status, row(queue, 1).payload) == (PENDING, PAYLOAD)
+    with queue.claiming("shop", NOW_S + 1) as claiming:
+        assert [job.payload for job in claiming.candidates(4)] == [PAYLOAD]
+        assert claiming.take((an_id(1),), NOW_S + 1) == {an_id(1): 3}
+    assert (row(queue, 1).status, row(queue, 1).payload) == (DELIVERING, PAYLOAD)
+
+
+def test_a_key_seen_again_after_its_job_is_final_returns_the_first_answer_and_stores_no_payload():
+    queue = a_queue()
+    first = queue.accept((a_job(1, payload=PAYLOAD),), "k", {}, NOW_S)
+    assert queue.cancel("billing", (an_id(1),), NOW_S + 1) == (a_record(1, CANCELLED),)
+    assert queue.answered("billing", "k", NOW_S + 2) == first
+    assert queue.accept((a_job(2, payload=PAYLOAD),), "k", {}, NOW_S + 2) == first
+    assert (row(queue, 1).payload, row(queue, 2)) == (None, None)
+
+
 def test_a_late_finish_on_a_final_row_gives_nothing_back():
     queue = a_queue()
     a_balance(queue, amount=3)
@@ -1096,6 +1151,16 @@ def test_a_refund_to_a_deleted_balance_is_dropped():
     drop_balance(queue, "labels")
     assert [record.status for record in cancelled_by_sender(queue)] == [CANCELLED]
     assert (row(queue, 1).refunded, amounts(queue)) == (True, {("billing", "stamps"): 3})
+
+
+def test_a_late_refund_lands_in_a_balance_deleted_and_made_again_under_the_name_never_above_its_capacity():
+    queue = a_queue()
+    a_balance(queue, amount=5)
+    queue.accept((a_job(1),), None, {"labels": 4}, NOW_S)
+    drop_balance(queue, "labels")
+    a_balance(queue, amount=1, capacity=3)
+    assert [record.status for record in cancelled_by_sender(queue)] == [CANCELLED]
+    assert (row(queue, 1).refunded, amounts(queue)) == (True, {("billing", "labels"): 3})
 
 
 def test_refunds_give_back_to_each_sender_in_name_order_once_a_claim_ends(monkeypatch):

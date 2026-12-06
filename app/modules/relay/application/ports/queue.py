@@ -25,7 +25,8 @@ class Publication:
     made: int
     """The copies queued."""
     full: tuple[str, ...]
-    """The subscribers left out because their queue was full, by name; only how many is told to the publisher."""
+    """The subscribers left out because their queue was full, by name. The publish's answer gives only how many;
+    the publisher's log line for each skip names it."""
     charged: Mapping[str, int]
 
 
@@ -96,7 +97,9 @@ class Claiming(Protocol):
 
 
 class Queue(Protocol):
-    """Every delivery and its status. Times are epoch seconds."""
+    """Every delivery and its status. Times are epoch seconds. A payload is kept only while its delivery is `pending`
+    or `delivering`: whatever makes a delivery `delivered`, `failed`, `expired` or `cancelled` removes its payload in
+    the same change, and nothing reads one after that; the record stays until `forget` removes it."""
 
     def answered(self, sender: str, key: str, now: int) -> Accepted | None:
         """The answer a send by `sender` under `key` was given in the 24 hours before `now`; None when there is none."""
@@ -209,8 +212,9 @@ class Queue(Protocol):
         ...
 
     def forget(self, now: int) -> None:
-        """Removes the payload of each delivery final for 3 days, each delivery final for 30 (an event's copies only
-        once every copy of its publication is), each publication 30 days old none of whose copies is left, and each key
-        older than a day. Each of these steps is a transaction of its own, so a failure may leave the later ones undone
-        (a publication may outlive its copies until the next run); it may be run again at any time."""
+        """Removes the payload of each final delivery that still has one (none does that this version made final),
+        each delivery final for 30 days (an event's copies only once every copy of its publication is), each
+        publication 30 days old none of whose copies is left, and each key older than a day. Each of these steps is a
+        transaction of its own, so a failure may leave the later ones undone (a publication may outlive its copies
+        until the next run); it may be run again at any time."""
         ...

@@ -6,7 +6,8 @@ decisions (restated here in plain words and marked as the owner's), proposals th
 **(proposal)**, and decisions made while writing this **(call)**. Proposals and calls are the owner's to overrule. The
 owner answered four questions on 2026-12-05; their answers, five changes they approved the same day, and one decision
 made when they confirmed the build plan (a publish and the waiting caps) are in the text, marked "owner, 2026-12-05".
-No question is left open.
+On 2026-12-06, with the features built, the owner decided three more: when a payload is removed, what a publisher may
+see, and where a late refund lands. They are in the text, marked "owner, 2026-12-06". No question is left open.
 
 ## Intent
 
@@ -120,7 +121,7 @@ delivery = await doorman.deliveries.verify(headers, body)   # in the app's webho
 | `events.unsubscribe(event)` | `POST /subscriptions/remove` | events | |
 | `events.subscriptions()` | `GET /subscriptions` | | the app's own |
 | `deliveries.get(id)` | `GET /deliveries/{id}` | IDs | `.status`, `.attempts`, `.http_status` |
-| `deliveries.list(status=, publication=)` | `GET /deliveries` | | what the app sent, 100 a page |
+| `deliveries.list(status=, publication=)` | `GET /deliveries` | | what the app sent, each with its receiver, 100 a page |
 | `deliveries.cancel(id)` | `POST /deliveries/cancel` | IDs | which were cancelled |
 | `deliveries.verify(headers, body)` | none: checked in the app | | `.id .kind .sender .name .payload .attempt` |
 
@@ -135,13 +136,18 @@ delivery = await doorman.deliveries.verify(headers, body)   # in the app's webho
 - `send` to an app that does not exist, does not accept that name, or does not accept it from this sender: one and the
   same answer, 404 **(proposal)**. `subscribe` to an event the app may not hear, or that does not exist: the same 404.
 - `publish` of an event the definition does not list: 422. With no subscriber it is accepted, makes no copy and charges
-  nothing **(call)**. The publisher is told how many copies were made, not for whom **(call)**.
+  nothing **(call)**. The publish answer tells the publisher how many copies were made, not for whom **(call)**.
+- **What a publisher may see (owner, 2026-12-06).** A publisher may see which apps got a copy. The publish answer
+  still gives only numbers (`.copies`, `.skipped`). The delivery list names receivers: `deliveries.list(publication=)`
+  gives each copy with the app it went to and its status. So do the publisher's log lines: one for each copy that
+  reached a final status, and one for each skipped subscriber, each naming the subscriber. This relaxes the earlier
+  call that a publisher is never told for whom.
 - **A publish and a full queue (owner, 2026-12-05).** A subscriber whose queue is over a waiting cap (1,000 from this
   publisher, or 10,000 in all) is skipped: it gets no copy of this publish, the other subscribers get theirs, and the
   publish is not refused. A skip never fails silently: it is written to the logs (see "How the features meet").
   Nothing is kept for the skipped subscriber to receive later; dead-lettering is for later, not now. The publisher is
   also told how many subscribers were skipped, `.skipped`, a number and not for whom **(call)**; `.copies` stays the
-  number of copies made.
+  number of copies made. The skip's line in the publisher's log does name the skipped subscriber (owner, 2026-12-06).
 - One subscription per app and event. Subscribing again does nothing; with another endpoint it moves the subscription
   **(call)**. A new subscriber gets only what is published afterwards **(proposal)**. At most 200 per app **(call)**.
 - A sender reads and cancels only what it sent. A receiver sees a delivery only when it arrives.
@@ -188,6 +194,10 @@ whether a job is done is not doorman's concern **(proposal)**.
 - No other transition exists. `delivering` is never expired or cancelled: the owner required that a job, once
   started, cannot be dropped. A cancel that finds it `delivering` answers "not cancelled".
 - Each transition is one conditional statement, so a cancel and a claim cannot both win.
+- **A final status removes the payload (owner, 2026-12-06).** The statement that makes a delivery `delivered`,
+  `failed`, `expired` or `cancelled` also removes its payload, so both happen or neither. Nothing reads a payload
+  after that: an answer repeated for a `key` holds IDs and charges only, and a delivery put back to `pending` after a
+  failed attempt or a lost lease is not final and keeps its payload for the next attempt. The record stays 30 days.
 - **`max_wait` also counts between retries (call).** A job that failed once and is waiting is `pending` again, and
   expires like any other. The other reading (only before the first attempt) would let a retried job outlive its limit.
 - **An attempt fails** on anything but a 2xx within 10 seconds (3 to connect): a refusal to connect, a timeout, a
@@ -204,8 +214,8 @@ whether a job is done is not doorman's concern **(proposal)**.
 | Attempts in flight to one receiver | 4 | The rest wait |
 | Attempts in flight per dispatcher process | 20 | The rest wait |
 | Sends and publishes, per app a minute (a list counts each target) | 600, counted apart from other calls | 429 |
-| Payload kept after a final status | 3 days, then removed | |
-| The delivery's record without payload | 30 days, then deleted | |
+| Payload kept after a final status | Not kept: removed with the change to a final status (owner, 2026-12-06; the call was 3 days) | |
+| The delivery's record without payload | 30 days after the final status, then deleted | |
 
 **The dispatcher** is a second process from the same image, `python -m app.bootstrap.dispatcher`, a new `compose.yaml`
 service with no published port **(proposal: apart from the API, so a flood cannot slow sign-in or checks)**. Several
@@ -238,8 +248,9 @@ that found work, each dispatcher does this:
 - **Fair between receivers.** Each receiver gets at most its 4 places a round, so a full queue for one app does not
   hold back another's.
 - **The sweep**, every 30 seconds, by whichever dispatcher gets `pg_try_advisory_lock('sweep')`: expires, cancels what
-  lost its sender or consent, returns credits, removes old payloads, records and keys. Every step is a conditional
-  statement, safe to run twice.
+  lost its sender or consent, returns credits, removes old records and keys. A payload does not wait for the sweep
+  (owner, 2026-12-06); the sweep only removes one that a final delivery still has, which a version that kept payloads
+  may have left. Every step is a conditional statement, safe to run twice.
 - An index on status and retry time keeps the idle loop to one small query a second.
 
 ## Credits
@@ -318,8 +329,9 @@ The owner asked for a map of how the features act on each other.
 | A job fails, expires or is cancelled | The credits go back, once, never above capacity | proposal |
 | A publish | Credits go back only when every copy is final and none was delivered | proposal |
 | A publish with a skipped subscriber | Charged once if at least one copy was made. If every subscriber was skipped no copy was made, so nothing is charged, as with no subscriber at all; `.charged` is empty | call |
-| The skip's log line | One line in the publisher's and in the skipped subscriber's log stream, as a delivery's result is written: publication ID, event, both apps, and that the subscriber's queue was full. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | owner (that it is logged); the rest is a call |
+| The skip's log line | One line in the publisher's and in the skipped subscriber's log stream, as a delivery's result is written: publication ID, event, both apps, and that the subscriber's queue was full. The publisher's line so names the skipped subscriber. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | owner (that it is logged, 2026-12-05; that the publisher may see the name, 2026-12-06); the rest is a call |
 | The balance was deleted meanwhile | Nothing to return to; dropped | call |
+| The balance was deleted and made again under the same name meanwhile | The late refund lands in the new balance, never above its capacity. A refund goes to the app's balance of that name; doorman does not tell the two apart | owner, 2026-12-06 |
 | A receiver's `pace` | Each attempt takes 1 from the receiver's balance. Short: the delivery waits (not an attempt) and may expire. No such balance: no pacing | proposal; "each attempt" is a call |
 | A disabled sender | Cannot send or publish. Its pending deliveries are cancelled and refunded | proposal |
 | A secret renewal | Cancels nothing: what was already accepted is still delivered (owner, 2026-12-05). A send on a token from before the cut-off is refused, as any call is | owner |
@@ -327,7 +339,7 @@ The owner asked for a map of how the features act on each other.
 | A disabled app's balances and subscriptions | Kept. Its calls are refused at the door as today | call |
 | Users and permissions | The queue checks none. A payload may carry a user ID, which names the same person in every app | proposal |
 | Removing a member | Touches no balance, even one named after them | proposal |
-| Logs | Each final status is one line in the sender's and in the receiver's log stream: ID, kind, name, both apps, status, attempts, HTTP status. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | proposal; the last two are calls |
+| Logs | Each final status is one line in the sender's and in the receiver's log stream: ID, kind, name, both apps, status, attempts, HTTP status. For an event's copy the publisher's line so names the subscriber. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | proposal; the last two are calls; that a publisher may see the subscriber's name: owner, 2026-12-06 |
 | Calls with lists | A list is checked whole first, counts once per entry against the limits, and stops at 100 entries, as P-01, P-03 and P-08 say | call |
 | A definition update | Still made under the app's lock. Sends and credits do not wait for it | call |
 | Sign-in, sessions, branding, members only | Untouched | |
@@ -356,7 +368,8 @@ never a job without the charge.
   machine only, like `ALLOW_LOCAL_REDIRECTS` **(call)**.
 - No payload, callback token or the `doorman-callbacks` secret appears in a log, an error or a `repr`.
 - A sender cannot tell "no such app" from "not allowed". Nobody reads another app's balances, deliveries or
-  subscriptions.
+  subscriptions. A publisher does see which of the apps it lets listen got a copy of what it published, or were
+  skipped (owner, 2026-12-06); it sees nothing else of their subscriptions.
 
 ## If something fails
 
@@ -440,3 +453,12 @@ app shows a job.
 None is open. Answered on 2026-12-05: our own loop instead of PgQueuer; the rules and the profile may change (wording
 still to be approved); a job waits in the receiver's queue; at most 1,000,000 balances per app. Decided when the
 build plan was confirmed, 2026-12-05: a publish skips a subscriber whose queue is full and logs the skip.
+
+Decided by the owner on 2026-12-06, after the build:
+
+- **Storage.** A payload is removed as soon as its delivery reaches a final status, not 3 days later. The record is
+  still kept 30 days.
+- **What a publisher sees.** A publisher may see which apps got a copy: the delivery list and its log lines name
+  receivers. The publish answer still gives only numbers.
+- **Refunds.** A late refund to a balance that was deleted and made again under the same name lands in the new one,
+  never above its capacity. Nothing was changed for it.

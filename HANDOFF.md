@@ -15,13 +15,14 @@ and delivery semantics, then the sweep and the dispatcher process). Those commit
 
 ## Open
 
-1. **One live check fails.** In `deploy/e2e.py`, "the killed attempt's delivery reads delivering until its lease runs
-   out". Attempt 2 arrived 63 s and 67 s after attempt 1 on a host with heavy disk stalls (the check allowed 3 s
-   slack). The cause is settled as the host's disk stalls (claim commit to arrival took 0.002 to 0.007 s), so no code change is
-   needed. Commit `bb92083` rewrites the check to time from the claim and to read the database as well; it passed two
-   live runs in an earlier form, but its final form has not had a live run. Next: run `deploy/e2e.py`, then
-   `deploy/sdk_e2e.py` a minute later, on a quiet host. Never make it pass by waiting longer for attempt 2. Then run the scoped re-review of the two fix commits (check also that
-   no test was weakened: each removed test name was renamed or split, and counts only went up).
+1. **The live checks pass; the scoped re-review is still to do.** On 2026-12-06, on commit `b2fdc1a`,
+   `deploy/e2e.py` passed all 293 checks and `deploy/sdk_e2e.py` all 112. That run includes the kill-proof check in
+   its final form (timed from the claim, reading the database as well); its earlier failure was the host's disk
+   stalls, and no code changed for it. Never make it pass by waiting longer for attempt 2. Next: the scoped re-review
+   of the two fix commits (check also that no test was weakened: each removed test name was renamed or split, and
+   counts only went up).
+   - **The storage change (decision 1 under item 3) has not had a live run.** It was made after that run and is
+     proven by the unit tests only. Run `deploy/e2e.py`, then `deploy/sdk_e2e.py` a minute later, before it is merged.
 2. **Rewrite `docs/rules/proposed.md`** against the finished code, then get the maintainer's approval of the exact
    wording, then apply it to `docs/rules/invariants.md` and write Lean 4 proofs in `docs/rules/lean/`.
    - Remove process wording ("found by review", "measured during the build", "A review noted", "The build did not
@@ -34,15 +35,34 @@ and delivery semantics, then the sweep and the dispatcher process). Those commit
      timing; cite tests that actually assert the claim, and the right test file.
    - Cut the owner questions from 17 to about 12 (merge Q2 into Q1, Q8 into Q13, Q11 into Q10, Q12 into Q17; drop Q16;
      put the 429 half of Q14 in the rule text; add the claim-round and token-less-receiver items).
-3. **Maintainer decisions still open.**
-   - Disk use: payloads are kept 3 days after a job ends (the design's number). One app sending 64 KiB jobs at the
-     600-a-minute limit adds about 55 GB a day. Shorten the retention, clear the payload at the final status, or cap
-     pending bytes.
-   - Publisher visibility: the design says a publisher is told how many copies were made, not for whom. The code
-     returns `to` for each copy in `GET /deliveries?publication=` and writes delivery lines to the sender's log stream.
-     Change the code or relax the design. Docs and docstrings say nothing either way until this is answered.
-   - A refund to a deleted-and-recreated balance of the same name lands in the new one, capped at capacity.
-   - `compose.yaml` sets `ALLOW_LOCAL_CALLBACKS=true` (development only; production must not).
+   - Made stale by the decisions of 2026-12-06 (line numbers as of `b2fdc1a`):
+     - Storage: R-INV-37 "What is kept" (lines 344 to 346) says a payload is stored until 3 days after the final
+       status. It is now removed with the final status; to cite:
+       `test_the_change_that_makes_a_delivery_final_removes_its_payload`.
+     - Publisher visibility: Q14's second half (line 89) is answered yes, so with its 429 half in the rule text Q14
+       goes; H-32 in the table of holes (line 53) is open only for Q13; R-INV-08's "Not covered, by design" item on a
+       publish (lines 175 to 177) becomes the owner's decision, not a question; H-32 point 3 and "To close the
+       third…" (lines 923 to 927) quote the design's old "not for whom" as if it stood alone. P-34's "never which"
+       (line 407) and H-34's last point, "no route shows them" (line 957), are true of the answer and the routes, but
+       should say that the publisher's log line names the skipped subscriber.
+     - Refunds: Q3 (line 78) is answered yes and goes; H-25 (line 46, and lines 837 to 843) is decided, not open, and
+       its "The spec … does not say" is no longer so; P-36 "By name (Q3)" (lines 482 to 485) drops the question;
+       "No test pins…" (lines 508 and 842) is no longer so:
+       `test_a_late_refund_lands_in_a_balance_deleted_and_made_again_under_the_name_never_above_its_capacity`.
+     - So two more owner questions go than the cut above counts: Q3, and what is left of Q14.
+3. **Maintainer decisions, answered 2026-12-06.** All three are in the design, marked "owner, 2026-12-06".
+   - Storage: a payload is removed as soon as its delivery is final (`delivered`, `failed`, `expired`, `cancelled`),
+     in the statement that makes it final; the record is still kept 30 days. Built. The sweep's payload step stays
+     only for a final row that still has one, which a version that kept payloads may have left; it and its index
+     (`ix_deliveries_payload_finished_at`) can go once no such row can exist.
+   - Publisher visibility: the code stays. A publisher may see which apps got a copy: `to` in
+     `GET /deliveries?publication=`, and the lines in its log stream, the skip's line included, name the subscriber.
+     The publish answer still gives only numbers (`copies`, `skipped`). The design is relaxed to say so, and the
+     guide, the SDK and the docstrings now state it.
+   - Refunds: a late refund to a balance deleted and made again under the same name lands in the new one, never
+     above its capacity. No code change; a test now pins it.
+   - Deployment warning, not a question: `compose.yaml` sets `ALLOW_LOCAL_CALLBACKS=true` (development only;
+     production must not).
 4. After the wording is approved: the full gate again, an audit by fresh reviewers, `xarch check --strict`, and the
    maintainer runs `xarch review` themselves.
 

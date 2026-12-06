@@ -94,10 +94,12 @@ class Published:
     """What a publish queued: the copies made and the subscribers skipped.
 
     Attributes:
-        id: The publication's ID; `deliveries.list(publication=id)` lists its copies.
+        id: The publication's ID; `deliveries.list(publication=id)` lists its copies, each with the subscriber it
+            went to.
         copies: The copies made, one for each subscriber that may hear the event.
-        skipped: The subscribers left out because their queue was full; each skip is written to the publisher's and
-            the subscriber's logs. Nothing is kept for them to receive later.
+        skipped: How many subscribers were left out because their queue was full; each skip is written to the
+            publisher's and the subscriber's logs, in a line that names the subscriber. Nothing is kept for them to
+            receive later.
         charged: The credits taken from each balance, `{name: amount}`; empty when nothing was spent, and always
             empty when no copy was made.
     """

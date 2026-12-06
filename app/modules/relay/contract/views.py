@@ -11,7 +11,7 @@ class DeliveryView:
     kind: str
     """`job`, or `event` for an event's copy."""
     to: str
-    """The receiver."""
+    """The receiver; for an event's copy, the subscriber it went to, which its publisher may see."""
     name: str
     status: str
     attempts: int

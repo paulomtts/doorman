@@ -38,8 +38,9 @@ from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
 from app.platform.sql.transaction import transaction, written
 
 DAY = 24 * 60 * 60
-PAYLOAD_KEPT, RECORD_KEPT = 3 * DAY, 30 * DAY
-"""Seconds after a final status that a delivery keeps its payload, and its record."""
+RECORD_KEPT = 30 * DAY
+"""Seconds after a final status that a delivery's record is kept. Its payload is not: the change that makes it final
+removes it."""
 SWEEP = "relay:sweep"
 """The sweep's lock. An app's own lock is its bare name, which never holds a colon."""
 GIVEN_BACK = (FAILED, EXPIRED, CANCELLED)
@@ -54,10 +55,11 @@ P = PublicationRow
 
 class DbQueue:
     """Deliveries as rows of `deliveries`. Every change of status is one conditional statement that returns what it
-    changed; rows changed many at a time are locked in ID order first, so two such statements never wait on each other
-    in turn. A send's or a publish's credits are taken in the transaction that queues it; a job's are given back in the
-    transaction that makes it failed, expired or cancelled, and a publication's by `refund_publications`, once every
-    one of its copies is, so the two never disagree.
+    changed, and the one that makes a row final removes its payload; rows changed many at a time are locked in ID
+    order first, so two such statements never wait on each other in turn. A send's or a publish's credits are taken in
+    the transaction that queues it; a job's are given back in the transaction that makes it failed, expired or
+    cancelled, and a publication's by `refund_publications`, once every one of its copies is, so the two never
+    disagree.
 
     Every transaction takes its locks in one order: advisory locks first (a send's or a publish's key, then each
     receiver's `queue:` lock in name order; a claim's `claim:` lock and the sweep's `relay:sweep`, taken without
@@ -182,10 +184,11 @@ class DbQueue:
     def finish(self, id: str, attempts: int, status: str, http_status: int | None, due_at: int | None, now: int) -> Record | None:
         """Tried again after each pause of `FINISH_PAUSES` while the database does not answer, so a short failure
         does not leave the lease to run out and the attempt to be made again."""
+        values = dict(status=status, due_at=due_at, lease_until=None) if status == PENDING else _final(status, now)
         statement = (
             update(D)
             .where(col(D.id) == id, col(D.status) == DELIVERING, col(D.attempts) == attempts)
-            .values(status=status, http_status=http_status, due_at=due_at, lease_until=None, finished_at=None if status == PENDING else now)
+            .values(http_status=http_status, **values)
         )
         for pause in FINISH_PAUSES:
             try:
@@ -255,14 +258,15 @@ class DbQueue:
 
     def forget(self, now: int) -> None:
         """Each step is a transaction of its own that locks its rows in ID order, so it never holds one row while it
-        waits for another that a change of status holds. A copy is deleted only with every other copy of its
+        waits for another that a change of status holds. The first removes the payload a final row still has, which
+        only a row made final by a version that kept payloads has. A copy is deleted only with every other copy of its
         publication, so a publication is never weighed for a refund with some of its copies gone."""
         old, sibling = now - RECORD_KEPT, D.__table__.alias("sibling")
         younger = or_(sibling.c.finished_at.is_(None), sibling.c.finished_at > old)
         alone = or_(col(D.publication_id).is_(None), ~exists().where(sibling.c.publication_id == col(D.publication_id), younger))
         copies_left = exists().where(col(D.publication_id) == col(P.id))
         steps = (
-            update(D).where(_in_order(D, col(D.finished_at) <= now - PAYLOAD_KEPT, col(D.payload).is_not(None))).values(payload=None),
+            update(D).where(_in_order(D, col(D.finished_at).is_not(None), col(D.payload).is_not(None))).values(payload=None),
             delete(D).where(_in_order(D, col(D.finished_at) <= old, alone)),
             delete(P).where(_in_order(P, col(P.accepted_at) <= old, ~copies_left)),
             update(D).where(_in_order(D, col(D.key).is_not(None), col(D.accepted_at) <= now - KEPT_FOR)).values(key=None),
@@ -598,5 +602,5 @@ def _added(spent: list[tuple[str, dict]]) -> dict[str, dict[str, int]]:
 
 
 def _final(status: str, now: int) -> dict:
-    """The values that make a row final: no retry time and no lease, and when it became final."""
-    return dict(status=status, due_at=None, lease_until=None, finished_at=now)
+    """The values that make a row final: no retry time, no lease and no payload, and when it became final."""
+    return dict(status=status, due_at=None, lease_until=None, payload=None, finished_at=now)

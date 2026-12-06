@@ -78,9 +78,12 @@ held = await doorman.events.subscriptions()    # [Subscription(event, endpoint)]
 - A publish makes one copy for each app subscribed that the event's `publishes` list names. `published.copies` is
   the number of copies made, `published.skipped` the number of subscribers skipped. With no subscriber the publish is
   accepted and makes no copy. An event your definition does not list: 422.
+- The publish answer gives numbers only. The publisher can still see which apps got a copy:
+  `deliveries.list(publication=published.id)` gives each copy with the subscriber it went to (`to`) and its status,
+  and the publisher's log has a line naming the subscriber for each copy that reached a final status.
 - A subscriber is **skipped** when its queue holds 1,000 waiting from this publisher, or 10,000 in all. It gets no
   copy of this publish, and nothing is kept for it to receive later; the others get theirs. The skip is written to
-  the publisher's and the subscriber's logs.
+  the publisher's and the subscriber's logs, in a line that names the subscriber.
 - A subscription is to `<publisher>.<event>`, at one of your own endpoints. Subscribing again does nothing; with
   another endpoint it moves the subscription. A new subscriber gets only what is published afterwards. An event that
   does not exist and one you may not hear both answer 404; an endpoint you do not declare, 422. After `unsubscribe`,
@@ -154,8 +157,8 @@ cancelled = await doorman.deliveries.cancel(job.id)      # the IDs that were can
 ```
 
 An app reads and cancels only what it sent. `get` and `cancel` take one ID or a list of up to 100; `list` walks every
-page. Only a `pending` delivery can be cancelled. doorman removes a payload 3 days after its delivery is final, and the
-delivery itself after 30 days.
+page. Only a `pending` delivery can be cancelled. doorman removes a payload as soon as its delivery is final
+(`delivered`, `failed`, `expired` or `cancelled`), and the delivery itself 30 days later.
 
 ## Pay for a send
 
@@ -213,8 +216,8 @@ No app can obtain such a token, and one is useless against doorman, Keycloak or 
   link-local, and the like), nothing is sent and the attempt fails. The connection goes to the address that was
   checked. A receiver reachable only through NAT64 (its name gives only `64:ff9b::/96` addresses) cannot be called.
 - No payload or callback token is ever written to a log. Each final status is one line in the sender's and in the
-  receiver's log stream, with the delivery's ID, kind, name, status, attempts and HTTP status. A line is lost if Loki
-  is down; the delivery is not affected.
+  receiver's log stream, with the delivery's ID, kind, name, both apps, status, attempts and HTTP status. A line is
+  lost if Loki is down; the delivery is not affected.
 
 ## On your machine
 

@@ -20,7 +20,7 @@ class Published:
     copies: int
     """Copies queued, one for each subscriber that gets one."""
     skipped: int
-    """Subscribers left out because their queue was full; who they are is not told."""
+    """Subscribers left out because their queue was full: how many, not who. The publisher's log names each."""
     charged: Mapping[str, int]
     """The credits taken from each balance; empty when none was, as when no copy was made."""
 

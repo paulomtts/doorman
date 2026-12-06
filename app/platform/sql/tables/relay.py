@@ -30,7 +30,7 @@ class DeliveryRow(SQLModel, table=True):
     name: str
     publication_id: str | None = None
     payload: str | None = Field(default=None, sa_type=Text)
-    """The JSON text sent; removed 3 days after a final status."""
+    """The JSON text sent; removed by the change that makes the status final."""
     status: str
     attempts: int = 0
     http_status: int | None = None
@@ -64,7 +64,7 @@ class PublicationRow(SQLModel, table=True):
     copies: int = 0
     skipped: list | None = Field(default=None, sa_column=Column(JSON))
     """The names of the subscribers left out because their queue was full, so a key seen again answers with them.
-    Internal: the publisher is told only how many."""
+    The publish's answer gives only how many; the publisher's log names them."""
     spent: dict | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
     """What was taken from each of the sender's balances; SQL NULL, not JSON `null`, when nothing was."""
     refunded: bool = False
