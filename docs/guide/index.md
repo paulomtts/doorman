@@ -53,6 +53,9 @@ flowchart LR
     doorman --> Loki["Loki and Grafana: logs"]
 ```
 
+Apart from doorman and your app, each box is an open-source project the stack runs: [What doorman is built on](built-on.md) says what each
+one does, which ones you touch, and their versions and licences.
+
 ## Addresses on the local stack
 
 | What | Address |
@@ -67,6 +70,7 @@ flowchart LR
 
 ## Next Steps
 
+- [What doorman is built on](built-on.md) - Keycloak, OpenFGA, PostgreSQL, Loki, Grafana, Alloy and Mailpit, and why
 - [Build an App](getting-started/build-an-app.md) - From an empty folder to a signed-in person, then notes, sharing and logs (start here)
 - [Your app's definition](guide/definition.md) - Names, roles, branding, settings, and changing them later
 - [Sign people in](guide/sign-in.md) - The session calls, production settings, several processes
