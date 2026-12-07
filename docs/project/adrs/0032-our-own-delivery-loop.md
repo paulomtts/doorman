@@ -17,7 +17,7 @@ rows and posts them.
 
 No new package or schema; we write claiming and crash recovery ourselves. A flood of deliveries cannot slow sign-in or
 checks (the reason for a separate process, proposed and approved). Needs a new `worker/` part in the architecture
-profile, whose wording is still to be approved.
+profile, whose wording the owner approved (2026-12-07).
 
 ## Alternatives
 

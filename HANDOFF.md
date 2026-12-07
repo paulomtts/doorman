@@ -91,17 +91,9 @@ answers are built, committed (`7b0786d`) and have had a live run:
    - Written against the code: wording that had drifted from the code and the theorems (the guide, the HTTP
      reference, an SDK docstring, the design, the ADRs' status, `lean/README.md`). Fixed in the same change as this
      note; no behaviour and no theorem changed.
-   - Open for the maintainer:
-     - (a) Low, security. Records kept 30 days (publications, even one with no subscriber; jobs an app sends to
-       itself) and credit keys kept 24 hours have no storage quota per app, so one app at its rate limit can grow
-       the shared database by tens of millions of rows. Reproduced on SQLite for publications; the size is derived
-       from the limits, not measured.
-     - (b) P-34 in `docs/rules/invariants.md` says the connection is made in at most 3 seconds. Over HTTPS it can be
-       up to 3 more for the TLS handshake: `app/platform/callbacks.py` gives the connection 3 seconds, which the
-       HTTP library applies to the TCP connection and again to the handshake. The whole post is still bounded at
-       10 seconds. The guide and the design now say so; the rule's wording is the maintainer's to change.
-     - (c) ADR 0032's "Consequences" still says the wording of the profile's `worker/` part is to be approved. The
-       part is in the profile; only the maintainer can say it is approved.
+   - The maintainer decided its three open items (2026-12-07): no storage limit per app for now (recorded in
+     `docs/project/design.md`, "Open questions"); P-34 now says that over HTTPS the connection may take 3 seconds
+     more; the wording of the profile's `worker/` part is approved (ADR 0032).
    - Next: the maintainer runs `xarch review`, merges, and deletes this file.
 
 Deferred minors (can wait): `wait_for` docstring; count per create; SDK nits; port and label rules; clock leeway and
