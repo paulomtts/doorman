@@ -736,14 +736,19 @@ theorem next_eq {c : Cfg} {s s' : State} {A : App} {a : TAct} (h : next c s A a 
     exact ⟨r.1, r.2, rfl, rfl, by simp, fun B hB => by simp [hB]⟩
 
 /-- **INV-08, the frame.** A step of app `A` leaves every other app's definition, flag, items, records, tuples, role
-mappings and mails exactly as they were. -/
+mappings and mails exactly as they were. Balances, deliveries and subscriptions, which INV-08 names since 2026-12-06,
+are not in this model: Credits.lean has that a send, a publish and a credit call change the balances of the calling
+app only (`p35_send`, `p35_publish`, `p37_charge_own`), and Deliveries.lean what one app can cause in another, a
+post, and only with the consent read for it (`p34_post`). -/
 theorem frame {c : Cfg} {s s' : State} {A : App} {a : TAct} (h : next c s A a = some s') {B : App} (hB : B ≠ A) :
     s'.apps B = s.apps B := by
   obtain ⟨_, _, _, _, _, hf⟩ := next_eq h
   exact hf B hB
 
 /-- **INV-07.** What a step of app `A` does depends on the accounts and on `A`'s own state only: two states that agree
-on those give the same result for `A`, whatever the other apps hold. -/
+on those give the same result for `A`, whatever the other apps hold. This is for the calls modelled here. A send and
+a subscription name another app (INV-07, as reworded 2026-12-06), and what comes of that depends on the other app's
+consent: Deliveries.lean. -/
 theorem own_state_only {c : Cfg} {s1 s2 : State} {A : App} (a : TAct) (hac : s1.accts = s2.accts) (hA : s1.apps A = s2.apps A) :
     (next c s1 A a).map (fun s => (s.accts, s.apps A)) = (next c s2 A a).map (fun s => (s.accts, s.apps A)) := by
   unfold next
@@ -984,7 +989,9 @@ theorem inv24 {s s' : State} {A : App} {a : TAct} {u : User} {r : Role} (h : Rea
 
 /-- **INV-25.** When an update is saved: every registered item's type is declared by the new definition; every
 granted (type, role) pair still has the role permitting something on the type; every role that someone holds and the
-old definition declared is declared by the new one; and the step changes no item, grant or role mapping. -/
+old definition declared is declared by the new one; and the step changes no item, grant or role mapping. Consent
+(`accepts`, `publishes`, endpoints) is not in this model and may be removed (INV-25, as reworded 2026-12-06):
+Deliveries.lean has what then becomes of a delivery (`cancelled_only_as_read`, `run_withheld_then_cancelled`). -/
 theorem inv25 {s s' : State} {A : App} {d' : Def} (h : Reach .real s) (hn : next .real s A (.updSave d') = some s') :
     (s'.apps A).defn = some d' ∧
     (∀ p, p ∈ (s'.apps A).items → hasKind d' p.1 = true) ∧

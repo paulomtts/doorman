@@ -43,19 +43,34 @@ answers are built, committed (`7b0786d`) and have had a live run:
    - On `7b0786d`, rebuilt on a stack that already had data: `deploy/e2e.py` passed all 294 checks and
      `deploy/sdk_e2e.py` all 112, and `alembic check` on Postgres found nothing to change. The gate passes with 2618
      server tests and 558 SDK tests. No test runs two dispatchers at once (the live stack has two).
-2. **The maintainer approved the wording of `docs/rules/proposed.md` on 2026-12-06.** Next: apply it to
-   `docs/rules/invariants.md` and write the Lean 4 proofs in `docs/rules/lean/`.
-   - It holds 17 entries (R-INV-06, 07, 08, 10, 11, 25, 32, 33, 37 with R-P-31, R-A9, R-A10, and P-34 to P-38). The
-     twelve questions are in its list "Decided by the owner, 2026-12-06", with the three earlier decisions.
-   - Reworded for the two "no" answers: R-INV-08, R-INV-10, R-INV-11, R-INV-25, R-INV-33, R-INV-37, P-34, P-36 and
-     P-38. Holes run to H-36; of H-15 to H-36 none is open. H-29 (lines written inside the request) and H-35 (consent
-     read once in the claim round) are closed in the code.
-   - Every test, table row and live check it cites was checked by script to exist in the file named, again after the
-     rewording. Named in the page as having no test: the order of the checks in a send (404 before 401), a commit
-     whose answer is lost (P-35, R-INV-11), a result written after its lease ran out and two dispatchers at once
-     (P-38), a post that began before consent was withdrawn, on Postgres or live (P-34), and the delivery that waits
-     alone for its pace in a claim (H-26).
-   - The three Low findings of item 1 are in the page as limits: P-38 "Not promised", H-36 and R-INV-11.
+2. **The approved wording is applied and the proofs are written (2026-12-06); the five places they found are
+   decided (2026-12-07).**
+   - Applied to `docs/rules/invariants.md`: the rewordings on INV-06, 07, 08, 10, 11, 25, 32, 33, 37, P-31, A9 and
+     A10 (each says "Reworded 2026-12-06" or "Added 2026-12-06"), and P-34 to P-38 as section N. 75 rules now. The
+     fifteen decisions are in "The owner's answers (2026-12-06)". `docs/rules/proposed.md` holds only what is open.
+   - Proofs, in `docs/rules/lean/`: `Credits.lean` (P-35, P-36, P-37) and `Deliveries.lean` (P-34, P-38, any number
+     of dispatchers) are new; `Registration.lean` has the callback scope (INV-06). All nine files check on Lean
+     4.36.0 with no error, warning, `sorry` or axiom of their own (32 + 51 + 40 + 59 + 32 + 21 + 48 + 54 + 38
+     `#print axioms` lines, about three minutes). The models are written from the code; `lean/README.md` says what
+     they leave out (among it: the consent check at the call, a publish's copies, doorman's own log lines, the caps,
+     the retry waits, real time).
+   - **Found while proving (`proposed.md`, H-37 to H-41), and decided by the maintainer on 2026-12-07: each is
+     accepted by changing the wording, with no code change.** The approved words are in `docs/rules/invariants.md`
+     (INV-06, INV-25, P-34, P-38); `proposed.md`, `lean/README.md` and two Lean docstrings say so. No theorem
+     changed.
+     - H-37, INV-06: a failed registration that found a callback scope left over by an earlier failed clean-up
+       removes it. The rule now says such a scope may be gone.
+     - H-38, P-34: the reads before a post are made one after another. The rule now says a disable or a withdrawal
+       stops the post when it is committed before the reads begin and not undone before its own read is made.
+     - H-39, INV-25: a claim round or a sweep cancels on what it read earlier. The rule now says a delivery accepted
+       after consent was put back, but before that claim or sweep cancels, may be cancelled too, and is refunded.
+     - H-40, P-38: the clean-up clears the `key` of a delivery older than 24 hours, a `delivering` one too. The rule
+       now speaks of the status, attempts, lease and payload, and says the clean-up may clear the `key`.
+     - H-41, P-34: the 45 seconds are of doorman's decision to post. The rule now says a process that stalls after
+       deciding can send later.
+   - P-35, P-36 and P-37 are proved as worded. Not proved, tests only: INV-11's doorman lines, INV-33, INV-37 but
+     for "a payload is stored only while its delivery is not final".
+   - The gate passes on this tree: 2618 server tests, 558 SDK tests, `mkdocs build --strict`.
 3. **Maintainer decisions, answered 2026-12-06.** All three are in the design, marked "owner, 2026-12-06".
    - Storage: a payload is removed as soon as its delivery is final (`delivered`, `failed`, `expired`, `cancelled`),
      in the statement that makes it final; the record is still kept 30 days. Built. The sweep's payload step stays
@@ -69,8 +84,8 @@ answers are built, committed (`7b0786d`) and have had a live run:
      above its capacity. No code change; a test now pins it.
    - Deployment warning, not a question: `compose.yaml` sets `ALLOW_LOCAL_CALLBACKS=true` (development only;
      production must not).
-4. After the proofs: the full gate again, an audit by fresh reviewers, `xarch check --strict`, and the
-   maintainer runs `xarch review` themselves.
+4. Next: the final review. H-37 to H-41 are decided (2026-12-07), so nothing waits on the maintainer before it: an
+   audit by fresh reviewers, `xarch check --strict`, and the maintainer runs `xarch review` themselves.
 
 Deferred minors (can wait): `wait_for` docstring; count per create; SDK nits; port and label rules; clock leeway and
 `hash(Delivery)`; anycast blocks and NAT64 in the address check; `list` annotations on Python 3.14+; weak tests in the
