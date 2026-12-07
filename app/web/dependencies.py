@@ -10,12 +10,16 @@ from app.modules.apps.contract import (
     AppId,
     Authenticate,
     AuthenticateOperator,
+    GiveBack,
     Limited,
+    Passed,
     Refused,
     Throttle,
     Unreachable,
 )
+from app.modules.credits.application.controller import CreditsController
 from app.modules.logs.application.controller import LogsController
+from app.modules.relay.application.controller import RelayController
 
 PER_ADDRESS = 1200
 PER_APP = 600
@@ -23,6 +27,7 @@ PER_ADDRESS_ENTRY = 10
 LOGS_PER_ADDRESS = 600
 LOGS_PER_APP = 300
 LISTINGS_PER_APP = 10
+CREDITS_PER_APP, CREDITS_PER_ADDRESS = 6000, 12000
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -39,6 +44,14 @@ def logs_controller(request: Request) -> LogsController:
     return request.app.state.logs
 
 
+def credits_controller(request: Request) -> CreditsController:
+    return request.app.state.credits
+
+
+def relay_controller(request: Request) -> RelayController:
+    return request.app.state.relay
+
+
 def token_of(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
     if credentials is None:
         raise HTTPException(401, "A bearer token is required.")
@@ -52,17 +65,30 @@ def limit(apps: AppsController, key: str, allowed: int, seconds: int = 60) -> No
 
 
 def per_change(request: Request, apps: AppsController, app: str, changes: int) -> None:
-    """A call with lists counts once for each change it makes, against the same limits as the calls one at a time:
-    the door counted one, so the rest is counted here, before anything is changed. Over the limit, the whole call is
-    refused and what it would have added is not kept. A call of more changes than one call may make is left for the
-    access module to refuse."""
-    extra = changes - 1
-    if extra <= 0 or changes > MOST_CHANGES:
+    """A call with lists counts once for each change it makes, against the same limits as the calls one at a time. A
+    call of more changes than one call may make is left for the access module to refuse."""
+    if changes <= MOST_CHANGES:
+        per_entry(request, apps, app, "", changes, PER_APP, PER_ADDRESS)
+
+
+def per_entry(request: Request, apps: AppsController, app: str, kind: str, entries: int, per_app: int, per_address: int) -> None:
+    """The door counted one, so the rest of a call's entries are counted here, against the app's and the address's
+    limits of that kind, before anything is done. Over a limit, the whole call is refused and nothing it would have
+    added is kept: a limit that refuses counts nothing, and what the app's limit counted before the address's refused
+    is given back, one at a time (at most `MOST_CHANGES` - 1, and only when the address's limit refuses)."""
+    extra = entries - 1
+    if extra <= 0:
         return
-    for key, allowed in ((f"app:{app}", PER_APP), (f"ip:{address_of(request)}", PER_ADDRESS)):
+    counted: list[tuple[str, int]] = []
+    for key, allowed in ((f"{kind}app:{app}", per_app), (f"{kind}ip:{address_of(request)}", per_address)):
         match apps.throttle(Throttle(key, allowed, 60, extra, counts_refused=False)):
             case Limited(retry_after):
+                for held, window in counted:
+                    for _ in range(extra):
+                        apps.give_back(GiveBack(held, window))
                 raise HTTPException(429, "Too many requests.", {"Retry-After": str(retry_after)})
+            case Passed(window):
+                counted.append((key, window))
 
 
 def address_of(request: Request) -> str:
@@ -88,6 +114,18 @@ def listing_app(request: Request, token: str = Depends(token_of), apps: AppsCont
 def logging_app(request: Request, token: str = Depends(token_of), apps: AppsController = Depends(apps_controller)) -> Admitted:
     """Log pushes are counted apart from checks and changes, so a noisy shipper cannot block either."""
     return _admit(apps, token, address_of(request), "logs-", LOGS_PER_ADDRESS, LOGS_PER_APP)
+
+
+def crediting_app(request: Request, token: str = Depends(token_of), apps: AppsController = Depends(apps_controller)) -> Admitted:
+    """Credit calls are counted apart from every other call, with limits ten times as high: an app may check a balance
+    before each action it takes."""
+    return _admit(apps, token, address_of(request), "credits-", CREDITS_PER_ADDRESS, CREDITS_PER_APP)
+
+
+def sending_app(request: Request, token: str = Depends(token_of), apps: AppsController = Depends(apps_controller)) -> Admitted:
+    """Sends are counted apart from every other call, so a flood of jobs cannot block checks or changes; each target of
+    a send is counted again once it is known (`per_entry`)."""
+    return _admit(apps, token, address_of(request), "send-")
 
 
 def _admit(apps: AppsController, token: str, address: str, kind: str, per_address: int = PER_ADDRESS, per_app: int = PER_APP) -> Admitted:

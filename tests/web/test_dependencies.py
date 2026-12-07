@@ -1,10 +1,10 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.modules.access.contract import Denied, Done
-from app.modules.apps.contract import Limited, Passed, Refused, Unreachable
+from app.modules.apps.contract import GiveBack, Limited, Passed, Refused, Unreachable
 
 
 @pytest.mark.parametrize(
@@ -62,6 +62,8 @@ def limits_only(prefix):
         pytest.param("list-app:billing", 10, "get", "/grants", True, id="listings by one app"),
         pytest.param("logs-ip:", 600, "post", "/logs", False, id="log pushes from an address, before the token is read"),
         pytest.param("logs-app:billing", 300, "post", "/logs", True, id="log pushes by one app"),
+        pytest.param("credits-ip:", 12000, "post", "/credits/take", False, id="credit calls from an address, before the token is read"),
+        pytest.param("credits-app:billing", 6000, "post", "/credits/take", True, id="credit calls by one app"),
     ],
 )
 def test_each_kind_of_caller_has_its_own_limit(client, prefix, allowed, method, path, authenticates):
@@ -80,6 +82,7 @@ BODIES = {
     "/registration-tokens": {"name": "billing"},
     "/apps": {"name": "billing", "redirect_uris": []},
     "/invitations": {"email": "Ana@Example.com"},
+    "/credits/take": {"amounts": {"ai": 1}},
     "/check": {
         "user_id": "00000000-0000-0000-0000-00000000000a",
         "permission": "invoice:view",
@@ -137,3 +140,25 @@ def test_the_api_description_is_open_and_counted_nowhere(client, path, shown):
     page = web.get(path, headers={"Authorization": ""})
     assert shown in page.text.lower()
     assert (web.app.state.apps.throttle.called, web.app.state.apps.authenticate.called) == (False, False)
+
+
+def test_a_list_call_the_address_refuses_gives_back_what_the_app_counted(client):
+    """The door counted one; the other two entries pass the app's limit, then the address's refuses: the app's two are
+    given back, so a refused call costs the app nothing more."""
+    web = client()
+    web.app.state.apps.throttle.side_effect = lambda counted: (
+        Limited(30) if counted.key.startswith("ip:") and counted.amount > 1 else Passed(120)
+    )
+    shown = web.post("/resources/invoice/delete", json={"ids": ["1", "2", "3"]})
+    assert shown.status_code == 429
+    assert web.app.state.apps.give_back.call_args_list == [call(GiveBack("app:billing", 120))] * 2
+    assert web.app.state.access.mock_calls == []
+
+
+def test_a_list_call_the_app_refuses_gives_nothing_back(client):
+    web = client()
+    web.app.state.apps.throttle.side_effect = lambda counted: (
+        Limited(30) if counted.key.startswith("app:") and counted.amount > 1 else Passed(120)
+    )
+    assert web.post("/resources/invoice/delete", json={"ids": ["1", "2", "3"]}).status_code == 429
+    web.app.state.apps.give_back.assert_not_called()

@@ -5,11 +5,11 @@ import pytest
 from app.kernel.errors import Unavailable
 from app.modules.apps.application.services.registration_service import NAMES_AND_TITLES
 from app.modules.apps.contract import InUse, Invalid, Missing, Refused, Unreachable, Update, Updated
-from app.modules.apps.domain.published import Branding
+from app.modules.apps.domain.published import Accept, Branding, Endpoint
 from tests.fakes.apps import FakeAppRepo, FakeIdentity, FakePermissionModel, FakeUsage
 from tests.fakes.locks import FakeLocks
 from tests.modules.apps.application.helpers import an_app, another_app, controller
-from tests.modules.apps.builders import BILLING, SECOND, a_branding, a_definition
+from tests.modules.apps.builders import BILLING, SECOND, a_branding, a_definition, a_relay
 
 ONLY_VIEWER = a_definition(roles={"viewer": ("invoice:view",)})
 
@@ -30,6 +30,30 @@ ONLY_VIEWER = a_definition(roles={"viewer": ("invoice:view",)})
             Update(BILLING, a_definition(branding=Branding(title="Monthly Reports"))),
             Invalid("The title 'Monthly Reports' is another app's name or title."),
             id="an update cannot take another app's title",
+        ),
+        pytest.param(
+            dict(apps=[an_app(a_relay())]),
+            Update(BILLING, a_relay(endpoints={"other": Endpoint("https://billing.example.com/other")})),
+            Invalid("The job 'print-label' names the endpoint 'jobs', which is not declared."),
+            id="an update that removes an endpoint an accept still names is invalid",
+        ),
+        pytest.param(
+            dict(apps=[an_app(a_relay(accepts={"print-label": Accept("jobs", ("crm",)), "refund": Accept("jobs")}))]),
+            Update(BILLING, a_relay(accepts={"print-label": Accept("jobs")}, publishes={})),
+            Updated(),
+            id="an update that removes a job name, an event or a listed app is taken",
+        ),
+        pytest.param(
+            dict(apps=[an_app()], allow_local_callbacks=True),
+            Update(BILLING, a_relay(endpoints={"jobs": Endpoint("http://billing:9100/hooks")})),
+            Updated(),
+            id="a plain HTTP endpoint on any host is taken where local callbacks are allowed",
+        ),
+        pytest.param(
+            dict(apps=[an_app()]),
+            Update(BILLING, a_relay(endpoints={"jobs": Endpoint("http://billing:9100/hooks")})),
+            Invalid("The endpoint 'jobs' is not an allowed address: use HTTPS on a public name, without wildcards or fragments."),
+            id="a plain HTTP endpoint is invalid elsewhere",
         ),
         pytest.param({}, Update(BILLING, a_definition()), Missing(), id="an unknown app is missing"),
         pytest.param(dict(apps=[an_app(disabled=True)]), Update(BILLING, ONLY_VIEWER), Refused(), id="a disabled app is refused"),

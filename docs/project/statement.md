@@ -27,7 +27,7 @@ instead would let one app change another's users or roles.
 - App / send its logs / they are readable in the same Grafana, under the app's name.
 - Operator / disable or re-enable an app, or renew its secret / one app is cut off alone.
 
-The first design for a delivery queue and credits is approved and not built (ADRs 0027 to 0032).
+The first design for a delivery queue and credits is approved and built (ADRs 0027 to 0032).
 
 ## Out of scope
 

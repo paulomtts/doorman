@@ -58,9 +58,12 @@ class FakeTokenRepo:
 
 
 class FakeIdentity:
-    def __init__(self, down=False, taken=(), held=()):
-        self.down, self.taken, self.held = down, set(taken), set(held)
+    """`scopes` holds the names of the apps whose callback scope exists; `scope_fails` refuses to make one."""
+
+    def __init__(self, down=False, taken=(), held=(), scope_fails=False):
+        self.down, self.taken, self.held, self.scope_fails = down, set(taken), set(held), scope_fails
         self.clients = {}
+        self.scopes = set()
         self.updated = []
 
     def create(self, definition):
@@ -80,6 +83,15 @@ class FakeIdentity:
     def set_enabled(self, client_uuid, enabled):
         self._up()
         self.clients[client_uuid] = enabled
+
+    def add_callback_scope(self, name):
+        self._up()
+        if self.scope_fails:
+            raise Unavailable()
+        self.scopes.add(name)
+
+    def remove_callback_scope(self, name):
+        self.scopes.discard(name)
 
     def renew_secret(self, client_uuid):
         self._up()

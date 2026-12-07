@@ -42,12 +42,13 @@ def controller(
     limiter=None,
     clock=None,
     token_repo=None,
+    allow_local_callbacks=False,
 ):
     repo, locks = repo or FakeAppRepo(apps), locks or FakeLocks()
     identity = identity or FakeIdentity()
     token_repo = token_repo or FakeTokenRepo({digest(token): ("billing", LATER) for token in tokens})
     models, usage = models or FakePermissionModel(), usage or FakeUsage()
-    registration = RegistrationService(repo, token_repo, identity, models, usage, FakeClock(NOW), False, locks)
+    registration = RegistrationService(repo, token_repo, identity, models, usage, FakeClock(NOW), False, allow_local_callbacks, locks)
     clock = clock or FakeClock(NOW)
     gate = GateService(repo, verifier or FakeTokenVerifier(), limiter or FakeRateLimiter(hits), clock, "doorman-operator")
     return AppsController(registration, OperationsService(repo, identity, locks, clock), gate)

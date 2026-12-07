@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted. Owner, 2026-12-05; consent and address rules were proposals and calls approved with the design. **Not
-built.** The new rule wording is still to be approved.
+Accepted. Owner, 2026-12-05; consent and address rules were proposals and calls approved with the design.
+**Built.** The new rule wording was approved on 2026-12-06 and 2026-12-07 and is in `docs/rules/invariants.md`.
 
 ## Context
 

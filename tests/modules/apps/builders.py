@@ -2,7 +2,7 @@ import base64
 import hashlib
 from datetime import UTC, datetime
 
-from app.modules.apps.contract import AppId, Branding, Definition
+from app.modules.apps.contract import Accept, AppId, Branding, Definition, Endpoint
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 LATER = datetime(2026, 1, 2, tzinfo=UTC)
@@ -25,11 +25,27 @@ def a_branding(title="Billing", logo=None, accent="#7e57c2", welcome="Pay invoic
 
 
 def a_definition(
-    name="billing", redirect_uris=("https://billing.example.com/callback",), resource_types=None, roles=None, home_url=None, branding=None
+    name="billing",
+    redirect_uris=("https://billing.example.com/callback",),
+    resource_types=None,
+    roles=None,
+    home_url=None,
+    branding=None,
+    endpoints=None,
+    accepts=None,
+    publishes=None,
 ):
     resource_types = {"invoice": ("view", "edit")} if resource_types is None else resource_types
     roles = {"viewer": ("invoice:view",), "editor": ("invoice:view", "invoice:edit")} if roles is None else roles
-    return Definition(name, redirect_uris, resource_types, roles, home_url, branding)
+    return Definition(name, redirect_uris, resource_types, roles, home_url, branding, endpoints or {}, accepts or {}, publishes or {})
+
+
+def a_relay(endpoints=None, accepts=None, publishes=None, **changes):
+    """A definition with an endpoint, a job it accepts and an event it publishes, each replaced when given."""
+    endpoints = {"jobs": Endpoint("https://billing.example.com/hooks/jobs")} if endpoints is None else endpoints
+    accepts = {"print-label": Accept("jobs")} if accepts is None else accepts
+    publishes = {"order-shipped": ("crm",)} if publishes is None else publishes
+    return a_definition(endpoints=endpoints, accepts=accepts, publishes=publishes, **changes)
 
 
 def digest(token):

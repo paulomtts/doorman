@@ -159,6 +159,18 @@ parts:
       never: environment
     tests: rendering
     routes/: "one file per route group; each calls module controllers"
+  worker/:
+    role: "the only place for loops that run without a request; each calls module controllers"
+    litmus: >-
+      Does it run on a timer or a thread instead of a request, and only ask a controller that was built elsewhere to
+      do the work, deciding nothing itself? If yes, it goes here. If it builds anything or starts the program, it
+      belongs in `bootstrap/`. If it decides what is due, valid or allowed, it belongs in the module. If it serves a
+      request, it belongs in `web/`.
+    imports:
+      may: [parts.controller, parts.contract, parts.kernel, parts.kernel-logic]
+    uses:
+      never: environment
+    tests: rendering
   bootstrap/:
     role: "composition root: binds ports to adapters, hands controllers to web/"
     litmus: >-

@@ -31,6 +31,8 @@ await doorman.items.grant("note", note_id, reader, "reader")
 - **Permissions** - Declare what you protect and which roles may do what, then ask `can` or `require`
 - **Grants on one item** - Share one note with one person, without giving them anything else
 - **Logs** - Your app's lines, sent by your own Alloy, show in the shared Grafana under your app's name
+- **Credits** - Named balances that refill over time; take some before an action, give them back or charge after
+- **Jobs and events** - Send a job to your app or another, or publish an event subscribed apps receive; doorman posts each to the receiver and retries
 
 ## Who does what
 
@@ -43,7 +45,8 @@ await doorman.items.grant("note", note_id, reader, "reader")
 flowchart LR
     Person["Person in a browser"] -->|signs in| Keycloak
     Person -->|uses| App["Your app + doorman-client"]
-    App -->|"sign-in, can?, items, invitations"| doorman
+    App -->|"sign-in, can?, items, invitations, credits, jobs"| doorman
+    doorman -.->|"jobs and events, by webhook"| App
     App -.->|logs, through its own Alloy| doorman
     doorman --> Keycloak
     doorman --> OpenFGA["OpenFGA: who may do what"]
@@ -69,6 +72,8 @@ flowchart LR
 - [Sign people in](guide/sign-in.md) - The session calls, production settings, several processes
 - [Items, permissions and members](guide/permissions.md) - Every call, one value or a list
 - [Logs](guide/logs.md) - JSON lines, your own Alloy, Grafana
-- [For operators](operators.md) - The stack, registration tokens, disabling apps, renewing secrets
+- [Credits](guide/credits.md) - Balances, refill, keys and limits
+- [Jobs and events](guide/jobs-and-events.md) - Sending, publishing, receiving, retries, paying and security
+- [For operators](operators.md) - The stack, the dispatcher, registration tokens, disabling apps, renewing secrets
 - [Python SDK](reference/python-client.md) - Errors, limits, and every class
 - [HTTP API](reference/http-api.md) - Every route, for apps in other languages

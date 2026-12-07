@@ -32,11 +32,12 @@ class RegistrationService:
         usage: Usage,
         clock: Clock,
         allow_local: bool,
+        allow_local_callbacks: bool,
         locks: Locks,
     ):
         self._apps, self._tokens, self._identity = apps, tokens, identity
         self._models, self._usage, self._clock = models, usage, clock
-        self._allow_local, self._locks = allow_local, locks
+        self._allow_local, self._allow_local_callbacks, self._locks = allow_local, allow_local_callbacks, locks
 
     def issue_token(self, name: str) -> tuple[str, datetime]:
         """A token registers one name, chosen by the operator: whoever gets hold of it cannot take another. None is issued
@@ -59,7 +60,7 @@ class RegistrationService:
         are taken, and it registers one app at most. A refusal or a failure after the claim undoes what was made and frees
         the token; a token for another name is refused and stays unused. The comparison is made before anything is made,
         and again under the shared lock as the app is saved."""
-        definition.check(self._allow_local)
+        definition.check(self._allow_local, self._allow_local_callbacks)
         digest = self._digest(token)
         if not self._tokens.claim(digest, definition.name, self._clock.now()):
             raise TokenRejected()
@@ -80,7 +81,7 @@ class RegistrationService:
         return app.definition
 
     def update(self, id: AppId, definition: Definition, issued_at: int) -> None:
-        definition.check(self._allow_local)
+        definition.check(self._allow_local, self._allow_local_callbacks)
         with self._locks.hold(id):
             self._apply(id, definition, issued_at)
 
@@ -124,13 +125,14 @@ class RegistrationService:
         credentials = self._identity.create(definition)
         store_id = None
         try:
+            self._identity.add_callback_scope(definition.name)
             store_id, model_id = self._models.create(definition)
             app = App(id, definition, credentials.client_uuid, credentials.service_account_id, store_id, model_id)
             with self._locks.hold(NAMES_AND_TITLES):
                 self._require_own_name_and_title(definition)
                 self._apps.save(app)
         except Exception:
-            self._undo(credentials.client_uuid, store_id)
+            self._undo(definition.name, credentials.client_uuid, store_id)
             raise
         return id, credentials.secret
 
@@ -139,13 +141,17 @@ class RegistrationService:
         definition.require_own_title(apps)
         definition.require_own_name(apps)
 
-    def _undo(self, client_uuid: str, store_id: str | None) -> None:
-        """The client goes even if the store cannot, so the name is free to register again."""
+    def _undo(self, name: str, client_uuid: str, store_id: str | None) -> None:
+        """The client goes even if the callback scope or the store cannot, so the name is free to register again; a
+        callback scope left behind is made again by the next registration of the name."""
         try:
-            if store_id:
-                self._models.delete(store_id)
+            self._identity.remove_callback_scope(name)
         finally:
-            self._identity.delete(client_uuid)
+            try:
+                if store_id:
+                    self._models.delete(store_id)
+            finally:
+                self._identity.delete(client_uuid)
 
     def _digest(self, token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()

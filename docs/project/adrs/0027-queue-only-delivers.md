@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Owner, 2026-12-05. **Not built.** Design:
+Accepted. Owner, 2026-12-05. **Built.** Design:
 [queue and credits](../../superpowers/specs/2026-12-05-queue-and-credits-design.md).
 
 ## Context

@@ -13,7 +13,7 @@
     app/modules/apps/adapters/jwt_token_verifier.py · verify (as "the claims, or none")
     app/modules/apps/application/services/registration_service.py · issue_token, register, _create, _undo
     app/modules/apps/adapters/db_token_repo.py · add, claim, release
-    app/modules/apps/adapters/keycloak_identity.py · create, delete
+    app/modules/apps/adapters/keycloak_identity.py · create, delete, add_callback_scope, remove_callback_scope
     app/modules/apps/adapters/openfga_permission_model.py · create, delete
     app/modules/apps/domain/published.py · check_name (as the predicate `reserved`)
 
@@ -81,7 +81,8 @@ def authenticateOperator (keysDown : Bool) (claims : Option Claims) (op : Name) 
 
 /-- **INV-01, INV-07.** Whoever is admitted as app `A` sent a verified token whose client is `A`; `A` is registered
 and not disabled; the token's subject is `A`'s own service account; and the token was issued after `A`'s cut-off.
-The app and the issue time handed on are the token's own: nothing else in the request names them. -/
+The app and the issue time handed on are the token's own: nothing else in the request names the app that acts. (A
+request may name a target app or a publisher, INV-07 as reworded 2026-12-06; the gate reads neither.) -/
 theorem inv01 {keysDown : Bool} {claims : Option Claims} {apps : Name → Option GApp} {A : Name} {iat : Nat}
     (h : authenticate keysDown claims apps = .admitted A iat) :
     keysDown = false ∧ ∃ c app, claims = some c ∧ c.azp = A ∧ c.iat = iat ∧ apps A = some app ∧
@@ -174,6 +175,8 @@ inductive Pc where
   | claimed (t : Tok) (n : Name)   -- `tokens.claim` answered true
   | got (t : Tok) (n : Name)       -- `apps.get` found no app of that name
   | made (t : Tok) (n : Name)      -- `identity.create` returned the new client
+  | scoped (t : Tok) (n : Name)    -- `identity.add_callback_scope` made the scope `callback-<name>`
+  | unscope (t : Tok) (n : Name)   -- `_undo` is to remove the callback scope
   | undo (t : Tok) (n : Name)      -- `_undo` is to delete the client
   | rel (t : Tok) (n : Name)       -- `tokens.release` is to run
   | dead                           -- the process died here
@@ -193,8 +196,11 @@ structure State where
   regs : Tok → Nat
   /-- Ghost: how many times an app row was written for this name. -/
   saves : Name → Nat
+  /-- Keycloak: is there a client scope `callback-<name>`. -/
+  scope : Name → Bool
 
-def init : State := ⟨fun _ => none, fun _ => none, fun _ => false, fun _ => .idle, fun _ => none, fun _ => 0, fun _ => 0⟩
+def init : State :=
+  ⟨fun _ => none, fun _ => none, fun _ => false, fun _ => .idle, fun _ => none, fun _ => 0, fun _ => 0, fun _ => false⟩
 
 /-- The safeguards. `reserved`: `Definition.check_name` refuses the name. -/
 structure Cfg where
@@ -228,9 +234,15 @@ inductive TAct where
   | kcConflict (t : Tok) (n : Name)             -- RG-4
   | kcFail (t : Tok) (n : Name)                 -- RG-5: nothing made, or made and removed again
   | kcLost (t : Tok) (n : Name)                 -- A7: the client is made, and doorman is told it failed
+  | scopeOk (t : Tok) (n : Name)                -- the callback scope is made; one left over is deleted and made again
+  | scopeFail (t : Tok) (n : Name)              -- the scope cannot be made: Keycloak is as it was
+  | scopeHalf (t : Tok) (n : Name)              -- the scope is made, and linking it to `doorman-callbacks` fails
+  | scopeGone (t : Tok) (n : Name)              -- one left over is deleted, and the new one cannot be made
   | fgaFail (t : Tok) (n : Name)                -- RG-6
   | save (t : Tok) (n : Name)                   -- RG-9
   | saveFail (t : Tok) (n : Name)               -- RG-7; or the shared lock is not had, or RG-10 under it (Names.lean)
+  | unscopeOk (t : Tok) (n : Name)              -- the callback scope is removed
+  | unscopeFail (t : Tok) (n : Name)            -- it cannot be removed: the clean-up goes on
   | undoOk (t : Tok) (n : Name)                 -- the client is deleted
   | undoFail (t : Tok) (n : Name)               -- RG-8
   | release (t : Tok) (n : Name)
@@ -264,14 +276,23 @@ def next (c : Cfg) (s : State) : Act → Option State
     | .kcFail t n => guard (s.procs x = .got t n) { s with procs := upd s.procs x (.rel t n) }
     | .kcLost t n =>
       guard (s.procs x = .got t n ∧ s.kc n = false) { s with kc := upd s.kc n true, procs := upd s.procs x (.rel t n) }
-    | .fgaFail t n => guard (s.procs x = .made t n) { s with procs := upd s.procs x (.undo t n) }
+    | .scopeOk t n => guard (s.procs x = .made t n) { s with scope := upd s.scope n true, procs := upd s.procs x (.scoped t n) }
+    | .scopeFail t n => guard (s.procs x = .made t n) { s with procs := upd s.procs x (.unscope t n) }
+    | .scopeHalf t n =>
+      guard (s.procs x = .made t n) { s with scope := upd s.scope n true, procs := upd s.procs x (.unscope t n) }
+    | .scopeGone t n =>
+      guard (s.procs x = .made t n) { s with scope := upd s.scope n false, procs := upd s.procs x (.unscope t n) }
+    | .fgaFail t n => guard (s.procs x = .scoped t n) { s with procs := upd s.procs x (.unscope t n) }
     | .save t n =>
-      guard (s.procs x = .made t n)
+      guard (s.procs x = .scoped t n)
         { s with apps := upd s.apps n (some t), maker := upd s.maker n none, regs := upd s.regs t (s.regs t + 1),
                  saves := upd s.saves n (s.saves n + 1),
                  tokens := upd s.tokens t ((s.tokens t).map (fun r => { r with holder := none })),
                  procs := upd s.procs x .idle }
-    | .saveFail t n => guard (s.procs x = .made t n) { s with procs := upd s.procs x (.undo t n) }
+    | .saveFail t n => guard (s.procs x = .scoped t n) { s with procs := upd s.procs x (.unscope t n) }
+    | .unscopeOk t n =>
+      guard (s.procs x = .unscope t n) { s with scope := upd s.scope n false, procs := upd s.procs x (.undo t n) }
+    | .unscopeFail t n => guard (s.procs x = .unscope t n) { s with procs := upd s.procs x (.undo t n) }
     | .undoOk t n =>
       guard (s.procs x = .undo t n) { s with kc := upd s.kc n false, maker := upd s.maker n none, procs := upd s.procs x (.rel t n) }
     | .undoFail t n => guard (s.procs x = .undo t n) { s with maker := upd s.maker n none, procs := upd s.procs x (.rel t n) }
@@ -307,10 +328,12 @@ theorem witness (c : Cfg) (xs : List Act) (p : State → Bool) (h : (run c init 
 
 /-- The attempt is between its claim and its release, for token `t` and name `n`. -/
 def holds (pc : Pc) (t : Tok) (n : Name) : Prop :=
-  pc = .claimed t n ∨ pc = .got t n ∨ pc = .made t n ∨ pc = .undo t n ∨ pc = .rel t n
+  pc = .claimed t n ∨ pc = .got t n ∨ pc = .made t n ∨ pc = .scoped t n ∨ pc = .unscope t n ∨ pc = .undo t n ∨
+    pc = .rel t n
 
 /-- The attempt has made the Keycloak client and not yet stored the app or deleted the client. -/
-def making (pc : Pc) (t : Tok) (n : Name) : Prop := pc = .made t n ∨ pc = .undo t n
+def making (pc : Pc) (t : Tok) (n : Name) : Prop :=
+  pc = .made t n ∨ pc = .scoped t n ∨ pc = .unscope t n ∨ pc = .undo t n
 
 /-- What a token's row says, if there is one. -/
 def nameOf (s : State) (t : Tok) : Option Name := (s.tokens t).map (·.name)
@@ -481,14 +504,18 @@ theorem inv05_issue {c : Cfg} {s s' : State} {t : Tok} {n : Name} (h : next c s 
 
 /-! ## 3. One registration that fails, taken alone -/
 
-/-- The ways one attempt can fail when the clean-up works: every row RG-3 to RG-7. -/
+/-- The ways one attempt can fail when the clean-up works: every row RG-3 to RG-7, and the callback scope that
+cannot be made, in each of its three ways. -/
 def cleanFailures (t : Tok) (n : Name) : List (List TAct) :=
   [[.getTaken t n, .release t n],                                             -- RG-3
    [.getFail t n, .release t n],                                              -- Postgres fails at the first read
    [.getFree t n, .kcConflict t n, .release t n],                             -- RG-4
    [.getFree t n, .kcFail t n, .release t n],                                 -- RG-5
-   [.getFree t n, .kcCreate t n, .fgaFail t n, .undoOk t n, .release t n],    -- RG-6
-   [.getFree t n, .kcCreate t n, .saveFail t n, .undoOk t n, .release t n]]   -- RG-7
+   [.getFree t n, .kcCreate t n, .scopeFail t n, .unscopeOk t n, .undoOk t n, .release t n],
+   [.getFree t n, .kcCreate t n, .scopeHalf t n, .unscopeOk t n, .undoOk t n, .release t n],
+   [.getFree t n, .kcCreate t n, .scopeGone t n, .unscopeOk t n, .undoOk t n, .release t n],
+   [.getFree t n, .kcCreate t n, .scopeOk t n, .fgaFail t n, .unscopeOk t n, .undoOk t n, .release t n],    -- RG-6
+   [.getFree t n, .kcCreate t n, .scopeOk t n, .saveFail t n, .unscopeOk t n, .undoOk t n, .release t n]]   -- RG-7
 
 /-- What the gate and a later registration can see: the app rows, the Keycloak clients, and each token's row less
 the ghost. -/
@@ -503,24 +530,54 @@ theorem upd_self {α : Type} (f : Nat → α) (k : Nat) (v : α) (h : f k = v) :
   funext x; simp [upd]; intro e; subst e; exact h.symm
 
 set_option maxHeartbeats 4000000 in
-/-- **INV-06.** An attempt that claims a token and then fails in any of the ways RG-3 to RG-7, with the clean-up and
-the release working, and nothing else happening meanwhile, leaves doorman, Keycloak and the token as they were before
-it began (the rule's wording): the same app rows (it stored no app; where the name was taken, RG-3, the app that holds
-it is still there), the same Keycloak clients (a client it made is deleted; where the name was held, RG-4, that client
-is still there), and the token unused again. -/
+/-- **INV-06.** An attempt that claims a token and then fails in any of the ways RG-3 to RG-7, or because its
+callback scope cannot be made, with the clean-up and the release working, and nothing else happening meanwhile,
+leaves doorman, Keycloak's clients and the token as they were before it began: the same app rows (it stored no app;
+where the name was taken, RG-3, the app that holds it is still there), the same Keycloak clients (a client it made
+is deleted; where the name was held, RG-4, that client is still there), and the token unused again. Of the callback
+scopes, every other name's is as it was; the scope of this name is as it was, or there is none. It is "none" where
+it was there before: see `inv06_scope` and `leftover_scope_removed_by_a_failed_registration`. -/
 theorem inv06 {res : Name → Bool} {s s' : State} {x : Thread} {t : Tok} {n : Name} {row : TokRow} {path : List TAct}
     (hp : path ∈ cleanFailures t n)
-    (hr : run (.real res) s ((.claim t n row :: path).map (.th x)) = some s') : sameVisible s s' := by
+    (hr : run (.real res) s ((.claim t n row :: path).map (.th x)) = some s') :
+    sameVisible s s' ∧ (∀ m, m ≠ n → s'.scope m = s.scope m) ∧ (s'.scope n = s.scope n ∨ s'.scope n = false) := by
   simp only [cleanFailures, List.mem_cons, List.mem_nil_iff, or_false] at hp
-  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   all_goals
-    simp [List.map, run, next, Option.bind_eq_some_iff, upd, Cfg.real] at hr
-    repeat (obtain ⟨_, ⟨hg, rfl⟩, hr⟩ := hr)
-    refine ⟨?_, ?_, ?_, ?_⟩
+    simp only [List.map, run, Option.bind_eq_some_iff] at hr
+    repeat (obtain ⟨_, hstep, hr⟩ := hr; simp only [next, guard_eq_some] at hstep; obtain ⟨hg, rfl⟩ := hstep)
+    simp only [Option.some.injEq] at hr
+    subst hr
+    refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_⟩
     · rfl
-    · funext m; by_cases em : m = n <;> simp_all [upd]
-    · funext y; by_cases ey : y = x <;> simp_all [upd]
-    · intro t'; by_cases et : t' = t <;> simp_all [upd, nameOf, usedOf]
+    · funext m; by_cases em : m = n <;> simp_all [upd, Cfg.real]
+    · funext y; by_cases ey : y = x <;> simp_all [upd, Cfg.real]
+    · intro t'; by_cases et : t' = t <;> simp_all [upd, nameOf, usedOf, Cfg.real]
+    · intro m em; simp [upd, em]
+    · simp [upd]
+
+/-- **INV-06, the callback scope.** The same, for a name that had no callback scope before the attempt began, which
+is every name but one whose scope an earlier clean-up could not remove: the callback scopes are exactly as they
+were, so a scope the attempt made is removed. -/
+theorem inv06_scope {res : Name → Bool} {s s' : State} {x : Thread} {t : Tok} {n : Name} {row : TokRow} {path : List TAct}
+    (hp : path ∈ cleanFailures t n)
+    (hr : run (.real res) s ((.claim t n row :: path).map (.th x)) = some s') (hnone : s.scope n = false) :
+    s'.scope = s.scope := by
+  obtain ⟨_, h1, h2⟩ := inv06 hp hr
+  funext m
+  by_cases em : m = n
+  · subst em; rcases h2 with e | e
+    · exact e
+    · rw [e, hnone]
+  · exact h1 m em
+
+/-- **INV-06, the callback scope, with anything else going on.** When the clean-up removes the scope, Keycloak holds
+no callback scope of that name. -/
+theorem inv06_scope_removed {c : Cfg} {s s' : State} {x : Thread} {t : Tok} {n : Name}
+    (hn : next c s (.th x (.unscopeOk t n)) = some s') : s'.scope n = false := by
+  simp only [next, guard_eq_some] at hn
+  obtain ⟨_, rfl⟩ := hn
+  simp
 
 /-- **INV-06, the token, with anything else going on.** When a failed attempt releases its token, the token is unused
 again, nobody holds it, and it has registered nothing. -/
@@ -530,7 +587,7 @@ theorem inv06_token {res : Name → Bool} {s s' : State} {x : Thread} {t : Tok} 
   have I := inv h
   simp only [next, guard_eq_some] at hn
   obtain ⟨hg, rfl⟩ := hn
-  obtain ⟨h1, h2, h3, _⟩ := I.held x t n (Or.inr (Or.inr (Or.inr (Or.inr hg))))
+  obtain ⟨h1, h2, h3, _⟩ := I.held x t n (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hg))))))
   have hr := I.reg t
   cases hrow : s.tokens t <;> simp_all [usedOf, holderOf, nameOf, upd] <;> omega
 
@@ -542,7 +599,7 @@ theorem inv06_name {res : Name → Bool} {s s' : State} {x : Thread} {t : Tok} {
   have I := inv h
   simp only [next, guard_eq_some] at hn
   obtain ⟨hg, rfl⟩ := hn
-  obtain ⟨_, hmk⟩ := I.client x t n (Or.inr hg)
+  obtain ⟨_, hmk⟩ := I.client x t n (Or.inr (Or.inr (Or.inr hg)))
   refine ⟨by simp, ?_⟩
   cases ha : s.apps n with
   | none => rfl
@@ -571,7 +628,7 @@ def res0 : Name → Bool := fun n => n == 0
 def row3 : TokRow := ⟨3, false, false, none⟩
 
 def registerRun (x : Thread) (t : Tok) : List Act :=
-  [th x (claim t 3 row3), th x (getFree t 3), th x (kcCreate t 3), th x (save t 3)]
+  [th x (claim t 3 row3), th x (getFree t 3), th x (kcCreate t 3), th x (scopeOk t 3), th x (save t 3)]
 
 /-- A registration succeeds; afterwards the same token is refused, and so is a token issued for a reserved name. -/
 theorem reach_registered : ∃ s, Reach (.real res0) s ∧
@@ -582,8 +639,8 @@ theorem reach_registered : ∃ s, Reach (.real res0) s ∧
 
 /-- INV-06's case: a registration fails at OpenFGA (RG-6), is cleaned up, and the same token then registers. -/
 theorem reach_failed_then_registered : ∃ s, Reach (.real res0) s ∧ (s.apps 3 == some 1 && s.regs 1 == 1) = true :=
-  witness _ ([issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (fgaFail 1 3),
-    th 0 (undoOk 1 3), th 0 (release 1 3)] ++ registerRun 7 1) _ (by decide)
+  witness _ ([issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (scopeOk 1 3),
+    th 0 (fgaFail 1 3), th 0 (unscopeOk 1 3), th 0 (undoOk 1 3), th 0 (release 1 3)] ++ registerRun 7 1) _ (by decide)
 
 /-- Every failure `inv06` speaks of can happen: the four that need nothing in place, from a fresh token; -/
 theorem clean_failures_happen :
@@ -607,7 +664,7 @@ unused, and the app row is written once. -/
 theorem reach_two_at_once : ∃ s, Reach (.real res0) s ∧
     (s.apps 3 == some 1 && s.saves 3 == 1 && usedOf s 2 == some false) = true :=
   witness _ [issue 1 3, issue 2 3, th 0 (claim 1 3 row3), th 1 (claim 2 3 row3), th 0 (getFree 1 3), th 1 (getFree 2 3),
-    th 0 (kcCreate 1 3), th 1 (kcConflict 2 3), th 1 (release 2 3), th 0 (save 1 3)] _ (by decide)
+    th 0 (kcCreate 1 3), th 1 (kcConflict 2 3), th 1 (release 2 3), th 0 (scopeOk 1 3), th 0 (save 1 3)] _ (by decide)
 
 /-- INV-05 with a death: the attempt dies after its claim; the token stays used and registers nothing. -/
 theorem reach_died : ∃ s, Reach (.real res0) s ∧
@@ -624,8 +681,8 @@ next attempt can only end in RG-4. -/
 theorem rg8_orphan_client : ∃ s, Reach (.real res0) s ∧
     (s.kc 3 && (s.apps 3).isNone && usedOf s 1 == some false &&
       (run (.real res0) s [th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3)]).isNone) = true :=
-  witness _ [issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (saveFail 1 3),
-    th 0 (undoFail 1 3), th 0 (release 1 3)] _ (by decide)
+  witness _ [issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (scopeOk 1 3),
+    th 0 (saveFail 1 3), th 0 (unscopeOk 1 3), th 0 (undoFail 1 3), th 0 (release 1 3)] _ (by decide)
 
 /-- **Keycloak does not answer the create.** Keycloak makes the client and the answer is lost (A7 allows it; so does
 a failure of the delete inside `KeycloakIdentity.create`). doorman never learns the client's ID, makes no clean-up
@@ -640,14 +697,38 @@ deleted, no app exists, the name is free, and the token stays used. -/
 theorem failed_release_keeps_token : ∃ s, Reach (.real res0) s ∧
     (!s.kc 3 && (s.apps 3).isNone && usedOf s 1 == some true && decide (s.procs 0 = .idle) &&
       (next (.real res0) s (th 0 (claim 1 3 ⟨3, true, false, none⟩))).isNone) = true :=
-  witness _ [issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (saveFail 1 3),
-    th 0 (undoOk 1 3), th 0 (releaseFail 1 3)] _ (by decide)
+  witness _ [issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (scopeOk 1 3),
+    th 0 (saveFail 1 3), th 0 (unscopeOk 1 3), th 0 (undoOk 1 3), th 0 (releaseFail 1 3)] _ (by decide)
+
+/-- **The callback scope cannot be removed.** The clean-up goes on: the client is deleted, no app exists, the token
+is unused and the name is free. The scope stays in Keycloak. -/
+def scopeLeft : List Act :=
+  [issue 1 3, th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (scopeOk 1 3), th 0 (saveFail 1 3),
+    th 0 (unscopeFail 1 3), th 0 (undoOk 1 3), th 0 (release 1 3)]
+
+theorem scope_left_when_it_cannot_be_removed : ∃ s, Reach (.real res0) s ∧
+    (s.scope 3 && !s.kc 3 && (s.apps 3).isNone && usedOf s 1 == some false) = true :=
+  witness _ scopeLeft _ (by decide)
+
+/-- The next registration of that name makes the scope again, and registers. -/
+theorem leftover_scope_is_made_again : ∃ s, Reach (.real res0) s ∧ (s.apps 3 == some 1 && s.scope 3 && s.kc 3) = true :=
+  witness _ (scopeLeft ++ registerRun 7 1) _ (by decide)
+
+/-- **A leftover scope may be gone (INV-06, as reworded 2026-12-07).** With that scope left over, a second
+registration of the name fails at OpenFGA and is cleaned up, every clean-up call working. Before it began Keycloak
+held the scope; after it, Keycloak holds none. It removed a scope that was there before it began (`proposed.md`,
+H-37, decided by the owner: the rule now says such a scope may be gone). -/
+theorem leftover_scope_removed_by_a_failed_registration : ∃ s, Reach (.real res0) s ∧
+    (s.scope 3 && (run (.real res0) s [th 0 (claim 1 3 row3), th 0 (getFree 1 3), th 0 (kcCreate 1 3), th 0 (scopeOk 1 3),
+      th 0 (fgaFail 1 3), th 0 (unscopeOk 1 3), th 0 (undoOk 1 3), th 0 (release 1 3)]).any
+        (fun s' => !s'.scope 3 && !s'.kc 3 && usedOf s' 1 == some false)) = true :=
+  witness _ scopeLeft _ (by decide)
 
 /-! ## Each safeguard is needed -/
 
 /-- Without the name in the claim: a token issued for name 3 registers name 4. INV-05 fails. -/
 theorem mutant_any_name : ∃ s, Reach { Cfg.real res0 with nameBound := false } s ∧ (s.apps 4 == some 1) = true :=
-  witness _ [issue 1 3, th 0 (claim 1 4 row3), th 0 (getFree 1 4), th 0 (kcCreate 1 4), th 0 (save 1 4)] _ (by decide)
+  witness _ [issue 1 3, th 0 (claim 1 4 row3), th 0 (getFree 1 4), th 0 (kcCreate 1 4), th 0 (scopeOk 1 4), th 0 (save 1 4)] _ (by decide)
 
 /-- Without the atomic claim (and the name still bound): two attempts both claim; one registers, the other finds the
 name taken and frees the token. The token has registered an app and is marked unused. The name binding and Keycloak
@@ -655,20 +736,20 @@ still keep it to one app; the next mutant shows what the atomic claim adds. -/
 theorem mutant_claim_not_atomic : ∃ s, Reach { Cfg.real res0 with atomicClaim := false } s ∧
     (s.regs 1 == 1 && usedOf s 1 == some false) = true :=
   witness _ [issue 1 3, th 0 (claim 1 3 row3), th 1 (claim 1 3 ⟨3, true, false, some 0⟩), th 0 (getFree 1 3), th 0 (kcCreate 1 3),
-    th 0 (save 1 3), th 1 (getTaken 1 3), th 1 (release 1 3)] _ (by decide)
+    th 0 (scopeOk 1 3), th 0 (save 1 3), th 1 (getTaken 1 3), th 1 (release 1 3)] _ (by decide)
 
 /-- Without the atomic claim and without the name: one token registers two apps. INV-05 fails. -/
 theorem mutant_claim_not_atomic_any_name : ∃ s, Reach { Cfg.real res0 with atomicClaim := false, nameBound := false } s ∧
     (s.regs 1 == 2 && s.apps 3 == some 1 && s.apps 4 == some 1) = true :=
   witness _ [issue 1 3, th 0 (claim 1 3 row3), th 1 (claim 1 4 ⟨3, true, false, some 0⟩), th 0 (getFree 1 3), th 1 (getFree 1 4),
-    th 0 (kcCreate 1 3), th 1 (kcCreate 1 4), th 0 (save 1 3), th 1 (save 1 4)] _ (by decide)
+    th 0 (kcCreate 1 3), th 1 (kcCreate 1 4), th 0 (scopeOk 1 3), th 1 (scopeOk 1 4), th 0 (save 1 3), th 1 (save 1 4)] _ (by decide)
 
 /-- If Keycloak did not refuse a second client of the same ID: two registrations at once for one name both store
 the app, the second over the first. INV-28 fails. This is why INV-28 "needs" Keycloak's refusal. -/
 theorem mutant_kc_not_unique : ∃ s, Reach { Cfg.real res0 with kcUnique := false } s ∧
     (s.saves 3 == 2 && s.apps 3 == some 2) = true :=
   witness _ [issue 1 3, issue 2 3, th 0 (claim 1 3 row3), th 1 (claim 2 3 row3), th 0 (getFree 1 3), th 1 (getFree 2 3),
-    th 0 (kcCreate 1 3), th 1 (kcCreate 2 3), th 0 (save 1 3), th 1 (save 2 3)] _ (by decide)
+    th 0 (kcCreate 1 3), th 1 (kcCreate 2 3), th 0 (scopeOk 1 3), th 1 (scopeOk 2 3), th 0 (save 1 3), th 1 (save 2 3)] _ (by decide)
 
 /-! ## What the proofs rest on -/
 
@@ -684,6 +765,11 @@ theorem mutant_kc_not_unique : ∃ s, Reach { Cfg.real res0 with kcUnique := fal
 #print axioms inv05_issue
 #print axioms name_taken_happens
 #print axioms inv06
+#print axioms inv06_scope
+#print axioms inv06_scope_removed
+#print axioms scope_left_when_it_cannot_be_removed
+#print axioms leftover_scope_is_made_again
+#print axioms leftover_scope_removed_by_a_failed_registration
 #print axioms inv28
 #print axioms reach_registered
 #print axioms reach_failed_then_registered

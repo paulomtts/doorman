@@ -8,6 +8,7 @@ email. Each step shows the code, then a **Why?** panel. When you are done you wi
 - `doorman.items`: `register`, `visible_to`, `can`, `grant`, `revoke`, `delete`
 - `doorman.require` and `doorman.members.invite`
 - `JsonFormatter`, and your own Alloy sending the app's logs to doorman
+- `doorman.jobs.send` and `doorman.deliveries.verify`: a job doorman delivers to your app
 
 Two people run commands here. The **operator** runs doorman and hands out registration tokens; the **app developer**
 (you) writes the app. On the local stack you are usually both, and the operator account is `demo`.
@@ -15,7 +16,7 @@ Two people run commands here. The **operator** runs doorman and hands out regist
 ```text
 examples/notes/
 ├── pyproject.toml   # Step 0
-├── app.py           # Steps 1, 3, 5, 6
+├── app.py           # Steps 1, 3, 5, 6, 8
 ├── Dockerfile       # Step 7
 └── compose.yaml     # Step 7
 ```
@@ -394,6 +395,51 @@ Sign in again at <http://localhost:9100/login>. To read the app's logs, open Gra
 
 ---
 
+## Step 8 — Hand work to a job
+
+Sharing a note can start work that should not hold up the answer, such as a notification. Send it as a job, and let
+doorman deliver it to your app. In `app.py`, add an endpoint and the job to the definition:
+
+```python title="app.py (the definition)"
+        branding=Branding(title="Notes", accent="#7e57c2"),
+        endpoints={"jobs": "http://notes:9100/hooks/jobs"},
+        accepts={"note-shared": "jobs"},
+```
+
+send the job at the end of `share`, before its `return`:
+
+```python title="app.py (in share)"
+    await doorman.jobs.send("notes", "note-shared", {"note": id})
+```
+
+and add the route doorman posts it to:
+
+```python title="app.py (at the end)"
+@app.post("/hooks/jobs", status_code=204)
+async def hook(request: Request) -> None:
+    delivery = await doorman.deliveries.verify(request.headers, await request.body())
+    logging.info("Delivery %s: %s from %s, attempt %s", delivery.id, delivery.name, delivery.sender, delivery.attempt)
+```
+
+Send the new definition, then rebuild:
+
+```sh
+uv run doorman update app:doorman
+docker compose up -d --build
+```
+
+Share a note again: `docker compose logs notes` shows the delivery's line.
+
+???+ question "Why a job, and why `verify`?"
+    doorman keeps the job and posts it to the endpoint, trying again while the app does not answer with a 2xx.
+    `verify` checks the callback token that comes with each delivery; anything else raises `Unauthenticated`, which
+    the exception handler answers with a 401. A delivery may arrive more than once, always with the same ID.
+    `http://notes:9100` is the container's name on
+    doorman's Docker network: the local stack allows plain HTTP there, a server does not
+    ([Jobs and events](../guide/jobs-and-events.md)).
+
+---
+
 ## Done
 
 Next:
@@ -401,4 +447,5 @@ Next:
 - [Sign people in](../guide/sign-in.md) - the session calls in full, production settings, several processes
 - [Items, permissions and members](../guide/permissions.md) - every call, and lists of values in one request
 - [Your app's definition](../guide/definition.md) - branding, settings, changing the definition later
+- [Jobs and events](../guide/jobs-and-events.md) - sending, publishing, receiving and retries
 - [Python SDK](../reference/python-client.md) - errors, limits and every class

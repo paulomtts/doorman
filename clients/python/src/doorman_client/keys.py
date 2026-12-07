@@ -1,4 +1,5 @@
-"""Checking a person's access token: Keycloak's signing keys, kept and refreshed, and the claims an app's token has."""
+"""Checking a person's access token, and doorman's callback token: Keycloak's signing keys, kept and refreshed, and the
+claims each has."""
 
 import logging
 import time
@@ -15,6 +16,8 @@ KEY_REFETCH_SECONDS = 30
 NO_KEYS_RETRY_SECONDS = 5
 KEY_MAX_AGE_SECONDS = 600
 MEMBER = "member"
+CALLBACKS = "doorman-callbacks"
+"""The client doorman calls apps back as."""
 logger = logging.getLogger("doorman_client")
 
 
@@ -32,18 +35,9 @@ class Keys:
     async def verify(self, token: str) -> Principal:
         """The person `token` speaks for; `Unauthenticated` or `NoAccess` otherwise."""
         current_user.set(None)
-        try:
-            key = await self._key(jwt.get_unverified_header(token).get("kid"))
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=["RS256"],
-                issuer=self._issuer or self._connection.realm_url,
-                audience=self._client_id,
-                options={"require": ["exp", "iss", "aud", "sub"]},
-            )
-        except (jwt.PyJWTError, DoormanError, KeyError, ValueError) as error:
-            raise Unauthenticated() from error
+        claims = await self._decode(token, ["exp", "iss", "aud", "sub"])
+        if claims is None:
+            raise Unauthenticated()
         if claims.get("typ") != "Bearer" or claims.get("azp") != self._client_id:
             raise Unauthenticated("Only an access token issued to this app is accepted.")
         roles = frozenset(claims.get("resource_access", {}).get(self._client_id, {}).get("roles", []))
@@ -51,6 +45,35 @@ class Keys:
             raise NoAccess()
         current_user.set(claims["sub"])
         return Principal(claims["sub"], roles, claims)
+
+    async def callback(self, token: str) -> None:
+        """Passes only a token Keycloak issued to `doorman-callbacks` for this app alone: RS256 by the realm's keys, its
+        issuer, unexpired, `aud` exactly this app (the text, or a list of only it), `azp` `doorman-callbacks` and `typ`
+        `Bearer`. Anything else is `Unauthenticated`, which neither holds nor chains the token."""
+        claims = await self._decode(token, ["exp", "iss", "aud"])
+        if claims is None:
+            raise Unauthenticated("The callback token is not valid.")
+        if claims.get("aud") not in (self._client_id, [self._client_id]):
+            raise Unauthenticated("The callback token is not for this app alone.")
+        if claims.get("azp") != CALLBACKS or claims.get("typ") != "Bearer":
+            raise Unauthenticated("The callback token was not issued to doorman for callbacks.")
+
+    async def _decode(self, token: str, required: list[str]) -> dict | None:
+        """The claims of a token signed RS256 by the realm's keys, from its issuer, unexpired, whose audience includes
+        this app, with every claim in `required`; `None` for anything else, whatever the token holds. Nothing is
+        raised from here, so no error can chain the token."""
+        try:
+            key = await self._key(jwt.get_unverified_header(token).get("kid"))
+            return jwt.decode(
+                token,
+                key,
+                algorithms=["RS256"],
+                issuer=self._issuer or self._connection.realm_url,
+                audience=self._client_id,
+                options={"require": required},
+            )
+        except (jwt.PyJWTError, DoormanError, KeyError, TypeError, ValueError):
+            return None
 
     async def issuer(self) -> str:
         """The issuer: the one given, else what the realm publishes, asked once. Browser-facing addresses start here."""

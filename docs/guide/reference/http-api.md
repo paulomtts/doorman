@@ -29,7 +29,14 @@ curl -X POST http://localhost:8000/apps -H "Authorization: Bearer $TOKEN" -H 'Co
 ```
 
 The answer holds `client_id` and `client_secret`. **The secret is shown once.** The fields follow
-[Your app's definition](../guide/definition.md); `branding.logo` is a `data:` URI.
+[Your app's definition](../guide/definition.md); `branding.logo` is a `data:` URI. Endpoints, jobs and events are
+written as objects:
+
+```json
+"endpoints": {"jobs": {"url": "https://billing.example.com/hooks/jobs", "pace": null}},
+"accepts": {"refund": {"endpoint": "jobs", "from_apps": ["shop"]}},
+"publishes": {"invoice-paid": ["crm"]}
+```
 
 ## Sign in and verify
 
@@ -61,6 +68,27 @@ All with the app's own token; a person's token is refused.
 | `GET /grants` | Every grant on the app's items: `resource_type`, `resource_id`, `user_id`, `role` |
 | `GET /apps/self` / `PUT /apps/self` | The definition as last registered or updated; changing it. Removing something in use is refused |
 | `POST /logs` | Log lines from the app's own Alloy ([Logs](../guide/logs.md)) |
+| `PUT /credits` `{names, capacity, refill?, start?}` | Makes up to 100 balances, or sets the settings of those that exist. `refill` is `{"mode": "never"}`, `{"mode": "steady", "amount", "per"}`, or `{"mode": "daily"}`, `"weekly"` or `"monthly"` ([Credits](../guide/credits.md)) |
+| `POST /credits/take` `{amounts, key?}` | `amounts` is `{name: amount}`, up to 100. `{"ok", "left": {name: amount}, "retry_after"}`: all taken, or none |
+| `POST /credits/give` / `charge` `{amounts, key?}` | Adds (never above the capacity) or subtracts (below zero if need be). `{"left": {name: amount}}` |
+| `POST /credits/read` `{names}` | `{"balances": [{name, amount, capacity, refill}]}`, in the order named |
+| `GET /credits?prefix=&after=` | 100 balances a page, in name order: `{"balances": [...], "next": "…" or null}` |
+| `POST /credits/delete` `{names}` | Removes each balance named; a missing one is passed over |
+| `POST /jobs` `{to, name, payload, max_wait?, spend?, key?}` | One job for each app in `to` (one or up to 100): `{"ids": {app: id}, "charged": {name: amount}}` ([Jobs and events](../guide/jobs-and-events.md)) |
+| `POST /events/{event}` `{payload, max_wait?, spend?, key?}` | Publishes the app's own event: `{"id", "copies", "skipped", "charged"}` |
+| `PUT /subscriptions` `{events, endpoint}` | Subscribes to up to 100 events, each `<publisher>.<event>`, at one of the app's endpoints |
+| `POST /subscriptions/remove` `{events}` | Ends up to 100 subscriptions |
+| `GET /subscriptions` | `{"subscriptions": [{event, endpoint}]}` |
+| `GET /deliveries/{id}` | One delivery the app sent: `id`, `kind`, `to`, `name`, `status`, `attempts`, `http_status`, `publication` |
+| `POST /deliveries/read` `{ids}` | Up to 100 of them: `{"deliveries": [...]}`, in the order named |
+| `GET /deliveries?status=&publication=&after=` | What the app sent, 100 a page, in ID order: `{"deliveries": [...], "next": "…" or null}`. With `publication=`, an event's copies, each with the subscriber it went to in `to` |
+| `POST /deliveries/cancel` `{ids}` | Cancels each that is still `pending`: `{"cancelled": [ids]}` |
+
+Credits, jobs and events also answer 404 for a balance the app does not hold (take, give, charge, read), for an app
+that does not exist or does not accept the job from the sender, for an event the app may not hear, and for reading a
+delivery it did not send; 402 when a balance in `spend` is short, with `Retry-After` when it will refill; 413 for a
+payload over 64 KiB; 422 for an event the publisher does not list, an endpoint the app does not declare, or a value
+out of range; 429 when the receiver has too many deliveries waiting.
 
 Operators only: `POST /registration-tokens` `{name}`, `POST /apps/{app}/disable`, `/enable`, `/secret`.
 
@@ -96,6 +124,19 @@ Items come in order of their IDs, at most `limit` (1 to 100, 100 by default) a p
 asked for, so an item added meanwhile shows on a later page if its ID comes after the last one read. A page asks
 OpenFGA about its own items only (in batches of 50), and reads at most one more ID than it holds.
 
+### Deliveries to your app
+
+doorman delivers a job or an event's copy as one `POST` to the endpoint, with `Content-Type: application/json`:
+
+```text
+Authorization: Bearer <a callback token>
+{"id": "…", "kind": "job", "sender": "shop", "name": "refund", "payload": {…}, "attempt": 1}
+```
+
+`kind` is `job` or `event`; for an event, `sender` is the publisher and `name` the event. Answer any 2xx within 10
+seconds. **Check the token** as [Jobs and events](../guide/jobs-and-events.md#security) says (six checks), and answer
+401 to anything that fails them. The body is not signed.
+
 ## Limits
 
 Per app, each counted apart: 600 requests a minute; 600 permission checks a minute (each page of `/check/list` is one);
@@ -104,6 +145,33 @@ times a minute and 10 times a day (case and a `+tag` ignored).
 
 Each client address has its own counters too: 1,200 a minute each for checks, listings and the rest, and 600 a minute
 for log pushes. Registrations are limited to 10 a minute from one address.
+
+Credits, and jobs with events, are counted apart from all of these:
+
+| What | Per app | Per client address |
+|---|---|---|
+| Credit calls (each distinct balance named counts; a page of `GET /credits` counts once) | 6,000 a minute | 12,000 a minute |
+| Sends (each app in `to` counts) and publishes (one each) | 600 a minute | 1,200 a minute |
+
+Subscribing and unsubscribing count once for each distinct event, and `POST /deliveries/read` and
+`/deliveries/cancel` once for each distinct ID, against the app's 600 requests a minute and the address's 1,200;
+`GET /deliveries`, `GET /deliveries/{id}` and `GET /subscriptions` count there too, once each. Credit calls, and
+reading, listing and cancelling deliveries and listing subscriptions, are checked when the request arrives only: one
+that arrived just before a disable or a secret renewal may still be done just after. A send, a publish, a
+subscription and an unsubscription read the app again just before they write.
+
+| Jobs, events and credits | Limit |
+|---|---|
+| A payload | 64 KiB once encoded as compact UTF-8 JSON; over it, 413 |
+| `max_wait` | 1 to 604,800 seconds (7 days); 7 days when left out |
+| A `key` | 1 to 100 characters, remembered for 24 hours |
+| Waiting for one receiver | 1,000 from one sender, 10,000 in all: a send over it is refused (429), a subscriber over it is skipped by a publish |
+| Apps in one send, IDs, events or balances in one call, balances in one `spend` | 100 |
+| Subscriptions | 200 an app, unused ones included (422 past it) |
+| Balances | 1,000,000 an app (422 past it); a name 1 to 200 characters; a capacity 1 to 1,000,000,000,000 |
+| Attempts | 6, retried after 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours; each 10 seconds for the call, after at most 3 to look the name up |
+| In flight | 4 attempts at a time to one receiver; 20 per dispatcher process |
+| Kept | A payload until its delivery is final (`delivered`, `failed`, `expired` or `cancelled`); the delivery until 30 days after, an event's copy until every copy of its publish has been final for 30 days |
 
 - Over a limit, the answer is 429, with `Retry-After` saying when the window (a minute, or the UTC day) ends.
 - A call with lists counts once for each change, against the app's and the address's counters, and each address it

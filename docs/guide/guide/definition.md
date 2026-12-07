@@ -26,6 +26,9 @@ doorman = Doorman(Definition(
 | `resources` | Each item type with its actions. A permission is `"<type>:<action>"` |
 | `roles` | Each role with the permissions it gives. `member`, which everyone invited holds, is doorman's own and needs no declaring |
 | `branding` | Optional: how Keycloak's pages look for your app |
+| `endpoints` | Optional: where doorman delivers your jobs and events, each address by a name ([Jobs and events](jobs-and-events.md#1-declare-endpoints-jobs-and-events)) |
+| `accepts` | Optional: the jobs your app takes, each with its endpoint and the other apps that may send it |
+| `publishes` | Optional: the events your app publishes, each with the apps that may subscribe |
 
 ## Branding
 

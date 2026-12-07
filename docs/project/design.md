@@ -92,6 +92,7 @@ Each decision has a record in [adrs/](adrs/). The large ones:
 ## Open questions
 
 - Open holes in [proposed.md](../rules/proposed.md): H-6 to H-9.
-- The new and reworded rules for the queue and credits are not written or approved.
+- No app has a storage limit in the delivery queue or credits: records kept 30 days and credit keys kept 24 hours grow
+  with an app's calls, up to its rate limits. Accepted for now (owner, 2026-12-07); a limit comes later.
 - Server deployment is not designed beyond the outline in ADR 0011 and "Not done yet" in the
   [operators guide](../guide/operators.md).

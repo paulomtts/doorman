@@ -13,9 +13,18 @@ from pathlib import Path
 from fastapi.routing import APIRoute
 
 import app.web.routes
-from app.web.routes import health, logs, members, operator, registration, resources
+from app.web.routes import credits, health, logs, members, operator, registration, relay, resources
 
-ROUTERS = {"health": health, "logs": logs, "members": members, "operator": operator, "registration": registration, "resources": resources}
+ROUTERS = {
+    "credits": credits,
+    "health": health,
+    "logs": logs,
+    "members": members,
+    "operator": operator,
+    "registration": registration,
+    "relay": relay,
+    "resources": resources,
+}
 
 SDK_ROUTES = Path(__file__).parents[3] / "clients/python/src/doorman_client/routes.py"
 

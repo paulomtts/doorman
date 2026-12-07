@@ -517,7 +517,11 @@ theorem flagInv {s : State} (h : Reach .real s) : FlagInv s := by
   | init => exact ⟨by simp [init], by simp [init], by simp [init]⟩
   | step a hr hn ih => exact flagInv_step (lockInv hr) (enInv hr) ih hn
 
-/-! ## INV-10: a change writes only if nothing has cut it off -/
+/-! ## INV-10: a change writes only if nothing has cut it off
+
+This is INV-10's promise for roles, memberships, items, grants and the definition, which the rewording of 2026-12-06
+keeps as it was. The queue's own, weaker promises (a claimed delivery whose sender or receiver is disabled before
+the read made just before the post is not posted) are in Deliveries.lean. -/
 
 attribute [simp] cutLe_refl
 
@@ -870,7 +874,9 @@ theorem change_keeps_row {s s' : State} {t iat : Nat} (hw : next .real s (.th t 
   simp only [next, guard_eq_some] at hw; obtain ⟨_, rfl⟩ := hw; rfl
 
 /-- **INV-11.** When a push's lines go to Loki, either the app is enabled and the push's token is newer than the
-cut-off at that very moment, or the flag or the cut-off was written after this push was last checked (X9). -/
+cut-off at that very moment, or the flag or the cut-off was written after this push was last checked (X9). The push
+is the app's own, as INV-11 now says ("no push by the app"): doorman's own lines about deliveries are written
+whatever the app's state, and are not modelled. -/
 theorem inv11 {s s' : State} {t iat v : Nat} (h : Reach .real s) (hp : next .real s (.th t (.pSend iat v)) = some s') :
     (s.db.disabled = false ∧ newer iat s.db.cutOff = true) ∨ v < s.dbVer := by
   simp only [next, guard_eq_some] at hp

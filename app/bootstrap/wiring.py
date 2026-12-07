@@ -22,12 +22,26 @@ from app.modules.apps.application.controller import AppsController
 from app.modules.apps.application.services.gate_service import GateService
 from app.modules.apps.application.services.operations_service import OperationsService
 from app.modules.apps.application.services.registration_service import RegistrationService
+from app.modules.credits.adapters.db_balances import DbBalances
+from app.modules.credits.application.controller import CreditsController
+from app.modules.credits.application.services.balance_service import BalanceService
 from app.modules.logs.adapters.apps_data_quota import AppsDataQuota
 from app.modules.logs.adapters.db_senders import DbSenders
 from app.modules.logs.adapters.loki_batch_reader import LokiBatchReader
 from app.modules.logs.adapters.loki_log_store import LokiLogStore
 from app.modules.logs.application.controller import LogsController
 from app.modules.logs.application.services.intake_service import IntakeService
+from app.modules.relay.adapters.db_peers import DbPeers
+from app.modules.relay.adapters.db_queue import DbQueue
+from app.modules.relay.adapters.db_subscriptions import DbSubscriptions
+from app.modules.relay.adapters.http_callbacks import HttpCallbacks
+from app.modules.relay.adapters.keycloak_callback_tokens import KeycloakCallbackTokens
+from app.modules.relay.adapters.loki_outcomes import LokiOutcomes
+from app.modules.relay.application.controller import RelayController
+from app.modules.relay.application.services.dispatch_service import DispatchService
+from app.modules.relay.application.services.sending_service import SendingService
+from app.modules.relay.application.services.subscription_service import SubscriptionService
+from app.platform.callbacks import CallbackTokenClient, Webhooks
 from app.platform.keycloak import KeycloakAdmin
 from app.platform.loki import Loki
 from app.platform.openfga import OpenFga
@@ -37,7 +51,7 @@ from app.platform.tokens import TokenDecoder
 
 def build(
     settings: Settings, engine: Engine, clock: Clock, http: httpx.Client, locks: Locks
-) -> tuple[AppsController, AccessController, LogsController]:
+) -> tuple[AppsController, AccessController, LogsController, CreditsController, RelayController]:
     admin = KeycloakAdmin(
         http, settings.keycloak_url, settings.keycloak_realm, settings.keycloak_client_id, settings.keycloak_client_secret
     )
@@ -48,7 +62,15 @@ def build(
     )
     apps, identity = DbAppRepo(engine), KeycloakIdentity(admin)
     registration = RegistrationService(
-        apps, DbTokenRepo(engine), identity, OpenFgaPermissionModel(fga), DbUsage(engine), clock, settings.allow_local_redirects, locks
+        apps,
+        DbTokenRepo(engine),
+        identity,
+        OpenFgaPermissionModel(fga),
+        DbUsage(engine),
+        clock,
+        settings.allow_local_redirects,
+        settings.allow_local_callbacks,
+        locks,
     )
     gate = GateService(apps, JwtTokenVerifier(decoder), DbRateLimiter(engine), clock, settings.operator_client)
     catalogs, records, relations = DbCatalogs(engine), DbRecords(engine), OpenFgaRelations(fga)
@@ -58,6 +80,21 @@ def build(
         MembershipService(catalogs, directory, records, relations, locks, AppsQuotas(controller)),
         GrantsService(catalogs, directory, records, relations, locks),
     )
-    store = LokiLogStore(Loki(http, settings.loki_url))
+    loki = Loki(http, settings.loki_url)
+    store = LokiLogStore(loki)
     logs = LogsController(IntakeService(LokiBatchReader(), store, clock, DbSenders(engine), AppsDataQuota(controller)))
-    return controller, access, logs
+    credits = CreditsController(BalanceService(DbBalances(engine), clock))
+    tokens = CallbackTokenClient(http, settings.keycloak_url, settings.keycloak_realm, secret=None)
+    webhooks = Webhooks(None, settings.allow_local_callbacks)
+    return controller, access, logs, credits, build_relay(engine, clock, tokens, webhooks, loki)
+
+
+def build_relay(engine: Engine, clock: Clock, tokens: CallbackTokenClient, webhooks: Webhooks, loki: Loki) -> RelayController:
+    """The relay, for the API and for the dispatcher alike. The API gives a token client with no secret, so it never
+    holds the `doorman-callbacks` secret and asks Keycloak for no callback token, and webhooks with no client, which
+    make none as they never post: delivering is the dispatcher's. So is every line about a delivery: only the
+    dispatching side is given the log server."""
+    peers, queue, subscriptions, outcomes = DbPeers(engine), DbQueue(engine), DbSubscriptions(engine), LokiOutcomes(loki)
+    sending = SendingService(peers, queue, subscriptions, clock)
+    dispatch = DispatchService(peers, queue, subscriptions, KeycloakCallbackTokens(tokens), HttpCallbacks(webhooks), outcomes, clock)
+    return RelayController(sending, dispatch, SubscriptionService(peers, subscriptions))

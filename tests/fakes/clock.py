@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 
 class FakeClock:
@@ -7,3 +7,6 @@ class FakeClock:
 
     def now(self) -> datetime:
         return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += timedelta(seconds=seconds)

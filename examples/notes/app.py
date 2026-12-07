@@ -16,6 +16,8 @@ doorman = Doorman(
         resources={"note": ["read", "share", "delete"]},
         roles={"owner": ["note:read", "note:share", "note:delete"], "reader": ["note:read"]},
         branding=Branding(title="Notes", accent="#7e57c2"),
+        endpoints={"jobs": "http://notes:9100/hooks/jobs"},
+        accepts={"note-shared": "jobs"},
     )
 )
 handler = logging.StreamHandler()
@@ -83,6 +85,7 @@ async def share(id: str, email: str, user: User) -> dict:
     await doorman.require(user, "note:share", id)
     reader = await doorman.members.invite(email)
     await doorman.items.grant("note", id, reader, "reader")
+    await doorman.jobs.send("notes", "note-shared", {"note": id})
     return {"reader": reader}
 
 
@@ -97,3 +100,9 @@ async def delete(id: str, user: User) -> None:
     await doorman.require(user, "note:delete", id)
     await doorman.items.delete("note", id)
     notes.pop(id, None)
+
+
+@app.post("/hooks/jobs", status_code=204)
+async def hook(request: Request) -> None:
+    delivery = await doorman.deliveries.verify(request.headers, await request.body())
+    logging.info("Delivery %s: %s from %s, attempt %s", delivery.id, delivery.name, delivery.sender, delivery.attempt)

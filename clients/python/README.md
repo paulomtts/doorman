@@ -228,6 +228,55 @@ await doorman.members.remove([ana, bo])
 - If Keycloak, OpenFGA or the mail fails part-way, some changes may have been made: the `DoormanError` says so
   ("stopped part-way"), is not sent again by itself, and sending the same call again is safe.
 
+## Credits
+
+```python
+await doorman.credits.create("ai:user-42", capacity=100, refill=Steady(100, per=HOUR))  # safe at every start
+taken = await doorman.credits.take("ai:user-42", 3, key=request_id)  # Take(ok, left, retry_after)
+await doorman.credits.give("ai:user-42", 3)  # back, never above the capacity
+await doorman.credits.charge("ai:user-42", 40)  # whatever it holds: may go below zero
+balance = await doorman.credits.read("ai:user-42")  # Balance(name, amount, capacity, refill)
+page = await doorman.credits.list(prefix="ai:")  # one page of up to 100, in name order
+await doorman.credits.delete("ai:user-42")
+```
+
+Refill is `Never()`, `Steady(amount, per=seconds)` or `Reset(DAILY)` (`WEEKLY`, `MONTHLY`). Every call but `list`
+takes one name or a list of up to 100, and `take`, `give` and `charge` a mapping `{name: amount}`: all or none. A
+short `take` is `ok=False`, not an error; `take`, `give`, `charge` and `read` answer 404 for a name doorman does not
+hold. `list` returns one page: while a page holds 100, pass its last name as `after` for the next.
+
+## Jobs and events
+
+Declare where doorman delivers, which jobs the app takes and which events it publishes, in the definition:
+
+```python
+Definition(
+    name="shop",
+    ...,
+    endpoints={"jobs": "https://shop.example.com/hooks/jobs"},
+    accepts={"print-label": "jobs", "refund": Accept("jobs", from_apps=["billing"])},
+    publishes={"order-shipped": ["crm"]},  # the apps that may subscribe
+)
+```
+
+```python
+job = await doorman.jobs.send("shop", "print-label", {"order": 7}, key="label:7")  # Sent(id, charged)
+published = await doorman.events.publish("order-shipped", {"order": 7})  # Published(id, copies, skipped, charged)
+await doorman.events.subscribe("shop.order-shipped", endpoint="jobs")  # in crm; also unsubscribe, subscriptions
+status = await doorman.deliveries.get(job.id)  # DeliveryStatus; also list(status=, publication=) and cancel
+
+
+@app.post("/hooks/jobs")  # the endpoint
+async def hook(request: Request) -> Response:
+    delivery = await doorman.deliveries.verify(request.headers, await request.body())  # Delivery, or Unauthenticated
+    work.put_nowait(delivery)  # an asyncio.Queue your own task reads: answer 2xx within 10 seconds
+    return Response(status_code=204)
+```
+
+Delivery is at least once: a delivery may arrive again, always with the same `id`. `spend=` on `send` and `publish`
+takes credits from the sender's balances, and gives them back if nothing is delivered. `verify` checks the callback
+token; the body is not signed. The guide's "Jobs and events" page has the rest: statuses, retries, pace and security.
+
 ## Logs and health
 
 ```python
@@ -272,5 +321,10 @@ is escaped.
 
 600 checks (a list of permissions counts as one) and 600 changes a minute per app (each entry of a list counts), 10
 listings (`members.list`, `items.grants`) a minute, 3 invitations a minute and 10 a day per inbox, 200 invitations a
-day (each address of a list counts), 10 registrations a minute per address. `doorman_client.routes` lists every route
+day (each address of a list counts), 10 registrations a minute per address. Credit calls: 6,000 a minute per app, each
+distinct name counting once and a page of `list` once. Sends: 600 a minute per app, each app sent to counting once and
+a publish once. Subscribing, unsubscribing, and `deliveries.get` and `cancel` with a list count once per distinct event
+or ID, as changes. An app holds at most 1,000,000 balances and 200 subscriptions; stale subscriptions (their endpoint
+removed, or the publisher no longer listing the app) make no copy but still count: `unsubscribe` them. A payload is at
+most 64 KiB. `doorman_client.routes` lists every route
 with the method that calls it.

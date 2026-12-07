@@ -22,23 +22,31 @@ from pathlib import Path
 
 import httpx
 from doorman_client import (
+    DAY,
+    Balance,
     Definition,
+    DeliveryStatus,
     Doorman,
     DoormanError,
     Grant,
     LogLine,
     NotAllowed,
     Operator,
+    Published,
+    Reset,
+    Steady,
+    Subscription,
+    Take,
     Unauthenticated,
 )
 from doorman_client.settings import read_env_file
-from e2e import CALLBACK, DOORMAN, ENV, KEYCLOAK, REALM, admin_headers, in_loki, sign_in
+from e2e import CALLBACK, DOORMAN, ENV, KEYCLOAK, REALM, Receiver, admin_headers, in_loki, sign_in
 
 OUTSIDER = "00000000-0000-0000-0000-000000000001"
 
 failures: list[str] = []
 APP = """
-from doorman_client import Definition, Doorman
+from doorman_client import Accept, Definition, Doorman, Endpoint
 
 DEFINITION = Definition(
     name="{name}",
@@ -46,6 +54,13 @@ DEFINITION = Definition(
     home_url="http://localhost:9999/",
     resources={{"invoice": ["view", "edit"]}},
     roles={{"viewer": ["invoice:view"], "editor": ["invoice:view", "invoice:edit"]}},
+    endpoints={{
+        "jobs": "http://doorman:9200/ok",
+        "failing": "http://doorman:9200/fail",
+        "paced": Endpoint("http://notes:9100/hooks", pace="hooks"),
+    }},
+    accepts={{"print-label": "jobs", "reprint": "failing", "refund": Accept("paced", from_apps=["crm", "billing"])}},
+    publishes={{"order-shipped": ["crm", "billing", "{name}"]}},
 )
 doorman = Doorman(DEFINITION, doorman_url="{doorman}", realm_url="{realm}")
 """
@@ -142,6 +157,25 @@ async def sdk_calls(
     async with doorman:
         expect("the definition reads back as registered", await doorman.definition.read(), definition)
         expect("and matches the code", await doorman.definition.matches(), True)
+        held = await doorman.definition.read()
+        expect(
+            "endpoints, accepts and publishes read back",
+            (held.endpoints, held.accepts, held.publishes),
+            (definition.endpoints, definition.accepts, definition.publishes),
+        )
+        more = {**definition.endpoints, "more": "http://localhost:9999/hooks/more"}
+        added = Definition(
+            name,
+            definition.redirect_uris,
+            definition.resources,
+            definition.roles,
+            definition.home_url,
+            endpoints=more,
+            accepts=definition.accepts,
+            publishes=definition.publishes,
+        )
+        async with Doorman(added, doorman_url=DOORMAN, realm_url=REALM, env_file=folder / ".env") as changed:
+            expect("an endpoint added in code only no longer matches", await changed.definition.matches(), False)
         wider = Definition(
             name, definition.redirect_uris, definition.resources, {**definition.roles, "auditor": ["invoice:view"]}, definition.home_url
         )
@@ -220,6 +254,9 @@ async def sdk_calls(
         expect("remove_role and remove", (sorted(members[ana].roles), bo in members), (["member", "viewer"], False))
 
         await list_calls(doorman, operator, definition, name, person, user, run)
+        await credit_calls(doorman, run)
+        await job_calls(doorman, name)
+        await event_calls(doorman, name, run)
 
         marker = f"sdk-line-{run}"
         await doorman.logs.send([marker, LogLine(f"{marker} dated", datetime.now(UTC))], service="sdk")
@@ -367,6 +404,125 @@ async def isolation(doorman: Doorman, operator: Operator, definition: Definition
         await other.items.register("invoice", ["10", "11"])
         await other.items.delete("invoice", ["10", "11"])
         expect("its own items of the same IDs come and go apart", await doorman.items.can(ana, "invoice:edit", "10"), True)
+
+
+async def credit_calls(doorman: Doorman, run: str) -> None:
+    """Every `Credits` method, once, against the stack."""
+    credits, api, jobs = doorman.credits, f"sdk:{run}:api", f"sdk:{run}:jobs"
+    await credits.create([api, jobs], capacity=100, refill=Steady(10, per=DAY), start=10)
+    expect("credits.create, read back", await credits.read(api), Balance(api, 10, 100, Steady(10, per=DAY)))
+    expect("credits.take", await credits.take({api: 4, jobs: 1}, key=f"sdk-{run}"), Take(True, {api: 6, jobs: 9}, None))
+    await credits.give(api, 3)
+    expect("credits.give", (await credits.read(api)).amount, 9)
+    await credits.charge([api, jobs], 20)
+    expect("credits.charge goes below zero", [balance.amount for balance in await credits.read([api, jobs])], [-11, -11])
+    await credits.create(jobs, capacity=5, refill=Reset("weekly"))
+    expect(
+        "credits.list",
+        [(b.name, b.refill) for b in await credits.list(prefix=f"sdk:{run}:")],
+        [(api, Steady(10, per=DAY)), (jobs, Reset("weekly"))],
+    )
+    await credits.delete([api, jobs])
+    expect("credits.delete", (await credits.list(prefix=f"sdk:{run}:"), await refused(credits.read(api))), ([], 404))
+
+
+async def settled(doorman: Doorman, id: str, done: object, seconds: float = 30) -> DeliveryStatus:
+    """The delivery as `deliveries.get` reads it, once `done` says yes to it or `seconds` have passed."""
+    deadline = time.monotonic() + seconds
+    seen = await doorman.deliveries.get(id)
+    while not done(seen) and time.monotonic() < deadline:
+        await asyncio.sleep(0.25)
+        seen = await doorman.deliveries.get(id)
+    return seen
+
+
+async def job_calls(doorman: Doorman, name: str) -> None:
+    """`jobs.send` and every `Deliveries` method, against the stack: the app sends itself a job, a dispatcher delivers
+    it to a receiver inside doorman's container, and the receiver's request passes `verify`."""
+    payload = {"text": "ação ✓", "n": 1}
+    with Receiver() as receiver:
+        sent = await doorman.jobs.send(name, "print-label", payload)
+        expect("jobs.send answers one ID for one app, and charges nothing", (isinstance(sent.id, str), sent.charged), (True, {}))
+        seen = await settled(doorman, sent.id, lambda d: d.status == "delivered")
+        expect(
+            "deliveries.get: delivered on the first attempt, answered 204",
+            (seen.id, seen.kind, seen.to, seen.name, seen.status, seen.attempts, seen.http_status, seen.publication),
+            (sent.id, "job", name, "print-label", "delivered", 1, 204, None),
+        )
+        arrived = receiver.of(sent.id)
+        expect("the receiver got it once", len(arrived), 1)
+        if arrived:
+            delivery = await doorman.deliveries.verify({"Authorization": arrived[0]["authorization"]}, arrived[0]["body"])
+            expect(
+                "deliveries.verify reads what arrived, the payload as sent",
+                (delivery.id, delivery.kind, delivery.sender, delivery.name, delivery.payload, delivery.attempt),
+                (sent.id, "job", name, "print-label", payload, 1),
+            )
+            expect("verify refuses the same body without its token", await refused(doorman.deliveries.verify({}, arrived[0]["body"])), 401)
+
+        failing = await doorman.jobs.send(name, "reprint", key=f"reprint-{sent.id}")
+        again = await doorman.jobs.send(name, "reprint", key=f"reprint-{sent.id}")
+        expect("the same key sends once", again.id, failing.id)
+        seen = await settled(doorman, failing.id, lambda d: d.status == "pending" and d.attempts == 1, 20)
+        expect("a job answered 500 waits for its retry", (seen.status, seen.attempts, seen.http_status), ("pending", 1, 500))
+        expect("deliveries.cancel returns its ID", await doorman.deliveries.cancel(failing.id), [failing.id])
+        expect("and a second cancel nothing", await doorman.deliveries.cancel([failing.id]), [])
+        both = await doorman.deliveries.get([failing.id, sent.id])
+        expect(
+            "deliveries.get with a list reads each, in order",
+            [(d.id, d.status) for d in both],
+            [(failing.id, "cancelled"), (sent.id, "delivered")],
+        )
+        listed = [d.id async for d in doorman.deliveries.list(status="cancelled")]
+        expect("deliveries.list by status", (failing.id in listed, sent.id in listed), (True, False))
+        everything = [d.id async for d in doorman.deliveries.list()]
+        expect("deliveries.list holds both", {failing.id, sent.id} <= set(everything), True)
+
+
+async def event_calls(doorman: Doorman, name: str, run: str) -> None:
+    """Every `Events` method, against the stack: the app, listed for its own event, subscribes to it, publishes it, and
+    the copy arrives at its endpoint and passes `verify`; once unsubscribed, a publish makes no copy."""
+    heard, payload = f"{name}.order-shipped", {"text": "ação ✓", "run": run}
+    with Receiver() as receiver:
+        await doorman.events.subscribe(heard, endpoint="jobs")
+        expect("events.subscribe, read back by events.subscriptions", await doorman.events.subscriptions(), [Subscription(heard, "jobs")])
+        published = await doorman.events.publish("order-shipped", payload, key=f"ship-{run}")
+        expect(
+            "events.publish answers one copy, none skipped, nothing charged",
+            (published.copies, published.skipped, published.charged),
+            (1, 0, {}),
+        )
+        again = await doorman.events.publish("order-shipped", payload, key=f"ship-{run}")
+        expect("the same key publishes once", again, published)
+        copies = [d async for d in doorman.deliveries.list(publication=published.id)]
+        expect(
+            "deliveries.list(publication=) holds the copy",
+            [(d.kind, d.to, d.name, d.publication) for d in copies],
+            [("event", name, "order-shipped", published.id)],
+        )
+        if copies:
+            seen = await settled(doorman, copies[0].id, lambda d: d.status == "delivered")
+            expect("the copy is delivered", seen.status, "delivered")
+            arrived = receiver.of(copies[0].id)
+            expect("the endpoint got it once", len(arrived), 1)
+            if arrived:
+                delivery = await doorman.deliveries.verify({"Authorization": arrived[0]["authorization"]}, arrived[0]["body"])
+                expect(
+                    "deliveries.verify reads the event as published",
+                    (delivery.kind, delivery.sender, delivery.name, delivery.payload),
+                    ("event", name, "order-shipped", payload),
+                )
+        expect(
+            "subscribing to an event that does not exist is a 404",
+            await refused(doorman.events.subscribe(f"nobody-{run}.x", endpoint="jobs")),
+            404,
+        )
+        expect("publishing an event the definition does not list is a 422", await refused(doorman.events.publish(f"other-{run}")), 422)
+        await doorman.events.unsubscribe([heard, heard])
+        expect("events.unsubscribe", await doorman.events.subscriptions(), [])
+        after = await doorman.events.publish("order-shipped")
+        expect("and a publish then makes no copy", (after.copies, after.skipped), (0, 0))
+        expect("a publish answer is a Published", isinstance(after, Published), True)
 
 
 async def refused_type(call: object) -> type | None:

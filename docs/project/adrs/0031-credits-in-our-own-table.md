@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Owner, 2026-12-05. **Not built.**
+Accepted. Owner, 2026-12-05. **Built.**
 
 ## Context
 

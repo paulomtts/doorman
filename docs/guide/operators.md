@@ -24,54 +24,50 @@ This stack's own Alloy collects the logs of its containers, and of any container
 `doorman.logs=true`: in Grafana, `{service="doorman"}` or `{container="my-app-1"}`. Apps with their own Alloy push
 theirs instead ([Logs](guide/logs.md)).
 
+## Jobs and the dispatcher
+
+Jobs and events are delivered by the `dispatcher` service: the same image as doorman, run as
+`python -m app.bootstrap.dispatcher`, with no published port. The local stack runs two. It holds the secret of the
+realm's `doorman-callbacks` client, `DOORMAN_CALLBACKS_SECRET` in `.env`, with which it asks Keycloak for each
+receiver's callback token; the doorman API never holds it. Stopping it stops deliveries only: sends are still
+accepted and wait, and an app can still cancel what it sent, which gives back what a job spent. Nothing else is marked
+expired or cancelled, nothing else is given back, no record is removed, and no delivery line is written to the logs,
+until a dispatcher runs again.
+
+**`ALLOW_LOCAL_CALLBACKS`.** The bundled `compose.yaml` sets it to `true`, on `doorman` and on `dispatcher`, for
+local development: apps may then declare plain-HTTP endpoints on any host, such as a container on this Docker
+network, and the dispatcher no longer checks where a name points before it posts. Any real deployment must leave it
+unset. With it on, any registered app can point an endpoint at a service inside doorman's network (Postgres,
+Keycloak's admin, OpenFGA, Loki) or at another private address, and the dispatcher will post to it; and plain HTTP
+shows callback tokens and payloads to anyone on the way.
+
 ## Data made by an older version
 
-The realm (`deploy/keycloak/`) and the databases (`deploy/postgres/`) are created only on empty data, and doorman's
-tables only when missing. `docker compose down -v` deletes all data; the next start creates everything again. To keep
-the data instead, bring it up to date by hand, as below.
+The realm (`deploy/keycloak/`) and the databases (`deploy/postgres/`) are created only on empty data. doorman makes
+any table that is missing at start, but nothing reads the realm file again: a realm made before jobs and credits has
+no `doorman-callbacks` client, so every registration fails (503), and apps registered before have no callback scope,
+so nothing can be delivered to them. There is no migration. **Wipe the data once** before running this version on
+data made by an older one.
 
-### A realm made before branding and members-only sign-in
+A database made by a version from before 2026-12-06 that already has jobs and credits needs nothing done by hand:
+it lacks only the table `outcome_lines` (the log lines of cancels and of skipped subscribers, kept until a dispatcher
+writes them), no existing table changed, and doorman makes a missing table at start. Start doorman (the API) before
+the dispatcher, as `compose.yaml` does; `alembic check` then finds nothing to change.
 
-An older realm lacks the login theme, the `app-browser` and `app-reset-credentials` flows, and the client policy that
-sends every app through the first: every account can sign in to every app. Run this once, at the checkout's root, with
-the stack up on the new image (`docker compose up -d --build`):
-
-```sh
-uv run --project clients/python python deploy/keycloak/members_only.py
-```
-
-It signs in as Keycloak's administrator (`KEYCLOAK_ADMIN_PASSWORD` from `.env`) and adds only what is missing. It
-stops, changing nothing, if a flow or policy of the same name differs, and changes nothing when run again. Apps
-registered before it are covered at once.
-
-### `doorman-service` with "full scope allowed"
-
-In an older realm, doorman's own client keeps "full scope allowed", so its tokens carry every role it holds. To match
-the current realm, in the Keycloak admin console open Clients, `doorman-service`, "Client scopes",
-`doorman-service-dedicated`, "Scope": first add the six `realm-management` roles its service account holds, then turn
-"Full scope allowed" off. In the other order, every admin call is refused.
-
-### A database made by an older version
-
-`docker compose exec doorman /srv/.venv/bin/alembic check` says whether the tables match the code. If not, these
-statements bring a database from the first commit up to date, changing no data:
+The wipe deletes every app, account, role and grant: the `database` volume (`doorman_database` on the local stack) holds
+Keycloak's, doorman's and OpenFGA's data. Apps register again, and people are invited again.
 
 ```sh
-docker compose exec postgres psql -U keycloak -d doorman <<'SQL'
-ALTER TABLE apps ADD COLUMN IF NOT EXISTS cut_off BIGINT;
-ALTER TABLE rate_limit_hits ALTER COLUMN "window" TYPE BIGINT;
-ALTER TABLE registration_tokens ADD COLUMN IF NOT EXISTS name VARCHAR NOT NULL DEFAULT '';
-ALTER TABLE registration_tokens ALTER COLUMN name DROP DEFAULT;
-CREATE INDEX IF NOT EXISTS ix_rate_limit_hits_window ON rate_limit_hits ("window");
-ALTER TABLE apps ADD COLUMN IF NOT EXISTS disables BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE apps ALTER COLUMN disables DROP DEFAULT;
-CREATE INDEX IF NOT EXISTS ix_grants_holder ON grants (app_id, user_id, type, resource_id);
-SQL
+grep -q '^DOORMAN_CALLBACKS_SECRET=' .env || printf 'DOORMAN_CALLBACKS_SECRET=%s\n' "$(openssl rand -hex 24)" >> .env
+docker compose down
+docker volume rm doorman_database
+docker compose up -d --build
 ```
 
-The last one, the index `POST /check/list` reads, is the only change since that call was added: on a database that has
-everything else, run it alone. Registration tokens issued before tokens named their app register nothing: issue new
-ones.
+The first line adds the new secret to an older `.env`, without showing it. `docker compose down -v` instead deletes
+all four volumes: the logs (`loki-data`, `alloy-data`) and Grafana's (`grafana-data`) too. Stop the apps running on
+this stack's Docker network first (`docker compose down` in their folder), or the network cannot be removed. An app's
+`.env` keeps the secret of its old registration: remove its `DOORMAN_CLIENT_SECRET` line before `doorman register`.
 
 ## Let an app in
 
@@ -136,6 +132,9 @@ asyncio.run(main())
 
 Hand a renewed secret to the app's developer without printing it: the app and its Alloy need it, and a restart.
 
+Disabling an app cancels, within about 30 seconds, the jobs and event copies it sent that are still waiting, and
+returns their credits; what is sent to it waits while it is disabled, and may expire. Renewing a secret cancels nothing.
+
 **If an app's secret has leaked:** disable it, renew the secret, then enable it. Disabling first stops the holder at
 once, in doorman and in Keycloak, while the renewal may still wait for the app's lock. Then look at
 `await doorman.members.list()` and `await doorman.items.grants()` (as the app) for what the holder changed.
@@ -182,22 +181,40 @@ with its count of disables, the cut-off, and the registration tokens. These are 
 | The clock, which sets cut-offs and limit windows | Every copy's clock, and Keycloak's, must agree to the second |
 | Creating missing tables at start | Copies starting at once on an empty database may race; one fails and is restarted |
 
+Any number of dispatchers may run beside them. The queue lives in Postgres, and a dispatcher claims a delivery under a
+lock, so one delivery is taken by one dispatcher at a time.
+
+| Across every dispatcher | In each dispatcher process |
+|---|---|
+| At most 4 attempts in flight to one receiver | 20 threads, so at most 20 attempts in flight |
+| The sweep (the kept log lines, expiry, cancels, refunds, removing old records) runs in one at a time, every 30 seconds | Its own cache of callback tokens, each kept until a minute before it ends |
+| The log lines of cancels and of skipped subscribers wait in `outcome_lines`, each taken and written by one dispatcher | |
+| A receiver Keycloak gives no callback token waits a minute before it is tried again | A claim round visits receivers for at most about 5 seconds; while Keycloak does not answer, it ends after one |
+
+The API writes no line about a delivery to Loki; a dispatcher does. With no dispatcher running, `outcome_lines` holds
+at most about 10,000 rows: a request that adds one drops the oldest past that, unwritten. A row holds only the ID of
+a delivery or of a publication.
+
+A lease is a time written by the dispatcher that took the attempt, by its own clock, and read by the others, by
+theirs, to know when it ran out: **every dispatcher's clock must be synced** (NTP). One whose clock runs ahead puts
+back attempts still in flight, so their deliveries may be posted twice.
+
 ## Not done yet
 
 - **A server deployment**: HTTPS (Caddy), Keycloak in production mode, a real mail provider, backups, a password
   policy in the realm, a request size limit at the proxy, and the client address taken from the proxy (otherwise
   everyone shares the per-address limits).
-- **On a server**: `ALLOW_LOCAL_REDIRECTS` unset, the `doorman-operator` password sign-in turned off in favour of the
-  device flow, and the `demo` user removed.
+- **On a server**: `ALLOW_LOCAL_REDIRECTS` and `ALLOW_LOCAL_CALLBACKS` unset, the `doorman-operator` password sign-in
+  turned off in favour of the device flow, and the `demo` user removed.
 - **Log pushes from other machines**: `POST /logs` over HTTPS, with the token URL Alloy uses on Keycloak's public
   address.
 - **Database migrations**: Alembic is installed with no revisions (`alembic.ini`, `app/bootstrap/migrations/`, an
   empty `versions/`); tables are still created on first start, and a schema change means updating the local database
-  by hand. `env.py` reads `DATABASE_URL` and compares against `m0001_initial.TABLES`; `uv run alembic check` (or the
-  container command above) says whether the database matches. The first revision is generated
-  (`uv run alembic revision --autogenerate`) when going to production, and since the tables will already exist, the
-  database is marked as at it (`alembic stamp <revision>`, once `alembic check` finds nothing to change) instead of
-  running it.
+  by hand. `env.py` reads `DATABASE_URL` and compares against `m0001_initial.TABLES`; `uv run alembic check` (or
+  `docker compose exec doorman /srv/.venv/bin/alembic check`) says whether the database matches. The first revision
+  is generated (`uv run alembic revision --autogenerate`) when going to production, and since the tables will already
+  exist, the database is marked as at it (`alembic stamp <revision>`, once `alembic check` finds nothing to change)
+  instead of running it.
 - **Logs at scale**: pushed logs share Loki's one tenant and its 16 MiB/s ingestion limit with this machine's own.
   Each app may store 60 MiB a minute (1 MiB/s on average, up to twice that across a minute's boundary), so sixteen apps
   at full rate, or eight across a boundary, can crowd this machine's logs out. Not bounded yet: how many apps push at

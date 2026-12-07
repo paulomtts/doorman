@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Owner, 2026-12-05, on condition that a trial passed; it did. **Not built.**
+Accepted. Owner, 2026-12-05, on condition that a trial passed; it did. **Built.**
 
 ## Context
 

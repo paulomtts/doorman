@@ -50,6 +50,15 @@ async def test_a_person_without_a_role_here_is_refused(doorman, access):
     assert refused.value.status == 403
 
 
+async def test_a_key_id_that_is_not_text_is_refused_by_both_checks(doorman, monkeypatch):
+    """Today's PyJWT refuses such a header itself; one that did not would have the key lookup raise `TypeError`."""
+    monkeypatch.setattr("doorman_client.keys.jwt.get_unverified_header", lambda token: {"alg": "RS256", "kid": ["k1"]})
+    with pytest.raises(Unauthenticated):
+        await doorman.verify(a_token())
+    with pytest.raises(Unauthenticated):
+        await doorman.deliveries.verify({"Authorization": f"Bearer {a_token()}"}, "{}")
+
+
 async def test_forged_key_ids_do_not_refetch_the_keys_every_time(doorman, server):
     for number in range(5):
         with pytest.raises(Unauthenticated):
