@@ -118,7 +118,8 @@ class Deliveries:
             failed = [delivery async for delivery in doorman.deliveries.list(status="failed")]
             ```
 
-        doorman keeps a delivery for 30 days after it is final.
+        doorman keeps a delivery for 30 days after it is final, and an event's copy until every copy of its publish
+        has been final for 30 days.
         """
         params = {name: value for name, value in (("status", status), ("publication", publication)) if value is not None}
         seen: set[str] = set()

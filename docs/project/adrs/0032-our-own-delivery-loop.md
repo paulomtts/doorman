@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Owner, 2026-12-05. **Not built.** Supersedes [ADR 0028](0028-pgqueuer-for-delivery.md).
+Accepted. Owner, 2026-12-05. **Built.** Supersedes [ADR 0028](0028-pgqueuer-for-delivery.md).
 
 ## Context
 

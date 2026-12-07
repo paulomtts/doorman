@@ -92,6 +92,5 @@ Each decision has a record in [adrs/](adrs/). The large ones:
 ## Open questions
 
 - Open holes in [proposed.md](../rules/proposed.md): H-6 to H-9.
-- The new and reworded rules for the queue and credits are not written or approved.
 - Server deployment is not designed beyond the outline in ADR 0011 and "Not done yet" in the
   [operators guide](../guide/operators.md).

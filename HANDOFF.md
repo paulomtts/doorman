@@ -84,8 +84,25 @@ answers are built, committed (`7b0786d`) and have had a live run:
      above its capacity. No code change; a test now pins it.
    - Deployment warning, not a question: `compose.yaml` sets `ALLOW_LOCAL_CALLBACKS=true` (development only;
      production must not).
-4. Next: the final review. H-37 to H-41 are decided (2026-12-07), so nothing waits on the maintainer before it: an
-   audit by fresh reviewers, `xarch check --strict`, and the maintainer runs `xarch review` themselves.
+4. **The final review ran on 2026-12-07, with three fresh reviewers (correctness, security, what is written against
+   the code). No Critical or Important finding.**
+   - Correctness: no finding. Its limit: what only Postgres does under concurrency was judged by reading the code,
+     and no test runs two dispatchers.
+   - Written against the code: wording that had drifted from the code and the theorems (the guide, the HTTP
+     reference, an SDK docstring, the design, the ADRs' status, `lean/README.md`). Fixed in the same change as this
+     note; no behaviour and no theorem changed.
+   - Open for the maintainer:
+     - (a) Low, security. Records kept 30 days (publications, even one with no subscriber; jobs an app sends to
+       itself) and credit keys kept 24 hours have no storage quota per app, so one app at its rate limit can grow
+       the shared database by tens of millions of rows. Reproduced on SQLite for publications; the size is derived
+       from the limits, not measured.
+     - (b) P-34 in `docs/rules/invariants.md` says the connection is made in at most 3 seconds. Over HTTPS it can be
+       up to 3 more for the TLS handshake: `app/platform/callbacks.py` gives the connection 3 seconds, which the
+       HTTP library applies to the TCP connection and again to the handshake. The whole post is still bounded at
+       10 seconds. The guide and the design now say so; the rule's wording is the maintainer's to change.
+     - (c) ADR 0032's "Consequences" still says the wording of the profile's `worker/` part is to be approved. The
+       part is in the profile; only the maintainer can say it is approved.
+   - Next: the maintainer runs `xarch review`, merges, and deletes this file.
 
 Deferred minors (can wait): `wait_for` docstring; count per create; SDK nits; port and label rules; clock leeway and
 `hash(Delivery)`; anycast blocks and NAT64 in the address check; `list` annotations on Python 3.14+; weak tests in the

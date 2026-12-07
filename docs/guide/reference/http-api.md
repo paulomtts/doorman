@@ -171,7 +171,7 @@ subscription and an unsubscription read the app again just before they write.
 | Balances | 1,000,000 an app (422 past it); a name 1 to 200 characters; a capacity 1 to 1,000,000,000,000 |
 | Attempts | 6, retried after 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours; each 10 seconds for the call, after at most 3 to look the name up |
 | In flight | 4 attempts at a time to one receiver; 20 per dispatcher process |
-| Kept | A payload until its delivery is final (`delivered`, `failed`, `expired` or `cancelled`); the delivery until 30 days after |
+| Kept | A payload until its delivery is final (`delivered`, `failed`, `expired` or `cancelled`); the delivery until 30 days after, an event's copy until every copy of its publish has been final for 30 days |
 
 - Over a limit, the answer is 429, with `Retry-After` saying when the window (a minute, or the UTC day) ends.
 - A call with lists counts once for each change, against the app's and the address's counters, and each address it

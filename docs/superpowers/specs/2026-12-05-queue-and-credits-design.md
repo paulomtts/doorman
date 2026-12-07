@@ -1,7 +1,7 @@
 # A queue that delivers, and credits
 
-Status: **approved by the owner 2026-12-05**, proposals and calls included. Nothing is built. The new rule wording
-is still to be approved (see "Rules"). Three kinds of statement are kept apart: the owner's requirements and
+Status: **approved by the owner 2026-12-05**, proposals and calls included. It is built. The new rule wording was
+approved on 2026-12-06 and 2026-12-07 and is in `docs/rules/invariants.md` (see "Rules"). Three kinds of statement are kept apart: the owner's requirements and
 decisions (restated here in plain words and marked as the owner's), proposals the owner was shown but did not confirm
 **(proposal)**, and decisions made while writing this **(call)**. Proposals and calls are the owner's to overrule. The
 owner answered four questions on 2026-12-05; their answers, five changes they approved the same day, and one decision
@@ -205,8 +205,9 @@ whether a job is done is not doorman's concern **(proposal)**.
   failed attempt or a lost lease is not final and keeps its payload for the next attempt. The record stays 30 days.
 - **`max_wait` also counts between retries (call).** A job that failed once and is waiting is `pending` again, and
   expires like any other. The other reading (only before the first attempt) would let a retried job outlive its limit.
-- **An attempt fails** on anything but a 2xx within 10 seconds (3 to connect): a refusal to connect, a timeout, a
-  redirect, any other status **(call)**. The answer's body is not read. `Retry-After` is ignored **(call)**. The 10
+- **An attempt fails** on anything but a 2xx within 10 seconds: a refusal to connect, a timeout, a redirect, any
+  other status **(call)**. Within the 10 seconds, the connection may take at most 3, and over HTTPS the TLS handshake
+  at most 3 more. The answer's body is not read. `Retry-After` is ignored **(call)**. The 10
   seconds are for the call, after at most 3 to look the name up (owner, 2026-12-06): an attempt takes at most about
   13 seconds from start to result. An endpoint that cannot be called (its name does not resolve, or resolves to an
   inner address) is a failed attempt and counts; only the first address of a name is tried.
@@ -435,8 +436,8 @@ never a job without the charge.
 ## Rules, profile and deployment
 
 **Rules.** The owner approved on 2026-12-05 that the rules below and the architecture profile may change, so that one
-app reaches another only with that app's declared consent. The new wording is not written or approved yet: it is shown
-to the owner in the rules step, before any proof.
+app reaches another only with that app's declared consent. The new wording was approved on 2026-12-06 and 2026-12-07, before
+the proofs, and is in `docs/rules/invariants.md`.
 
 | Rule | Why it is touched |
 |---|---|

@@ -30,7 +30,9 @@ Jobs and events are delivered by the `dispatcher` service: the same image as doo
 `python -m app.bootstrap.dispatcher`, with no published port. The local stack runs two. It holds the secret of the
 realm's `doorman-callbacks` client, `DOORMAN_CALLBACKS_SECRET` in `.env`, with which it asks Keycloak for each
 receiver's callback token; the doorman API never holds it. Stopping it stops deliveries only: sends are still
-accepted, and wait or expire as usual.
+accepted and wait, and an app can still cancel what it sent, which gives back what a job spent. Nothing else is marked
+expired or cancelled, nothing else is given back, no record is removed, and no delivery line is written to the logs,
+until a dispatcher runs again.
 
 **`ALLOW_LOCAL_CALLBACKS`.** The bundled `compose.yaml` sets it to `true`, on `doorman` and on `dispatcher`, for
 local development: apps may then declare plain-HTTP endpoints on any host, such as a container on this Docker

@@ -134,9 +134,10 @@ async def hook(request: Request) -> Response:
 | `expired` | Waited longer than `max_wait`. Final |
 | `cancelled` | Dropped while pending. Final |
 
-- **An attempt fails** on anything but a 2xx within 10 seconds (3 to connect): a refused connection, a timeout, a
-  redirect, any other status. The answer's body is not read, and `Retry-After` is ignored. The 10 seconds are for
-  the call, after at most 3 to look the endpoint's name up: an attempt takes at most 13 seconds.
+- **An attempt fails** on anything but a 2xx within 10 seconds: a refused connection, a timeout, a redirect, any
+  other status. Within the 10 seconds, the connection may take at most 3, and over HTTPS the TLS handshake at most 3
+  more. The answer's body is not read, and `Retry-After` is ignored. The 10 seconds are for the call, after at most
+  3 to look the endpoint's name up: an attempt takes at most 13 seconds.
 - An endpoint that cannot be called (its name does not resolve, or resolves to an address that is not public) is a
   failed attempt, and counts as one of the six. Only the first address a name gives is tried.
 - **Six attempts.** The retries wait 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours: about 2 hours 36
@@ -168,7 +169,8 @@ An app reads and cancels only what it sent. `get` and `cancel` take one ID or a 
 page. Only a `pending` delivery can be cancelled. A cancel answers as soon as it is written; its line in the logs
 (below) is written afterwards. These calls, and `subscriptions()`, are checked when the request arrives only: one
 that arrived just before the app was disabled, or its secret renewed, may still be done just after. doorman removes a payload as soon as its delivery is final
-(`delivered`, `failed`, `expired` or `cancelled`), and the delivery itself 30 days later.
+(`delivered`, `failed`, `expired` or `cancelled`), and the delivery itself 30 days later; an event's copy only once
+every copy of its publish has been final for 30 days.
 
 ## Pay for a send
 
