@@ -3,7 +3,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.modules.relay.domain.delivery import Record, Waiting
+from app.modules.relay.domain.delivery import Record, Skip, Waiting
 from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 
@@ -28,6 +28,16 @@ class Publication:
     """The subscribers left out because their queue was full, by name. The publish's answer gives only how many;
     the publisher's log line for each skip names it."""
     charged: Mapping[str, int]
+
+
+@dataclass(frozen=True)
+class Lines:
+    """Lines the API kept for a dispatcher to write, as `Queue.lines` hands them out."""
+
+    cancelled: tuple[Record, ...]
+    """The deliveries a sender's cancel stopped, as they are now."""
+    skips: tuple[Skip, ...]
+    """The subscribers each publish left out because their queue was full."""
 
 
 class Claiming(Protocol):
@@ -141,7 +151,8 @@ class Queue(Protocol):
         back by `refund_publications` once every copy is `failed`, `expired` or `cancelled`, and never when one was
         delivered. A `(publisher, key)` seen in the last 24 hours returns that publish's answer, its skips included,
         and changes nothing: an answer whose ID is not `publication` is such a one. Takes the same `queue:` locks as
-        `accept`, so the caps are exact."""
+        `accept`, so the caps are exact. A publish that leaves a subscriber out keeps, in the same transaction, one
+        line for `lines` to hand out; one that answers an earlier publish's key keeps none."""
         ...
 
     def get(self, sender: str, ids: tuple[str, ...]) -> tuple[Record, ...]:
@@ -154,7 +165,18 @@ class Queue(Protocol):
         ...
 
     def cancel(self, sender: str, ids: tuple[str, ...], now: int) -> tuple[Record, ...]:
-        """Makes each of these IDs that `sender` sent and that is `pending` `cancelled`, and returns those it changed."""
+        """Makes each of these IDs that `sender` sent and that is `pending` `cancelled`, and returns those it changed.
+        In the same transaction it keeps one line for each it changed, for `lines` to hand out: the cancel writes to no
+        log server."""
+        ...
+
+    def lines(self, most: int) -> Lines:
+        """Takes up to `most` of the lines kept by `cancel` and `publish`, oldest first, and removes them, in one
+        transaction committed before it returns: each line is handed out once, to one caller (a line another
+        transaction holds is passed over, not waited for), and one handed out is not kept, whatever becomes of it. A
+        line whose delivery or publication is gone is dropped. No payload is kept with a line. At most about
+        `MOST_LINES_KEPT` are kept: the request that keeps one more removes the oldest unwritten, so they do not pile
+        up while no dispatcher takes them."""
         ...
 
     def due(self, now: int, limit: int) -> tuple[str, ...]:
@@ -179,6 +201,16 @@ class Queue(Protocol):
         nothing, when the row moved on: its lease ran out and it was put back, taken again or failed. A job made
         `failed` gives back what it spent, in the same transaction; a row already final gives back nothing. Tried
         again a few times over about two seconds while the database does not answer, then `Unavailable`."""
+        ...
+
+    def release(self, id: str, attempts: int, now: int) -> Record | None:
+        """Puts back an attempt that was not made, in one statement, only if the row is still `delivering` on attempt
+        `attempts`: `pending`, due at `now`, no lease, and its attempts one fewer, so the attempt is not counted and the
+        next one carries the same number. Its payload stays and nothing is given back. None, changing nothing, when the
+        row moved on. Tried once and never again, whatever the database answers: the holder of an attempt writes at
+        most one release, so a row taken again under the same number is never put back by its earlier holder. When it
+        raises `Unavailable` the release may or may not have been written; if not, the lease runs out and the attempt
+        counts."""
         ...
 
     def sweeping(self) -> AbstractContextManager[bool]:

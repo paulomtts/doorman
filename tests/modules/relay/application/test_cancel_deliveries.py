@@ -5,8 +5,10 @@ from unittest.mock import Mock
 import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
+from app.modules.relay.application.ports.queue import Lines
 from app.modules.relay.contract import CancelDeliveries, Cancelled, Rejected, Unreachable
 from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EXPIRED, FAILED
+from tests.fakes.relay import FakeQueue
 from tests.modules.relay.application.helpers import controller
 from tests.modules.relay.builders import a_record, an_id, records
 
@@ -50,25 +52,25 @@ def test_cancel_deliveries(given, when, then):
     assert controller(**given).cancel(when) == then
 
 
-def test_a_cancelled_delivery_is_recorded_once():
-    outcomes = Mock(spec=Outcomes)
-    relay = controller(records=ROWS, outcomes=outcomes)
+def test_a_cancelled_delivery_has_one_line_kept_for_a_dispatcher_and_the_request_writes_none():
+    queue, outcomes = FakeQueue(ROWS), Mock(spec=Outcomes)
+    relay = controller(queue=queue, outcomes=outcomes)
     relay.cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 8))))
     relay.cancel(CancelDeliveries("billing", (an_id(1),)))
-    outcomes.records.assert_called_once_with((a_record(1, status=CANCELLED),))
-    outcomes.record.assert_not_called()
-
-
-def test_every_delivery_a_cancel_stops_is_recorded_in_one_call():
-    """The cancel's request waits on the lines, so they go together, however many the cancel names."""
-    outcomes = Mock(spec=Outcomes)
-    relay = controller(records=records(100), outcomes=outcomes)
-    relay.cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 101))))
-    outcomes.records.assert_called_once_with(tuple(a_record(i, status=CANCELLED) for i in range(1, 101)))
-    outcomes.record.assert_not_called()
-
-
-def test_a_cancel_that_stops_nothing_records_nothing():
-    outcomes = Mock(spec=Outcomes)
-    controller(records=ROWS, outcomes=outcomes).cancel(CancelDeliveries("billing", (an_id(2), an_id(3))))
     assert outcomes.mock_calls == []
+    assert queue.lines(100) == Lines((a_record(1, status=CANCELLED),), ())
+    assert queue.lines(100) == Lines((), ())
+
+
+def test_every_delivery_a_cancel_stops_has_a_line_kept_and_the_request_waits_on_no_log_server():
+    """The cancel answers once its change is written: its lines are the dispatcher's to write, however many."""
+    queue, outcomes = FakeQueue(records(100)), Mock(spec=Outcomes)
+    answer = controller(queue=queue, outcomes=outcomes).cancel(CancelDeliveries("billing", tuple(an_id(i) for i in range(1, 101))))
+    assert (len(answer.ids), outcomes.mock_calls) == (100, [])
+    assert queue.lines(100) == Lines(tuple(a_record(i, status=CANCELLED) for i in range(1, 101)), ())
+
+
+def test_a_cancel_that_stops_nothing_keeps_no_line():
+    queue, outcomes = FakeQueue(ROWS), Mock(spec=Outcomes)
+    controller(queue=queue, outcomes=outcomes).cancel(CancelDeliveries("billing", (an_id(2), an_id(3))))
+    assert (outcomes.mock_calls, queue.lines(100)) == ([], Lines((), ()))

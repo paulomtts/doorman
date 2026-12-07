@@ -1,5 +1,5 @@
-"""Use case: one dispatcher at a time expires what waited too long, cancels what lost its consent, and forgets what
-is old."""
+"""Use case: one dispatcher at a time writes the lines the API kept for it, expires what waited too long, cancels what
+lost its consent, and forgets what is old."""
 
 from dataclasses import fields, replace
 from unittest.mock import Mock
@@ -7,12 +7,36 @@ from unittest.mock import Mock
 import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
-from app.modules.relay.contract import Attempt, Busy, ClaimDeliveries, Claimed, DeliverAttempt, SweepQueue, Swept, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, DELIVERING, EVENT, EXPIRED, FAILED, PENDING, Record, Subscription
+from app.modules.relay.application.services import dispatch_service
+from app.modules.relay.contract import (
+    Attempt,
+    Busy,
+    CancelDeliveries,
+    ClaimDeliveries,
+    Claimed,
+    DeliverAttempt,
+    PublishEvent,
+    SweepQueue,
+    Swept,
+    Unreachable,
+)
+from app.modules.relay.domain.delivery import (
+    CANCELLED,
+    DELIVERED,
+    DELIVERING,
+    EVENT,
+    EXPIRED,
+    FAILED,
+    JOB,
+    PENDING,
+    Record,
+    Skip,
+    Subscription,
+)
 from tests.fakes.clock import FakeClock
 from tests.fakes.relay import FakeCallbacks, FakeQueue, FakeSubscriptions
 from tests.modules.relay.application.helpers import EVERY_30_S, PEERS, balance, controller, queued
-from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, an_id
+from tests.modules.relay.builders import BILLING_URL, JOBS_URL, NOW, NOW_S, SHOP_ACCEPTS, SHOP_ENDPOINTS, a_peer, a_record, an_id, records
 
 PAST = NOW_S
 """An expiry that has come."""
@@ -259,15 +283,15 @@ def test_every_final_status_is_recorded_once_for_both_apps_and_never_the_payload
     queue = FakeQueue(
         queued=[
             queued(1, status=DELIVERING, attempts=1, lease=NOW_S + 30, payload=secret),
-            queued(2, status=DELIVERING, attempts=6, lease=NOW_S + 30, payload=secret),
+            queued(2, receiver="crm", status=DELIVERING, attempts=6, lease=NOW_S + 30, payload=secret),
             queued(3, expires_at=PAST, payload=secret),
             queued(4, sender="crm", payload=secret),
         ]
     )
     outcomes = Mock(spec=Outcomes)
     relay = controller(queue=queue, outcomes=outcomes, callbacks=FakeCallbacks({BILLING_URL: 204, JOBS_URL: 500}))
-    relay.deliver(DeliverAttempt(Attempt(an_id(1), "shop", 1, BILLING_URL, "token", secret, NOW_S + 60)))
-    relay.deliver(DeliverAttempt(Attempt(an_id(2), "shop", 6, JOBS_URL, "token", secret, NOW_S + 60)))
+    relay.deliver(DeliverAttempt(Attempt(an_id(1), "shop", 1, BILLING_URL, "token", secret, NOW_S + 60, JOB, "billing", "refund")))
+    relay.deliver(DeliverAttempt(Attempt(an_id(2), "crm", 6, JOBS_URL, "token", secret, NOW_S + 60, JOB, "billing", "refund")))
     relay.sweep(SweepQueue())
     calls = outcomes.record.call_args_list
     assert all(len(call.args) == 1 and not call.kwargs and isinstance(call.args[0], Record) for call in calls)
@@ -279,7 +303,7 @@ def test_every_final_status_is_recorded_once_for_both_apps_and_never_the_payload
         (an_id(4), CANCELLED),
     ]
     assert all(isinstance(one, Record) for one in every)
-    assert [(one.sender, one.receiver) for one in every] == [("billing", "shop")] * 3 + [("crm", "shop")]
+    assert [(one.sender, one.receiver) for one in every] == [("billing", "shop"), ("billing", "crm"), ("billing", "shop"), ("crm", "shop")]
     assert "payload" not in {field.name for field in fields(Record)}
     assert "never-logged" not in repr(calls) + repr(outcomes.records.call_args_list)
 
@@ -294,3 +318,64 @@ def test_the_sweep_expires_and_cancels_in_steps_each_recorded_in_one_call():
     assert queue.steps.count("expire") == 4
     assert queue.steps.count("cancel_route") == 3
     outcomes.record.assert_not_called()
+
+
+SHOP_PUBLISHES = (a_peer(publishes={"order-shipped": ("crm",)}), *PEERS[1:])
+TO_CRM = Subscription("shop", "order-shipped", "crm", "jobs")
+
+
+def test_the_sweep_writes_once_the_lines_a_cancel_and_a_publish_s_skip_left_for_it():
+    """The request kept them with its change and wrote none; the dispatcher writes them, and not a second time."""
+    queue, outcomes = FakeQueue([*records(2), a_record(3, receiver="crm")], most_waiting=1), Mock(spec=Outcomes)
+    relay = controller(peers=SHOP_PUBLISHES, queue=queue, outcomes=outcomes, subscribed=[TO_CRM])
+    relay.cancel(CancelDeliveries("billing", (an_id(1), an_id(2))))
+    published = relay.publish(PublishEvent("shop", "order-shipped", "{}"))
+    assert outcomes.mock_calls == []
+    relay.sweep(SweepQueue())
+    relay.sweep(SweepQueue())
+    outcomes.records.assert_called_once_with((a_record(1, status=CANCELLED), a_record(2, status=CANCELLED)))
+    outcomes.skipped.assert_called_once_with((Skip(published.id, "shop", "order-shipped", ("crm",)),))
+
+
+def test_the_lines_kept_are_written_500_at_a_time():
+    queue, outcomes = FakeQueue(), Mock(spec=Outcomes)
+    for start in range(1, 1201, 100):
+        queue.rows.update({record.id: record for record in records(100, start=start)})
+        controller(queue=queue).cancel(CancelDeliveries("billing", tuple(an_id(n) for n in range(start, start + 100))))
+    controller(queue=queue, outcomes=outcomes).sweep(SweepQueue())
+    assert [len(call.args[0]) for call in outcomes.records.call_args_list] == [500, 500, 200]
+    outcomes.skipped.assert_not_called()
+
+
+def test_a_sweep_writes_no_more_lines_than_may_be_kept_and_leaves_the_rest_to_the_next(monkeypatch):
+    monkeypatch.setattr(dispatch_service, "LINES_A_STEP", 2)
+    monkeypatch.setattr(dispatch_service, "MOST_LINES_KEPT", 4)
+    queue, outcomes = FakeQueue(records(5)), Mock(spec=Outcomes)
+    relay = controller(queue=queue, outcomes=outcomes)
+    relay.cancel(CancelDeliveries("billing", tuple(an_id(n) for n in range(1, 6))))
+    relay.sweep(SweepQueue())
+    assert [len(call.args[0]) for call in outcomes.records.call_args_list] == [2, 2]
+    relay.sweep(SweepQueue())
+    assert [len(call.args[0]) for call in outcomes.records.call_args_list] == [2, 2, 1]
+
+
+def test_a_busy_sweep_writes_no_line_and_leaves_them_kept():
+    queue, outcomes = FakeQueue(records(1), sweep_busy=True), Mock(spec=Outcomes)
+    relay = controller(queue=queue, outcomes=outcomes)
+    relay.cancel(CancelDeliveries("billing", (an_id(1),)))
+    assert (relay.sweep(SweepQueue()), outcomes.mock_calls, queue.kept) == (Busy(), [], [an_id(1)])
+
+
+def test_the_lines_kept_are_written_before_the_sweep_s_other_steps_so_a_later_failure_loses_none():
+    queue, outcomes = FakeQueue(records(1), failing={"expire"}), Mock(spec=Outcomes)
+    relay = controller(queue=queue, outcomes=outcomes)
+    relay.cancel(CancelDeliveries("billing", (an_id(1),)))
+    assert relay.sweep(SweepQueue()) == Unreachable()
+    outcomes.records.assert_called_once_with((a_record(1, status=CANCELLED),))
+
+
+def test_lines_that_cannot_be_taken_are_left_kept_and_the_sweep_is_unreachable():
+    queue, outcomes = FakeQueue(records(1), failing={"lines"}), Mock(spec=Outcomes)
+    relay = controller(queue=queue, outcomes=outcomes)
+    relay.cancel(CancelDeliveries("billing", (an_id(1),)))
+    assert (relay.sweep(SweepQueue()), outcomes.mock_calls, queue.kept) == (Unreachable(), [], [an_id(1)])

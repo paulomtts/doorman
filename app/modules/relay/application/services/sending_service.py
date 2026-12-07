@@ -2,7 +2,6 @@ import uuid
 from collections.abc import Mapping, Sequence
 
 from app.kernel.time import Clock
-from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.application.ports.peers import Peers
 from app.modules.relay.application.ports.queue import Accepted, Publication, Queue
 from app.modules.relay.application.ports.subscriptions import Subscriptions
@@ -14,10 +13,11 @@ from app.modules.relay.domain.values import DeliveryId, PublicationId
 
 class SendingService:
     """Jobs an app sends and events it publishes, and what it reads, lists and cancels of the deliveries it sent; each
-    call checked before the queue is touched."""
+    call checked before the queue is touched. It writes to no log server: the lines of a cancel and of a publish's
+    skips are kept by the queue, with the change, for a dispatcher to write."""
 
-    def __init__(self, peers: Peers, queue: Queue, subscriptions: Subscriptions, outcomes: Outcomes, clock: Clock):
-        self._peers, self._queue, self._subscriptions, self._outcomes, self._clock = peers, queue, subscriptions, outcomes, clock
+    def __init__(self, peers: Peers, queue: Queue, subscriptions: Subscriptions, clock: Clock):
+        self._peers, self._queue, self._subscriptions, self._clock = peers, queue, subscriptions, clock
 
     def send(
         self,
@@ -62,9 +62,10 @@ class SendingService:
     ) -> Publication:
         """One copy of the event for each app subscribed to it that the publisher still lets hear it, at an endpoint it
         still declares; a subscriber the publisher no longer lists is passed over before its app is read. A subscriber
-        whose queue is full is left out, and those left out are said once, in one call, in the logs of the publisher
-        and of each. A key the publisher used in the last 24 hours gets that publish's answer before anything else is
-        read, and says nothing again. The publisher must be current and its definition must publish the event."""
+        whose queue is full is left out; the queue keeps one line for those left out, in the transaction that writes
+        the publish, and a dispatcher writes it afterwards to the logs of the publisher and of each. A key the
+        publisher used in the last 24 hours gets that publish's answer before anything else is read, and keeps no
+        line again. The publisher must be current and its definition must publish the event."""
         wait = DeliveryRules.check_publish(event, payload, max_wait, key)
         DeliveryRules.check_spend(spend)
         now = self._now()
@@ -82,11 +83,7 @@ class SendingService:
             if publisher.lets_hear(event, held.subscriber)
             and DeliveryRules.endpoint(EVENT, event, publisher, self._peers.get(held.subscriber), held) is not None
         )
-        id = PublicationId(uuid.uuid4().hex)
-        publication = self._queue.publish(id, app, event, copies, key, dict(spend), now)
-        if publication.id == id and publication.full:
-            self._outcomes.skipped(id, app, publication.full, event)
-        return publication
+        return self._queue.publish(PublicationId(uuid.uuid4().hex), app, event, copies, key, dict(spend), now)
 
     def read(self, app: str, ids: Sequence[str]) -> tuple[DeliveryView, ...]:
         """Each delivery named, once, in the order named; NoSuchDelivery when one is not among those `app` sent."""
@@ -106,11 +103,9 @@ class SendingService:
         return tuple(self._view(record) for record in page), page[-1].id if len(found) > MOST_A_PAGE else None
 
     def cancel(self, app: str, ids: Sequence[str]) -> tuple[DeliveryId, ...]:
-        """Cancels those named that `app` sent and that still wait, recording them all at once; returns their IDs."""
-        cancelled = tuple(self._queue.cancel(app, DeliveryRules.check_ids(ids), self._now()))
-        if cancelled:
-            self._outcomes.records(cancelled)
-        return tuple(record.id for record in cancelled)
+        """Cancels those named that `app` sent and that still wait, and returns their IDs. The queue keeps a line for
+        each with the change; a dispatcher writes them afterwards."""
+        return tuple(record.id for record in self._queue.cancel(app, DeliveryRules.check_ids(ids), self._now()))
 
     def _view(self, record: Record) -> DeliveryView:
         return DeliveryView(

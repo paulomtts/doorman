@@ -16,8 +16,10 @@ from app.modules.relay.domain.delivery import (
     JOB,
     LEASE,
     LEASE_LEFT,
+    LINES_A_STEP,
     LONGEST_ROUND,
     MOST_IN_FLIGHT,
+    MOST_LINES_KEPT,
     PACE_WAIT,
     RECEIVERS_A_ROUND,
     TOKEN_WAIT,
@@ -33,7 +35,8 @@ log = logging.getLogger(__name__)
 
 class DispatchService:
     """What a dispatcher claims, what came of each attempt, and the sweep. Consent, an event copy's subscription and
-    whether the apps are enabled are read again at every claim and every sweep, never kept from the send."""
+    whether the apps are enabled are read again at every claim, at every sweep and just before every post, never kept
+    from the send nor from the claim."""
 
     def __init__(
         self,
@@ -51,7 +54,8 @@ class DispatchService:
     def claim(self, room: int) -> tuple[Attempt, ...]:
         """Up to `room` attempts, at most `MOST_IN_FLIGHT` in flight to any one receiver, visiting the receivers due in
         turn, as `Queue.due` lists them, until the room is used or `LONGEST_ROUND` seconds have passed since the round
-        began, so no attempt is handed out long after its consent was read or its lease began. The callback token of a
+        began, so no attempt is handed out long after its lease began. A round reads each app once; `deliver` reads
+        again before it posts. The callback token of a
         receiver that exists and is enabled is fetched before its claim begins, so no lock waits on Keycloak; time is
         read after it. Under the claim, lapsed leases are put back and deliveries that lost their consent cancelled
         whatever the token; with no token nothing is taken, and no pace paid. When Keycloak refuses a token, the
@@ -89,10 +93,20 @@ class DispatchService:
         return tuple(attempts)
 
     def deliver(self, attempt: Attempt) -> Record | None:
-        """Posts the attempt and writes its result: `delivered` on a 2xx, otherwise pending for a retry or `failed`
-        after the last. None when the attempt's lease was lost meanwhile: then nothing is written. An attempt with
-        `LEASE_LEFT` seconds or less of its lease left is not made: None, and nothing posted or written; its lease runs
-        out and it is put back, the attempt counted."""
+        """Reads again whether the delivery is still allowed, then posts the attempt and writes its result:
+        `delivered` on a 2xx, otherwise pending for a retry or `failed` after the last. None when the attempt's lease
+        was lost meanwhile: then nothing is written.
+
+        One that is no longer allowed, or no longer goes to the address it was claimed for, is not posted: it is put
+        back to wait, due at once and this attempt not counted (the record returned then holds one attempt fewer than
+        the attempt's number), for the next claim or sweep to cancel, or to take again if it is allowed by then. A
+        pace credit taken for it stays spent. When that cannot be read, the error is raised and nothing is posted or
+        written: the lease runs out and the attempt counts.
+
+        An attempt with `LEASE_LEFT` seconds or less of its lease left once that is read is not made: None, and
+        nothing posted or written; its lease runs out and it is put back, the attempt counted."""
+        if not self._allowed(attempt):
+            return self._queue.release(attempt.id, attempt.number, self._now())
         if attempt.lease_until - self._now() <= LEASE_LEFT:
             return None
         status = self._callbacks.post(attempt.url, attempt.token, attempt.body.encode())
@@ -107,15 +121,17 @@ class DispatchService:
         return record
 
     def sweep(self) -> tuple[int, int] | None:
-        """Expires what waited past its `max_wait`, cancels what lost its sender or consent (a job gives back what it
-        spent as it is made final), gives back what each publication spent once all of its copies are failed, expired
-        or cancelled, forgets what is old, and returns how many it expired and cancelled; None, with nothing done, when
-        another process is sweeping. Expiring and cancelling go a bounded step at a time, each a transaction of its
-        own, until a step changes nothing; what each step made final is recorded, in one call, as soon as that step is
-        done, so a later failure loses none of its lines."""
+        """Writes the lines the API kept (those of an app's cancels and of a publish's skips), expires what waited
+        past its `max_wait`, cancels what lost its sender or consent (a job gives back what it spent as it is made
+        final), gives back what each publication spent once all of its copies are failed, expired or cancelled, forgets
+        what is old, and returns how many it expired and cancelled; None, with nothing done, when another process is
+        sweeping. Expiring and cancelling go a bounded step at a time, each a transaction of its own, until a step
+        changes nothing; what each step made final is recorded, in one call, as soon as that step is done, so a later
+        failure loses none of its lines."""
         with self._queue.sweeping() as mine:
             if not mine:
                 return None
+            self._write_kept()
             now, peers = self._now(), {}
             expired = self._stepped(lambda: self._queue.expire(now))
             cancelled = 0
@@ -125,6 +141,31 @@ class DispatchService:
             self._queue.refund_publications(now)
             self._queue.forget(now)
             return expired, cancelled
+
+    def _write_kept(self) -> None:
+        """Takes the lines the API kept, `LINES_A_STEP` at a time, and writes each step's once it is taken: a line
+        taken is no longer kept, so one the log server does not take is lost. It takes no more in one sweep than may
+        be kept, `MOST_LINES_KEPT`; what the API keeps meanwhile is left to the next."""
+        for _ in range(MOST_LINES_KEPT // LINES_A_STEP):
+            kept = self._queue.lines(LINES_A_STEP)
+            if kept.cancelled:
+                self._outcomes.records(kept.cancelled)
+            if kept.skips:
+                self._outcomes.skipped(kept.skips)
+            if len(kept.cancelled) + len(kept.skips) < LINES_A_STEP:
+                return
+
+    def _allowed(self, attempt: Attempt) -> bool:
+        """Whether, read now, the delivery may still be posted to the attempt's URL: its sender enabled, its receiver
+        enabled, the consent (and for an event's copy the subscription) still there, and the endpoint it goes to still
+        declared at that address. Every app and the subscription are read anew, not kept from the claim."""
+        peers: dict[str, Peer | None] = {}
+        endpoint = self._endpoint(attempt.kind, attempt.sender, attempt.receiver, attempt.name, peers)
+        to = self._peer(attempt.receiver, peers)
+        if endpoint is None or to is None or to.disabled:
+            return False
+        address = to.address(endpoint)
+        return address is not None and address[0] == attempt.url
 
     def _stepped(self, step: Callable[[], tuple[Record, ...]]) -> int:
         """Runs `step` until it changes nothing, recording what each run made final; how many it made final in all."""
@@ -191,7 +232,18 @@ class DispatchService:
         ready = self._paced(claiming, chosen, held, now)
         taken = claiming.take(tuple(job.id for job, _ in ready), now) if ready else {}
         return [
-            Attempt(job.id, receiver, taken[job.id], url, token, DeliveryRules.body(job, taken[job.id]), now + LEASE)
+            Attempt(
+                job.id,
+                receiver,
+                taken[job.id],
+                url,
+                token,
+                DeliveryRules.body(job, taken[job.id]),
+                now + LEASE,
+                job.kind,
+                job.sender,
+                job.name,
+            )
             for job, url in ready
             if job.id in taken
         ]

@@ -52,7 +52,7 @@ def controller(
     clock = clock if clock is not None else FakeClock(now)
     subscriptions = subscriptions if subscriptions is not None else FakeSubscriptions(subscribed)
     return RelayController(
-        SendingService(FakePeers(peers, unreadable), queue, subscriptions, outcomes, clock),
+        SendingService(FakePeers(peers, unreadable), queue, subscriptions, clock),
         DispatchService(FakePeers(peers, unreadable, broken), queue, subscriptions, tokens, callbacks, outcomes, clock),
         SubscriptionService(FakePeers(peers, unreadable), subscriptions),
     )

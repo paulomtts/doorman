@@ -2,6 +2,7 @@ from contextlib import contextmanager
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import QueuePool
 from sqlmodel import SQLModel, create_engine, insert, select
@@ -11,7 +12,7 @@ from app.kernel.logic.refill import MICRO
 from app.kernel.refill import STEADY, Refill
 from app.modules.relay.adapters import db_queue
 from app.modules.relay.adapters.db_queue import DbQueue
-from app.modules.relay.application.ports.queue import Accepted, Publication
+from app.modules.relay.application.ports.queue import Accepted, Lines, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERED,
@@ -23,6 +24,7 @@ from app.modules.relay.domain.delivery import (
     LEASE,
     PENDING,
     Record,
+    Skip,
     Waiting,
 )
 from app.modules.relay.domain.errors import CreditsShort, QueueFull
@@ -30,7 +32,7 @@ from app.modules.relay.domain.values import PublicationId
 from app.platform.sql import Session, open_engine
 from app.platform.sql.tables.apps import AppRow
 from app.platform.sql.tables.credits import BalanceRow, CreditKeyRow
-from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
+from app.platform.sql.tables.relay import DeliveryRow, LineRow, PublicationRow
 from tests.modules.relay.builders import NOW_S, a_job, an_id
 
 DAY = 24 * 60 * 60
@@ -1406,3 +1408,153 @@ def test_the_sweep_s_scans_have_indexes_of_their_own(table, name, where):
     for dialect in ("postgresql", "sqlite"):
         held = found.dialect_options[dialect]["where"]
         assert (None if held is None else str(held)) == where
+
+
+def kept(queue):
+    """The lines kept for a dispatcher, oldest first, each as the delivery or the publication it is about."""
+    with Session(queue._engine) as session:
+        return [(line.delivery_id, line.publication_id) for line in session.exec(select(LineRow).order_by(LineRow.id))]
+
+
+def test_a_cancel_keeps_a_line_for_each_delivery_it_stopped_and_for_no_other():
+    queue = a_queue()
+    put(queue, dict(number=1), dict(number=2, sender="crm"), dict(number=3, status=DELIVERING, attempts=1), dict(number=4))
+    queue.cancel("billing", (an_id(4), an_id(3), an_id(2), an_id(1)), NOW_S)
+    queue.cancel("billing", (an_id(1),), NOW_S + 1)
+    assert kept(queue) == [(an_id(1), None), (an_id(4), None)]
+
+
+def test_a_cancel_and_its_lines_are_one_transaction(monkeypatch):
+    queue = a_queue()
+    put(queue, dict(number=1))
+
+    def refused(session):
+        raise OperationalError("COMMIT", {}, Exception("gone"))
+
+    monkeypatch.setattr(Session, "commit", refused)
+    with pytest.raises(Unavailable):
+        queue.cancel("billing", (an_id(1),), NOW_S)
+    monkeypatch.undo()
+    assert (row(queue, 1).status, kept(queue)) == (PENDING, [])
+
+
+def test_a_publish_keeps_one_line_when_it_leaves_a_subscriber_out_and_none_when_it_does_not():
+    queue = a_queue()
+    put(queue, *many(1000, sender="shop", receiver="crm"))
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"), a_copy(9001, "billing")), "k", {}, NOW_S)
+    queue.publish(PublicationId("p2"), "shop", "order-shipped", (a_copy(9002, "billing"),), None, {}, NOW_S)
+    queue.publish(PublicationId("p3"), "shop", "order-shipped", (a_copy(9003, "crm"),), "k", {}, NOW_S + 1)
+    assert kept(queue) == [(None, "p1")]
+
+
+def test_a_publish_and_its_line_are_one_transaction(monkeypatch):
+    queue = a_queue()
+    put(queue, *many(1000, sender="shop", receiver="crm"))
+
+    def refused(session):
+        raise OperationalError("COMMIT", {}, Exception("gone"))
+
+    monkeypatch.setattr(Session, "commit", refused)
+    with pytest.raises(Unavailable):
+        queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"),), None, {}, NOW_S)
+    monkeypatch.undo()
+    assert (publication(queue, "p1"), kept(queue)) == (None, [])
+
+
+def test_lines_hands_each_line_out_once_oldest_first_and_keeps_none_it_handed_out():
+    queue = a_queue()
+    put(queue, *many(3), *many(1000, start=1000, sender="shop", receiver="crm"))
+    queue.cancel("billing", (an_id(2), an_id(1)), NOW_S)
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"), a_copy(9001, "ops")), None, {}, NOW_S)
+    queue.cancel("billing", (an_id(3),), NOW_S)
+    assert queue.lines(2) == Lines((a_record(1, CANCELLED), a_record(2, CANCELLED)), ())
+    assert queue.lines(10) == Lines((a_record(3, CANCELLED),), (Skip(PublicationId("p1"), "shop", "order-shipped", ("crm",)),))
+    assert (queue.lines(10), kept(queue)) == (Lines((), ()), [])
+
+
+def test_a_line_whose_delivery_or_publication_is_gone_is_dropped():
+    queue = a_queue()
+    with Session(queue._engine) as session:
+        session.add_all([LineRow(delivery_id=an_id(7)), LineRow(publication_id="gone")])
+        session.commit()
+    assert (queue.lines(10), kept(queue)) == (Lines((), ()), [])
+
+
+def test_lines_passes_over_the_rows_another_transaction_holds():
+    """Two dispatchers never wait on each other for a line, and never both take it: the first to lock it removes it.
+    Only Postgres honours SKIP LOCKED; here the statement is looked at."""
+    queue, statements = a_queue(), []
+
+    @event.listens_for(queue._engine, "before_execute")
+    def seen(connection, statement, multiparams, params, execution_options):
+        statements.append(str(statement.compile(dialect=postgresql.dialect())))
+
+    queue.lines(10)
+    assert [text for text in statements if "FROM outcome_lines" in text and "FOR UPDATE SKIP LOCKED" in text]
+
+
+def test_no_more_lines_are_kept_than_may_be_and_the_oldest_are_dropped_unwritten(monkeypatch):
+    """With no dispatcher running nothing takes the lines, so the request that keeps one drops those too old."""
+    monkeypatch.setattr(db_queue, "MOST_LINES_KEPT", 3)
+    queue = a_queue()
+    put(queue, *many(5), *many(1000, start=1000, sender="shop", receiver="crm"))
+    for number in (1, 2, 3, 4):
+        queue.cancel("billing", (an_id(number),), NOW_S)
+    assert kept(queue) == [(an_id(2), None), (an_id(3), None), (an_id(4), None)]
+    queue.publish(PublicationId("p1"), "shop", "order-shipped", (a_copy(9000, "crm"),), None, {}, NOW_S)
+    queue.cancel("billing", (an_id(5),), NOW_S)
+    assert kept(queue) == [(an_id(4), None), (None, "p1"), (an_id(5), None)]
+
+
+def test_a_line_holds_no_payload_only_what_it_is_about():
+    assert sorted(column.name for column in LineRow.__table__.columns) == ["delivery_id", "id", "publication_id"]
+
+
+def in_flight_row(queue, attempts=2, **fields):
+    put(queue, dict(number=1, status=DELIVERING, attempts=attempts, lease_until=NOW_S + 60, spent={"labels": 2}, http_status=500, **fields))
+
+
+def test_release_puts_an_attempt_that_was_not_made_back_to_wait_uncounted():
+    queue = a_queue()
+    a_balance(queue, amount=3)
+    in_flight_row(queue)
+    assert queue.release(an_id(1), 2, NOW_S + 5) == a_record(1, PENDING, 1, 500)
+    back = row(queue, 1)
+    assert (back.status, back.attempts, back.due_at, back.lease_until, back.finished_at) == (PENDING, 1, NOW_S + 5, None, None)
+    assert (back.payload, back.refunded, amounts(queue)) == (PAYLOAD, False, {("billing", "labels"): 3})
+
+
+def test_release_changes_nothing_once_the_attempt_moved_on():
+    queue = a_queue()
+    put(
+        queue,
+        dict(number=1, status=DELIVERING, attempts=3, lease_until=NOW_S + 60),
+        dict(number=2, status=PENDING, attempts=2),
+        dict(number=3, status=FAILED, attempts=6),
+    )
+    assert [queue.release(an_id(number), 2, NOW_S) for number in (1, 2, 3, 9)] == [None] * 4
+    assert queue.release(an_id(3), 6, NOW_S) is None
+    assert [(row(queue, n).status, row(queue, n).attempts) for n in (1, 2, 3)] == [(DELIVERING, 3), (PENDING, 2), (FAILED, 6)]
+
+
+def test_a_released_attempt_is_taken_again_under_the_same_number_and_a_result_for_it_once_released_changes_nothing():
+    queue = a_queue()
+    in_flight_row(queue, attempts=1)
+    queue.release(an_id(1), 1, NOW_S)
+    with queue.claiming("shop", NOW_S) as claiming:
+        assert claiming.take((an_id(1),), NOW_S) == {an_id(1): 1}
+    assert queue.release(an_id(1), 1, NOW_S) == a_record(1, PENDING, 0, 500)
+    assert queue.release(an_id(1), 1, NOW_S) is None
+    assert queue.finish(an_id(1), 1, DELIVERED, 204, None, NOW_S) is None
+
+
+def test_release_is_tried_once_so_a_write_that_did_land_is_never_made_a_second_time(monkeypatch):
+    """`finish` tries again when the database does not answer. A release must not: had its first try landed with the
+    answer lost, a second could put back the attempt another dispatcher has since taken under the same number."""
+    queue = a_queue()
+    in_flight_row(queue)
+    paused = failing_commits(monkeypatch, 1)
+    with pytest.raises(Unavailable):
+        queue.release(an_id(1), 2, NOW_S)
+    monkeypatch.undo()
+    assert ((row(queue, 1).status, row(queue, 1).attempts), paused) == ((DELIVERING, 2), [])

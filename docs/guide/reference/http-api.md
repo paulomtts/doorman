@@ -154,7 +154,11 @@ Credits, and jobs with events, are counted apart from all of these:
 | Sends (each app in `to` counts) and publishes (one each) | 600 a minute | 1,200 a minute |
 
 Subscribing and unsubscribing count once for each distinct event, and `POST /deliveries/read` and
-`/deliveries/cancel` once for each distinct ID, against the app's 600 requests a minute and the address's 1,200.
+`/deliveries/cancel` once for each distinct ID, against the app's 600 requests a minute and the address's 1,200;
+`GET /deliveries`, `GET /deliveries/{id}` and `GET /subscriptions` count there too, once each. Credit calls, and
+reading, listing and cancelling deliveries and listing subscriptions, are checked when the request arrives only: one
+that arrived just before a disable or a secret renewal may still be done just after. A send, a publish, a
+subscription and an unsubscription read the app again just before they write.
 
 | Jobs, events and credits | Limit |
 |---|---|
@@ -165,7 +169,7 @@ Subscribing and unsubscribing count once for each distinct event, and `POST /del
 | Apps in one send, IDs, events or balances in one call, balances in one `spend` | 100 |
 | Subscriptions | 200 an app, unused ones included (422 past it) |
 | Balances | 1,000,000 an app (422 past it); a name 1 to 200 characters; a capacity 1 to 1,000,000,000,000 |
-| Attempts | 6, retried after 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours; each at most 13 seconds (3 to look the name up, then 10) |
+| Attempts | 6, retried after 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours; each 10 seconds for the call, after at most 3 to look the name up |
 | In flight | 4 attempts at a time to one receiver; 20 per dispatcher process |
 | Kept | A payload until its delivery is final (`delivered`, `failed`, `expired` or `cancelled`); the delivery until 30 days after |
 

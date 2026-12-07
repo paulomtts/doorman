@@ -45,6 +45,7 @@ from app.modules.relay.contract.results import (
     Unreachable,
     Unsubscribed,
     UnsubscribeResult,
+    Withheld,
 )
 from app.modules.relay.contract.views import Attempt, DeliveryView, SubscriptionView
 from app.modules.relay.domain.published import MOST_EVENTS, MOST_IDS, MOST_TARGETS
@@ -103,4 +104,5 @@ __all__ = [
     "Unsubscribe",
     "UnsubscribeResult",
     "Unsubscribed",
+    "Withheld",
 ]

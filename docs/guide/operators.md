@@ -47,7 +47,12 @@ no `doorman-callbacks` client, so every registration fails (503), and apps regis
 so nothing can be delivered to them. There is no migration. **Wipe the data once** before running this version on
 data made by an older one.
 
-This deletes every app, account, role and grant: the `database` volume (`doorman_database` on the local stack) holds
+A database made by a version from before 2026-12-06 that already has jobs and credits needs nothing done by hand:
+it lacks only the table `outcome_lines` (the log lines of cancels and of skipped subscribers, kept until a dispatcher
+writes them), no existing table changed, and doorman makes a missing table at start. Start doorman (the API) before
+the dispatcher, as `compose.yaml` does; `alembic check` then finds nothing to change.
+
+The wipe deletes every app, account, role and grant: the `database` volume (`doorman_database` on the local stack) holds
 Keycloak's, doorman's and OpenFGA's data. Apps register again, and people are invited again.
 
 ```sh
@@ -180,8 +185,13 @@ lock, so one delivery is taken by one dispatcher at a time.
 | Across every dispatcher | In each dispatcher process |
 |---|---|
 | At most 4 attempts in flight to one receiver | 20 threads, so at most 20 attempts in flight |
-| The sweep (expiry, cancels, refunds, removing old records) runs in one at a time, every 30 seconds | Its own cache of callback tokens, each kept until a minute before it ends |
+| The sweep (the kept log lines, expiry, cancels, refunds, removing old records) runs in one at a time, every 30 seconds | Its own cache of callback tokens, each kept until a minute before it ends |
+| The log lines of cancels and of skipped subscribers wait in `outcome_lines`, each taken and written by one dispatcher | |
 | A receiver Keycloak gives no callback token waits a minute before it is tried again | A claim round visits receivers for at most about 5 seconds; while Keycloak does not answer, it ends after one |
+
+The API writes no line about a delivery to Loki; a dispatcher does. With no dispatcher running, `outcome_lines` holds
+at most about 10,000 rows: a request that adds one drops the oldest past that, unwritten. A row holds only the ID of
+a delivery or of a publication.
 
 A lease is a time written by the dispatcher that took the attempt, by its own clock, and read by the others, by
 theirs, to know when it ran out: **every dispatcher's clock must be synced** (NTP). One whose clock runs ahead puts

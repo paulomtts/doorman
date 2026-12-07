@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 
 from app.kernel.errors import Unavailable
 from app.kernel.logic.refill import MICRO, refilled, wait_for
-from app.modules.relay.application.ports.queue import Accepted, Publication
+from app.modules.relay.application.ports.queue import Accepted, Lines, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERED,
@@ -20,6 +20,7 @@ from app.modules.relay.domain.delivery import (
     MOST_WAITING,
     PENDING,
     Record,
+    Skip,
     Subscription,
     Waiting,
 )
@@ -117,7 +118,9 @@ class FakeQueue:
     delivery was delivered. `forgotten` lists each time `forget` ran. `failing` names calls
     that raise `Unavailable`: a method's name, `claim:<receiver>` for the start of one receiver's claim, or
     `commit:<receiver>` for its commit (the fake's changes are not undone). `step`, when given, is the most rows one
-    `expire` or `cancel_route` changes."""
+    `expire` or `cancel_route` changes. `kept` holds the lines left for a dispatcher to write, oldest first: the ID of
+    each delivery a sender's `cancel` stopped, and a `Skip` for each publish that left a subscriber out; `lines` hands
+    them out once."""
 
     def __init__(
         self,
@@ -144,7 +147,7 @@ class FakeQueue:
         self.spent, self.paid, self.refunded, self.steps = {}, dict(paid or {}), set(), []
         self.disabled, self.claimed, self.sweep_busy = set(disabled), set(claimed), sweep_busy
         self.forgotten, self.failing, self.step = [], set(failing), step
-        self.delivered_at, self.paced, self.read = {}, [], []
+        self.delivered_at, self.paced, self.read, self.kept = {}, [], [], []
         for entry in queued:
             self.add(entry)
 
@@ -198,6 +201,8 @@ class FakeQueue:
             self.jobs[copy.id] = copy
             self.rows[copy.id] = Record(copy.id, copy.kind, publisher, copy.receiver, event, PENDING, 0, None, publication)
         answer = Publication(publication, len(made), tuple(copy.receiver for copy in copies if copy not in made), charged)
+        if answer.full:
+            self.kept.append(Skip(publication, publisher, event, answer.full))
         if key is not None:
             self.publications[publisher, key] = (answer, now)
         return answer
@@ -223,7 +228,15 @@ class FakeQueue:
 
     def cancel(self, sender, ids, now):
         self._answer()
-        return self._change((row for row in self.get(sender, ids) if row.status == PENDING), CANCELLED, now)
+        changed = self._change((row for row in self.get(sender, ids) if row.status == PENDING), CANCELLED, now)
+        self.kept += [row.id for row in changed]
+        return changed
+
+    def lines(self, most):
+        self._answer("lines")
+        taken, self.kept = self.kept[:most], self.kept[most:]
+        skips = tuple(one for one in taken if isinstance(one, Skip))
+        return Lines(tuple(self.rows[one] for one in taken if not isinstance(one, Skip) and one in self.rows), skips)
 
     def due(self, now, limit):
         """Those with the fewest attempts in flight on a live lease first, then oldest first."""
@@ -249,6 +262,15 @@ class FakeQueue:
         if status == DELIVERED:
             self.delivered_at[id] = now
         self._give_back([self.rows[id]], now)
+        return self.rows[id]
+
+    def release(self, id, attempts, now):
+        self._answer("release")
+        row = self.rows.get(id)
+        if row is None or row.status != DELIVERING or row.attempts != attempts:
+            return None
+        self.rows[id] = replace(row, status=PENDING, attempts=attempts - 1)
+        self.due_at[id], self.leases[id] = now, None
         return self.rows[id]
 
     @contextmanager

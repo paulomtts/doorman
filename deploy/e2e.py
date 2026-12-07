@@ -691,6 +691,13 @@ async def jobs_are_delivered(app: App, other: App, run: str, started: str) -> No
         time.sleep(15)
         seen = deliveries_of(app, [failing], held())[failing]
         expect("and it is not tried again", (seen["status"], seen["attempts"], len(receiver.of(failing))), ("cancelled", 1, 1))
+        written = until(lambda: in_loki(f'{{app="{app.name}"}} |= "{failing}"'), 75, 2) or []
+        shown = [json.loads(line) for stream in written for _, line in stream["values"] if is_json(line)]
+        expect(
+            "the cancel's line is written by a dispatcher afterwards, once",
+            [(line.get("id"), line.get("status")) for line in shown],
+            [(failing, "cancelled")],
+        )
 
         watcher.join(max(0.0, expiring_sent + 61 - time.monotonic()))
         expect("a failing job with max_wait=1 is expired within 45 seconds", bool(expiry) and expiry[0] <= 45, True)
@@ -967,7 +974,7 @@ async def events_reach_subscribers(publisher: App, subscriber: App, third: App, 
             expect("it gets its copy while the full one is skipped", (both.get("copies"), both.get("skipped")), (1, 1))
             lines = {}
             for app in (publisher, subscriber):
-                found = until(lambda app=app: in_loki(f'{{app="{app.name}"}} |= "{skipped_in}"'), 30, 2) or []
+                found = until(lambda app=app: in_loki(f'{{app="{app.name}"}} |= "{skipped_in}"'), 75, 2) or []
                 lines[app.name] = [line for stream in found for _, line in stream["values"]]
             shown = [json.loads(line) for line in lines[publisher.name] + lines[subscriber.name] if is_json(line)]
             expect(

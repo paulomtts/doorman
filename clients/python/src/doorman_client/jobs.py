@@ -98,8 +98,8 @@ class Published:
             went to.
         copies: The copies made, one for each subscriber that may hear the event.
         skipped: How many subscribers were left out because their queue was full; each skip is written to the
-            publisher's and the subscriber's logs, in a line that names the subscriber. Nothing is kept for them to
-            receive later.
+            publisher's and the subscriber's logs, in a line that names the subscriber, within about 30 seconds of
+            the publish. Nothing is kept for them to receive later.
         charged: The credits taken from each balance, `{name: amount}`; empty when nothing was spent, and always
             empty when no copy was made.
     """

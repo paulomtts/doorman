@@ -7,7 +7,11 @@ decisions (restated here in plain words and marked as the owner's), proposals th
 owner answered four questions on 2026-12-05; their answers, five changes they approved the same day, and one decision
 made when they confirmed the build plan (a publish and the waiting caps) are in the text, marked "owner, 2026-12-05".
 On 2026-12-06, with the features built, the owner decided three more: when a payload is removed, what a publisher may
-see, and where a late refund lands. They are in the text, marked "owner, 2026-12-06". No question is left open.
+see, and where a late refund lands. The same day the owner answered the twelve questions that the rules page
+(`docs/rules/proposed.md`) asked about the built code: ten kept the code as it was and are written into the text
+where the design had been silent or different, and two changed it (consent is read again just before each post; a
+cancel and a publish's skip no longer wait on the log server). All are in the text, marked "owner, 2026-12-06", and
+listed at the end. No question is left open.
 
 ## Intent
 
@@ -187,6 +191,7 @@ whether a job is done is not doorman's concern **(proposal)**.
 | `pending` | `delivering` | The dispatcher takes it: receiver enabled, a place free, pace paid |
 | `delivering` | `delivered` | 2xx within 10 seconds |
 | `delivering` | `pending` | The attempt failed, or its lease ran out (the dispatcher died), and attempts are left |
+| `delivering` | `pending` | Read just before the post, the delivery was no longer allowed: nothing is posted, and the attempt is not counted (owner, 2026-12-06) |
 | `delivering` | `failed` | The sixth attempt failed, or its lease ran out |
 | `pending` | `expired` | `max_wait` or 7 days have passed since it was accepted |
 | `pending` | `cancelled` | The sender cancels; the sender is disabled; consent or the subscription is withdrawn |
@@ -201,10 +206,26 @@ whether a job is done is not doorman's concern **(proposal)**.
 - **`max_wait` also counts between retries (call).** A job that failed once and is waiting is `pending` again, and
   expires like any other. The other reading (only before the first attempt) would let a retried job outlive its limit.
 - **An attempt fails** on anything but a 2xx within 10 seconds (3 to connect): a refusal to connect, a timeout, a
-  redirect, any other status **(call)**. The answer's body is not read. `Retry-After` is ignored **(call)**.
+  redirect, any other status **(call)**. The answer's body is not read. `Retry-After` is ignored **(call)**. The 10
+  seconds are for the call, after at most 3 to look the name up (owner, 2026-12-06): an attempt takes at most about
+  13 seconds from start to result. An endpoint that cannot be called (its name does not resolve, or resolves to an
+  inner address) is a failed attempt and counts; only the first address of a name is tried.
 - **Six attempts (call):** the retries wait 10 seconds, 1 minute, 5 minutes, 30 minutes, 2 hours. About 2 hours 36
   minutes in all, unless `max_wait` ends it sooner.
 - Consent, the subscription, and whether the sender is enabled are read again at every attempt.
+- **Read again just before each post (owner, 2026-12-06).** Reading them once in the claim round, a few seconds
+  before the post, is not enough. The dispatcher reads them a second time on the attempt's own thread, just before
+  it posts: the sender, the receiver, for an event's copy the subscription, and the endpoint's address. The post is
+  made only if the sender and the receiver are enabled, the consent is still there, and the endpoint still has the
+  address the delivery was claimed for. Otherwise nothing is posted. The delivery goes back to `pending`, due at
+  once, and the attempt is not counted: the next attempt carries the same number. The next claim or sweep then
+  cancels it and gives back what a job spent, or takes it again if it is allowed by then; a delivery to a disabled
+  receiver waits, as any does. A pace credit already taken for the attempt stays spent. If the second read fails,
+  nothing is posted and nothing is written: the lease runs out and the attempt counts. This is still not the same
+  instant as the post: a name lookup (at most 3 seconds) and the connection lie between them **(call)**.
+- **Withdrawn consent is not acted on at once (owner, 2026-12-06).** An update that removes consent cancels nothing
+  itself. The waiting deliveries are cancelled by the next claim or sweep, about 30 seconds later, and stay if the
+  consent is given back in between.
 
 | Limit **(call)** | Value | Over it |
 |---|---|---|
@@ -235,20 +256,42 @@ that found work, each dispatcher does this:
    first, `FOR UPDATE SKIP LOCKED`; drops those whose sender is disabled or whose consent is gone
    (`cancelled`); takes the pace, if any; marks the rest `delivering`, adds one to `attempts`, and sets the lease to
    now + 60 seconds. Commits.
-5. Each claimed row goes to a thread: one `POST`, at most 10 seconds, with no transaction open. Then one statement
+5. Each claimed row goes to a thread. The thread first reads again whether the delivery is still allowed (above;
+   owner, 2026-12-06). If it is: one `POST`, at most 10 seconds, with no transaction open, then one statement
    writes the result, only `WHERE status = 'delivering' AND attempts = <the number it claimed with>`. A dispatcher that
-   lost its lease therefore changes nothing.
+   lost its lease therefore changes nothing. If it is not: no `POST`, and one statement with the same `WHERE` puts
+   the row back to `pending` with one attempt fewer. That statement is tried once and never repeated, so a row taken
+   again under the same number is never put back by its earlier holder **(call)**.
+
+- **The pace in step 4 (owner, 2026-12-06, as built).** Deliveries are still taken oldest first. Before anything is
+  locked, the claim reads the receiver's pace balances once and shares out the credits they hold among the oldest
+  paced deliveries. When a pace balance has no credit left for a delivery, every due delivery that balance paces
+  waits together, whoever sent it, until the balance would hold a credit again, or 60 seconds when it never would by
+  itself; no attempt is counted. The claim then reads on to the next due deliveries, so those to an endpoint
+  without a pace, or with a pace that has credit, are not held back. Only then are the credits taken, under the
+  balance's lock; a delivery found short only at that point waits alone. Each attempt takes 1, a retry too, and a
+  credit taken is not given back if the attempt fails or is not made.
+- **A round is bounded (owner, 2026-12-06, as built).** It lists at most 100 receivers, those with the fewest
+  attempts in flight first, visits no new one once 5 seconds have passed, and hands out its attempts when it ends.
+  It reads each app once; the read before the post is the second. No post begins later than 45 seconds after its
+  claim.
+- **No token (owner, 2026-12-06, as built).** When Keycloak refuses a token for a receiver, that receiver's due
+  deliveries wait 60 seconds and the round goes on. While Keycloak does not answer, the round ends at that receiver:
+  those listed after it wait for the next round, also those whose token the dispatcher still holds.
 
 - **Once.** A row is claimed by one statement that locks it, so two dispatchers never both take it.
 - **The cap of 4 holds with several dispatchers**, because counting and claiming for one receiver happen under that
   receiver's lock: nobody else can count at the same time.
 - **After a crash.** The dead dispatcher's rows stay `delivering` until their lease ends, at most 60 seconds, and the
   next claim for that receiver puts them back. The lost attempt counts as one of the six. The receiver may get the
-  delivery twice, with the same ID.
+  delivery twice, with the same ID. A delivery put back is due at once, without the wait a failed attempt gets
+  (owner, 2026-12-06): its lease has already been waited out.
 - **Fair between receivers.** Each receiver gets at most its 4 places a round, so a full queue for one app does not
   hold back another's.
-- **The sweep**, every 30 seconds, by whichever dispatcher gets `pg_try_advisory_lock('sweep')`: expires, cancels what
-  lost its sender or consent, returns credits, removes old records and keys. A payload does not wait for the sweep
+- **The sweep**, every 30 seconds, by whichever dispatcher gets `pg_try_advisory_lock('sweep')`: writes the log lines
+  the API kept for it (owner, 2026-12-06; see "How the features meet"), expires, cancels what
+  lost its sender or consent, returns credits, removes old records and keys. Expiry is the sweep's: a delivery past
+  its `max_wait` is never taken for an attempt, but reads `pending` until the next sweep. A payload does not wait for the sweep
   (owner, 2026-12-06); the sweep only removes one that a final delivery still has, which a version that kept payloads
   may have left. Every step is a conditional statement, safe to run twice.
 - An index on status and retry time keeps the idle loop to one small query a second.
@@ -286,6 +329,10 @@ A balance belongs to one app and has a name the app invents (1 to 200 characters
 - `key`: the same app and key again within 24 hours returns the first answer and changes nothing **(proposal)**.
 - Rate limit: 6,000 a minute per app and 12,000 per address, counted apart from every other call **(call)**; a list
   counts once per balance. Today's 600 would make a per-request limiter useless.
+- **The light calls (owner, 2026-12-06, as built).** Credit calls, and reading, listing and cancelling deliveries
+  and listing subscriptions, are checked at the door only: one admitted just before a disable or a cut-off may still
+  be done just after. The delivery and subscription calls, subscribing and unsubscribing included, count with an
+  app's ordinary calls (600 a minute per app, 1,200 per address); credit calls keep their own 6,000.
 - Credit calls take the row's own lock, not the app's advisory lock **(call)**: that line holds 10.
 - At most 1,000,000 balances per app (owner, 2026-12-05); one more is refused with a clear error.
 
@@ -325,11 +372,12 @@ The owner asked for a map of how the features act on each other.
 | `spend` on `send` or `publish` | Taken from the **sender's** own balance, once per job and once per publish, not per copy | proposal |
 | The balance does not exist | Ignored; `.charged` is empty | owner |
 | The balance exists but is short | Refused at once (the owner's decision): 402, nothing queued, `retry_after` given | owner |
+| The `spend` is more than the balance can ever hold | The same 402, with no `retry_after`; not a 422 | owner, 2026-12-06 |
 | Several balances in `spend` | All or nothing, like `take` | call |
 | A job fails, expires or is cancelled | The credits go back, once, never above capacity | proposal |
-| A publish | Credits go back only when every copy is final and none was delivered | proposal |
+| A publish | Credits go back only when every copy is final and none was delivered. The sweep gives them back, about 30 seconds after the last copy ended, not the step that ends that copy; never, if no refund could be made for 30 days and the copies were deleted | proposal; by the sweep: owner, 2026-12-06 |
 | A publish with a skipped subscriber | Charged once if at least one copy was made. If every subscriber was skipped no copy was made, so nothing is charged, as with no subscriber at all; `.charged` is empty | call |
-| The skip's log line | One line in the publisher's and in the skipped subscriber's log stream, as a delivery's result is written: publication ID, event, both apps, and that the subscriber's queue was full. The publisher's line so names the skipped subscriber. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | owner (that it is logged, 2026-12-05; that the publisher may see the name, 2026-12-06); the rest is a call |
+| The skip's log line | One line in the publisher's and in the skipped subscriber's log stream: publication ID, event, both apps, and that the subscriber's queue was full. The publisher's line so names the skipped subscriber. Never the payload. Not counted against the app's log allowance. Lost if Loki is down. The publish does not wait for it (see "Lines the API does not write") | owner (that it is logged, 2026-12-05; that the publisher may see the name, that such a line is notice enough, and that the publish does not wait for it, 2026-12-06); the rest is a call |
 | The balance was deleted meanwhile | Nothing to return to; dropped | call |
 | The balance was deleted and made again under the same name meanwhile | The late refund lands in the new balance, never above its capacity. A refund goes to the app's balance of that name; doorman does not tell the two apart | owner, 2026-12-06 |
 | A receiver's `pace` | Each attempt takes 1 from the receiver's balance. Short: the delivery waits (not an attempt) and may expire. No such balance: no pacing | proposal; "each attempt" is a call |
@@ -339,7 +387,8 @@ The owner asked for a map of how the features act on each other.
 | A disabled app's balances and subscriptions | Kept. Its calls are refused at the door as today | call |
 | Users and permissions | The queue checks none. A payload may carry a user ID, which names the same person in every app | proposal |
 | Removing a member | Touches no balance, even one named after them | proposal |
-| Logs | Each final status is one line in the sender's and in the receiver's log stream: ID, kind, name, both apps, status, attempts, HTTP status. For an event's copy the publisher's line so names the subscriber. Never the payload. Not counted against the app's log allowance. Lost if Loki is down | proposal; the last two are calls; that a publisher may see the subscriber's name: owner, 2026-12-06 |
+| Logs | Each final status is one line in the sender's and in the receiver's log stream: ID, kind, name, both apps, status, attempts, HTTP status. For an event's copy the publisher's line so names the subscriber. Never the payload. Not counted against the app's log allowance. Lost if Loki is down. So one app's deliveries add lines to another app's logs | proposal; the last two are calls; that a publisher may see the subscriber's name, and that doorman writes its own lines into both apps' streams: owner, 2026-12-06 |
+| Lines the API does not write | A cancel, and a publish that skips a subscriber, answer without waiting on the log server. In the transaction that makes the change, the API stores which delivery or publication a line is due for, in a table of its own (`outcome_lines`: an ID only, never a payload). The dispatcher's sweep takes those rows, removes them, and then writes the lines: within about 30 seconds. A row is taken by one dispatcher, so a line is not normally written twice; a line the log server does not take is lost, as any is. At most about 10,000 rows are kept: a request that stores one more drops the oldest unwritten, so the table stays small when no dispatcher runs | owner, 2026-12-06 (that the request does not wait, the new table, and that a line may still be lost); the rest is a call |
 | Calls with lists | A list is checked whole first, counts once per entry against the limits, and stops at 100 entries, as P-01, P-03 and P-08 say | call |
 | A definition update | Still made under the app's lock. Sends and credits do not wait for it | call |
 | Sign-in, sessions, branding, members only | Untouched | |
@@ -376,7 +425,7 @@ never a job without the charge.
 | What | Then |
 |---|---|
 | Postgres is down | Sends and credit calls answer 503; nothing is charged or queued |
-| The dispatcher is down | Sends are accepted and wait; they expire as usual. Sign-in and checks are unaffected |
+| The dispatcher is down | Sends are accepted and wait; they are expired, cancelled and refunded only once one runs again. The lines of cancels and of skipped subscribers wait, at most about 10,000, the oldest dropped. Sign-in and checks are unaffected |
 | Keycloak is down | No token, so nothing is claimed and no attempt is counted; tried again every round |
 | The receiver is down, slow or answers an error | The attempt failed; retries; `failed` after the sixth |
 | The dispatcher dies during an attempt | The delivery is taken again when its lease ends, within 60 seconds: the receiver may get it twice, with the same ID |
@@ -414,7 +463,10 @@ profile already describes any module. No new library is needed.
   modules' adapters. Everywhere else a module's adapter opens its own session.
 
 **Deployment.** New tables (`balances`, `credit_keys`, `deliveries`, `publications`, `subscriptions`) join
-`m0001_initial.py`. A new secret in `.env`. The `doorman-callbacks` client is in the realm file.
+`m0001_initial.py`. A new secret in `.env`. The `doorman-callbacks` client is in the realm file. Since 2026-12-06
+`outcome_lines` joins them too. By ADR 0015 there is no migration file: it is a new table and no existing table
+changed, so a database made before it needs nothing by hand; doorman creates the table at its next start, before the
+dispatcher starts (`docs/guide/operators.md`, "Data made by an older version").
 
 **No existing data to carry over.** There is no production deployment; the owner had the local data wiped on
 2026-12-05, and a developer's realm is made again from the realm file. So these features have no backfill of scopes
@@ -462,3 +514,24 @@ Decided by the owner on 2026-12-06, after the build:
   receivers. The publish answer still gives only numbers.
 - **Refunds.** A late refund to a balance that was deleted and made again under the same name lands in the new one,
   never above its capacity. Nothing was changed for it.
+
+Answered by the owner on 2026-12-06, the twelve questions of `docs/rules/proposed.md`:
+
+- **Kept as built** (ten): a publish's credits come back by the sweep; a short pace makes every delivery it paces
+  wait together; a delivery put back after a lost lease is due at once; an attempt is 10 seconds for the call after
+  at most 3 to look the name up; a `spend` above the capacity answers 402; the light calls are checked at the door
+  only and counted with ordinary calls; doorman writes its own lines into both apps' log streams, and a skipped
+  subscriber is told by such a line; withdrawn consent cancels by the next claim or sweep; while Keycloak does not
+  answer a claim round ends there, and a refused token makes the receiver wait 60 seconds; the small differences
+  between this design and the code are accepted as they are.
+- **Changed** (two): consent is read again just before each post, not only once in the claim round ("Delivery"); a
+  cancel and a publish that skips a subscriber answer without waiting on the log server, their lines stored with
+  the change and written by the dispatcher ("How the features meet", "Lines the API does not write").
+- **The small differences accepted**, so that this page is not read against the code: a send names up to 100 apps
+  (50 is for the lists of a definition); only a call that went through is remembered under its `key`; expiry is the
+  sweep's; an endpoint that cannot be called is a failed attempt, and only a name's first address is tried; a
+  subscription whose publisher no longer lists the app stays and counts; the number waiting can pass a cap by the
+  few deliveries that come back from an attempt; a sender disabled between the door and the send may be told 404
+  where 401 was due; a disabled app keeps its callback scope; a dispatcher with no free thread claims nothing in
+  that round; `deliveries.verify` allows no difference between clocks; the names of skipped subscribers are kept
+  with the publication for 30 days and no route shows them.

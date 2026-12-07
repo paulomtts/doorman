@@ -13,6 +13,19 @@ A final whole-branch review found nothing critical. Its Important findings are f
 and delivery semantics, then the sweep and the dispatcher process). Those commits pass `xarch check --strict`, ruff,
 2545 server tests, 558 SDK tests, `mkdocs build --strict`, `alembic check` on Postgres 18 and `deploy/sdk_e2e.py`.
 
+The maintainer answered the twelve owner questions on 2026-12-06: ten "yes, as built" and two "no". Both "no"
+answers are built and **not committed, and neither has had a live run**:
+
+- **Consent is read again just before each post** (Q10). The sender, the receiver, the consent or subscription and
+  the address are read after the claim; a post no longer allowed is not made. The delivery goes back to `pending`,
+  due at once, and the attempt is not counted (`Queue.release`, result `Withheld`); the sweep then cancels and
+  refunds it as before. A receiver disabled in between is withheld the same way and waits. The pace credit stays
+  spent. When the read fails nothing is posted and nothing is written: the lease runs out, and that attempt counts.
+- **The API writes no delivery line to Loki** (Q5). A cancel and a publish that skips a subscriber store a reference
+  in the new table `outcome_lines`, in their own transaction, and answer. A dispatcher's sweep takes the rows
+  (`FOR UPDATE SKIP LOCKED`, deleted in the transaction that takes them) and writes the lines, so within about 30
+  seconds. A line can still be lost; the table keeps at most 10,000 rows, the oldest dropped first.
+
 ## Open
 
 1. **The live checks and the scoped re-review are done; three Low findings are open.** On 2026-12-06, on commit
@@ -28,33 +41,25 @@ and delivery semantics, then the sweep and the dispatcher process). Those commit
    - Fixed after the review, same day: a fourth finding (a lapsed sixth attempt could be posted a seventh time) and
      three loosened sweep assertions in `tests/worker/test_dispatcher.py`. 2557 server tests pass. Neither fix has had
      a live run.
-2. **Rewrite `docs/rules/proposed.md`** against the finished code, then get the maintainer's approval of the exact
-   wording, then apply it to `docs/rules/invariants.md` and write Lean 4 proofs in `docs/rules/lean/`.
-   - Remove process wording ("found by review", "measured during the build", "A review noted", "The build did not
-     wipe…"). Soften "mostly hurts itself".
-   - R-INV-07 "apart from doorman's own lines (R-INV-11)"; R-INV-08's Then clause is false and silently drops the
-     approved log-stream guarantee; R-INV-08 vs R-INV-11 on what a receiver sees; R-INV-10(5) a failed in-flight
-     attempt goes back to pending and the sweep cancels it; R-INV-10(1) a send may answer 404, not 401.
-   - P-34 consent timing (consent is read at most about 5 s + 13 s before a post); P-35 a 503 may have done both or
-     neither, resend with the same `key`; P-37 `create` refills first; P-38 `finish` ignores `lease_until`; sweep
-     timing; cite tests that actually assert the claim, and the right test file.
-   - Cut the owner questions from 17 to about 12 (merge Q2 into Q1, Q8 into Q13, Q11 into Q10, Q12 into Q17; drop Q16;
-     put the 429 half of Q14 in the rule text; add the claim-round and token-less-receiver items).
-   - Made stale by the decisions of 2026-12-06 (line numbers as of `b2fdc1a`):
-     - Storage: R-INV-37 "What is kept" (lines 344 to 346) says a payload is stored until 3 days after the final
-       status. It is now removed with the final status; to cite:
-       `test_the_change_that_makes_a_delivery_final_removes_its_payload`.
-     - Publisher visibility: Q14's second half (line 89) is answered yes, so with its 429 half in the rule text Q14
-       goes; H-32 in the table of holes (line 53) is open only for Q13; R-INV-08's "Not covered, by design" item on a
-       publish (lines 175 to 177) becomes the owner's decision, not a question; H-32 point 3 and "To close the
-       third…" (lines 923 to 927) quote the design's old "not for whom" as if it stood alone. P-34's "never which"
-       (line 407) and H-34's last point, "no route shows them" (line 957), are true of the answer and the routes, but
-       should say that the publisher's log line names the skipped subscriber.
-     - Refunds: Q3 (line 78) is answered yes and goes; H-25 (line 46, and lines 837 to 843) is decided, not open, and
-       its "The spec … does not say" is no longer so; P-36 "By name (Q3)" (lines 482 to 485) drops the question;
-       "No test pins…" (lines 508 and 842) is no longer so:
-       `test_a_late_refund_lands_in_a_balance_deleted_and_made_again_under_the_name_never_above_its_capacity`.
-     - So two more owner questions go than the cut above counts: Q3, and what is left of Q14.
+   - The two changes of 2026-12-06 (above) pass the whole gate with 2618 server tests and 558 SDK tests. Not checked,
+     for want of a Postgres server and a live stack where they were built: `alembic check` on Postgres, the new
+     table and its `SKIP LOCKED` statements on Postgres, `deploy/e2e.py` and `deploy/sdk_e2e.py`. `e2e.py` has one
+     new check that has never run ("the cancel's line is written by a dispatcher afterwards, once") and waits up to
+     75 s, not 30, for a skip's line. No test runs two dispatchers at once.
+2. **`docs/rules/proposed.md` holds no open question (2026-12-06) and waits for the maintainer's approval of the
+   exact wording.** Nothing is applied to `docs/rules/invariants.md` and no Lean 4 proof is written in
+   `docs/rules/lean/` until then.
+   - It holds 17 entries (R-INV-06, 07, 08, 10, 11, 25, 32, 33, 37 with R-P-31, R-A9, R-A10, and P-34 to P-38). The
+     twelve questions are in its list "Decided by the owner, 2026-12-06", with the three earlier decisions.
+   - Reworded for the two "no" answers: R-INV-08, R-INV-10, R-INV-11, R-INV-25, R-INV-33, R-INV-37, P-34, P-36 and
+     P-38. Holes run to H-36; of H-15 to H-36 none is open. H-29 (lines written inside the request) and H-35 (consent
+     read once in the claim round) are closed in the code.
+   - Every test, table row and live check it cites was checked by script to exist in the file named, again after the
+     rewording. Named in the page as having no test: the order of the checks in a send (404 before 401), a commit
+     whose answer is lost (P-35, R-INV-11), a result written after its lease ran out and two dispatchers at once
+     (P-38), a post that began before consent was withdrawn, on Postgres or live (P-34), and the delivery that waits
+     alone for its pace in a claim (H-26).
+   - The three Low findings of item 1 are in the page as limits: P-38 "Not promised", H-36 and R-INV-11.
 3. **Maintainer decisions, answered 2026-12-06.** All three are in the design, marked "owner, 2026-12-06".
    - Storage: a payload is removed as soon as its delivery is final (`delivered`, `failed`, `expired`, `cancelled`),
      in the statement that makes it final; the record is still kept 30 days. Built. The sweep's payload step stays
@@ -81,6 +86,8 @@ claim pacing; the opt-in Postgres proofs.
   new tables, the `publications.skipped` column and the realm's `doorman-callbacks` client: wipe the database and
   Keycloak data once (see "Data made by an older version" in `docs/guide/operators.md`) and add
   `DOORMAN_CALLBACKS_SECRET` to `.env`.
+- A database that already has jobs and credits, made before the table `outcome_lines` was added, needs nothing by
+  hand: the API creates the table when it starts (ADR 0015). Start the API before a dispatcher, as Compose does.
 - Live checks use a throwaway Compose project with an override file kept outside the repository. Registrations are
   limited to 10 a minute per address: start `deploy/e2e.py` and `deploy/sdk_e2e.py` at least a minute apart. `e2e.py`
   takes about 450 s.

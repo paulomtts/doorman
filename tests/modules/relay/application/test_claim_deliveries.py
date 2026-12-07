@@ -8,7 +8,7 @@ import pytest
 from app.kernel.refill import STEADY, Refill
 from app.modules.relay.application.ports.outcomes import Outcomes
 from app.modules.relay.contract import Attempt, ClaimDeliveries, Claimed, DeliverAttempt, Delivered, Unreachable
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, FAILED, LEASE, PENDING, Subscription
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERING, EVENT, FAILED, JOB, LEASE, PENDING, Subscription
 from tests.fakes.clock import FakeClock
 from tests.fakes.relay import FakeCallbacks, FakeCallbackTokens, FakeQueue
 from tests.modules.relay.application.helpers import EVERY_30_S, PEERS, balance, controller, queued
@@ -39,12 +39,16 @@ def body(number, attempt=1, payload=PAYLOAD, kind="job"):
 
 def copy_attempt(number):
     """The first attempt of an event's copy, to `shop`'s endpoint `jobs`."""
-    return Attempt(an_id(number), "shop", 1, JOBS_URL, "token-for-shop", body(number, kind=EVENT), NOW_S + LEASE)
+    return Attempt(
+        an_id(number), "shop", 1, JOBS_URL, "token-for-shop", body(number, kind=EVENT), NOW_S + LEASE, EVENT, "billing", "refund"
+    )
 
 
 def attempt(number, attempt=1, receiver="shop", claimed_at=NOW_S):
     url = BILLING_URL if receiver == "shop" else JOBS_URL
-    return Attempt(an_id(number), receiver, attempt, url, f"token-for-{receiver}", body(number, attempt), claimed_at + LEASE)
+    return Attempt(
+        an_id(number), receiver, attempt, url, f"token-for-{receiver}", body(number, attempt), claimed_at + LEASE, JOB, "billing", "refund"
+    )
 
 
 def shop(*numbers, **fields):
@@ -70,7 +74,7 @@ def own_label(*numbers, **fields):
 
 def label_attempt(number, attempt=1):
     sent = f'{{"id":"{an_id(number)}","kind":"job","sender":"shop","name":"print-label","payload":{PAYLOAD},"attempt":{attempt}}}'
-    return Attempt(an_id(number), "shop", attempt, JOBS_URL, "token-for-shop", sent, NOW_S + LEASE)
+    return Attempt(an_id(number), "shop", attempt, JOBS_URL, "token-for-shop", sent, NOW_S + LEASE, JOB, "shop", "print-label")
 
 
 @pytest.mark.parametrize(
@@ -440,7 +444,18 @@ def test_a_lost_sixth_attempt_fails_and_is_recorded():
 
 
 def test_an_attempt_never_shows_its_url_token_or_payload():
-    secret = Attempt(an_id(1), "shop", 1, "https://shop.example/hook?key=s3cret", "tok3n", body(1, payload='{"card": "4242"}'), NOW_S)
+    secret = Attempt(
+        an_id(1),
+        "shop",
+        1,
+        "https://shop.example/hook?key=s3cret",
+        "tok3n",
+        body(1, payload='{"card": "4242"}'),
+        NOW_S,
+        JOB,
+        "billing",
+        "refund",
+    )
     shown = repr(Claimed((secret,))) + repr(DeliverAttempt(secret))
     assert not any(text in shown for text in ("s3cret", "tok3n", "4242"))
 

@@ -92,8 +92,9 @@ def build(
 def build_relay(engine: Engine, clock: Clock, tokens: CallbackTokenClient, webhooks: Webhooks, loki: Loki) -> RelayController:
     """The relay, for the API and for the dispatcher alike. The API gives a token client with no secret, so it never
     holds the `doorman-callbacks` secret and asks Keycloak for no callback token, and webhooks with no client, which
-    make none as they never post: delivering is the dispatcher's."""
+    make none as they never post: delivering is the dispatcher's. So is every line about a delivery: only the
+    dispatching side is given the log server."""
     peers, queue, subscriptions, outcomes = DbPeers(engine), DbQueue(engine), DbSubscriptions(engine), LokiOutcomes(loki)
-    sending = SendingService(peers, queue, subscriptions, outcomes, clock)
+    sending = SendingService(peers, queue, subscriptions, clock)
     dispatch = DispatchService(peers, queue, subscriptions, KeycloakCallbackTokens(tokens), HttpCallbacks(webhooks), outcomes, clock)
     return RelayController(sending, dispatch, SubscriptionService(peers, subscriptions))

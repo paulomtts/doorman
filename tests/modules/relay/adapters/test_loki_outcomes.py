@@ -7,7 +7,7 @@ import pytest
 from app.kernel.errors import Unavailable
 from app.modules.relay.adapters import loki_outcomes
 from app.modules.relay.adapters.loki_outcomes import LokiOutcomes
-from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, FAILED, JOB, Record
+from app.modules.relay.domain.delivery import CANCELLED, DELIVERED, FAILED, JOB, Record, Skip
 from app.modules.relay.domain.values import PublicationId
 from app.platform.loki import Loki, LokiRefused
 
@@ -87,7 +87,7 @@ def skip_line(subscriber, publisher="shop"):
 def test_skips_are_one_push_of_each_line_to_the_publisher_and_to_its_subscriber(monkeypatch):
     loki = Mock(spec=Loki)
     monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
-    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm", "billing"), "order-shipped")
+    LokiOutcomes(loki).skipped((Skip(PublicationId("p1"), "shop", "order-shipped", ("crm", "billing")),))
     loki.push.assert_called_once()
     (streams,) = loki.push.call_args.args
     assert loki.push.call_args.kwargs == {"timeout": 2.0}
@@ -102,7 +102,7 @@ def test_skips_are_one_push_of_each_line_to_the_publisher_and_to_its_subscriber(
 def test_a_publisher_that_skipped_itself_gets_its_line_once(monkeypatch):
     loki = Mock(spec=Loki)
     monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
-    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("shop",), "order-shipped")
+    LokiOutcomes(loki).skipped((Skip(PublicationId("p1"), "shop", "order-shipped", ("shop",)),))
     (streams,) = loki.push.call_args.args
     assert [(stream["stream"], len(stream["values"])) for stream in streams] == [({"app": "shop"}, 1)]
 
@@ -115,7 +115,7 @@ def test_the_skips_push_waits_at_most_2_seconds():
         return httpx.Response(204)
 
     loki = Loki(httpx.Client(transport=httpx.MockTransport(handle), timeout=10), "http://loki:3100")
-    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm",), "order-shipped")
+    LokiOutcomes(loki).skipped((Skip(PublicationId("p1"), "shop", "order-shipped", ("crm",)),))
     assert waited == [{"connect": 2, "read": 2, "write": 2, "pool": 2}]
 
 
@@ -135,7 +135,7 @@ def test_a_final_status_s_push_waits_at_most_2_seconds():
 def test_a_skip_s_line_loki_does_not_take_is_lost_and_nothing_raises(error):
     loki = Mock(spec=Loki)
     loki.push.side_effect = error
-    LokiOutcomes(loki).skipped(PublicationId("p1"), "shop", ("crm",), "order-shipped")
+    LokiOutcomes(loki).skipped((Skip(PublicationId("p1"), "shop", "order-shipped", ("crm",)),))
     loki.push.assert_called_once()
 
 
@@ -209,3 +209,31 @@ def test_a_push_that_fails_does_not_stop_the_next():
     loki.push.side_effect = [RuntimeError("one"), None]
     LokiOutcomes(loki).records(tuple(Record(f"d{n}", JOB, "billing", "shop", "refund", CANCELLED, 0, None, None) for n in range(600)))
     assert loki.push.call_count == 2
+
+
+def test_the_skips_of_several_publishes_are_one_push(monkeypatch):
+    """A dispatcher writes what several publishes left for it together, so a slow log server costs one wait."""
+    loki = Mock(spec=Loki)
+    monkeypatch.setattr(loki_outcomes.time, "time_ns", lambda: AT)
+    skips = (Skip(PublicationId("p1"), "shop", "order-shipped", ("crm",)), Skip(PublicationId("p2"), "desk", "ticket-closed", ("crm",)))
+    LokiOutcomes(loki).skipped(skips)
+    loki.push.assert_called_once()
+    (streams,) = loki.push.call_args.args
+    second = {"publication": "p2", "event": "ticket-closed", "publisher": "desk", "subscriber": "crm", "status": "skipped"}
+    assert [(stream["stream"], [json.loads(text) for _, text in stream["values"]]) for stream in streams] == [
+        ({"app": "shop"}, [skip_line("crm")]),
+        ({"app": "crm"}, [skip_line("crm"), second | {"reason": "queue full"}]),
+        ({"app": "desk"}, [second | {"reason": "queue full"}]),
+    ]
+
+
+def test_skips_go_in_pushes_of_at_most_1000_lines():
+    loki = Mock(spec=Loki)
+    LokiOutcomes(loki).skipped(tuple(Skip(PublicationId(f"p{n}"), "shop", "order-shipped", ("crm", "billing")) for n in range(300)))
+    assert [sum(len(stream["values"]) for stream in call.args[0]) for call in loki.push.call_args_list] == [1000, 200]
+
+
+def test_no_skips_push_nothing():
+    loki = Mock(spec=Loki)
+    LokiOutcomes(loki).skipped(())
+    loki.push.assert_not_called()

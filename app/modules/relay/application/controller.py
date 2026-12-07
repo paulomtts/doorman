@@ -47,6 +47,7 @@ from app.modules.relay.contract import (
     Unsubscribe,
     Unsubscribed,
     UnsubscribeResult,
+    Withheld,
 )
 from app.modules.relay.domain.delivery import DELIVERED, FAILED
 from app.modules.relay.domain.errors import (
@@ -180,6 +181,8 @@ class RelayController:
             return Unreachable()
         if record is None:
             return Lost()
+        if record.attempts < command.attempt.number:
+            return Withheld()
         return Delivered() if record.status == DELIVERED else Failed() if record.status == FAILED else Retrying()
 
     def sweep(self, command: SweepQueue) -> SweepQueueResult:

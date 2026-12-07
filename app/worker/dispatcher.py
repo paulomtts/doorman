@@ -15,6 +15,7 @@ from app.modules.relay.contract import (
     Retrying,
     SweepQueue,
     Unreachable,
+    Withheld,
 )
 
 log = logging.getLogger(__name__)
@@ -102,10 +103,10 @@ class Dispatcher:
         try:
             answer = self._relay.deliver(DeliverAttempt(attempt))
             match answer:
-                case Delivered() | Retrying() | Failed() | Lost():
+                case Delivered() | Retrying() | Failed() | Withheld() | Lost():
                     pass
                 case Unreachable():
-                    log.warning("Delivery %s: its result could not be written; its lease will run out.", attempt.id)
+                    log.warning("Delivery %s: the database did not answer; its lease will run out.", attempt.id)
                 case _:
                     log.error("Delivery %s answered %s.", attempt.id, type(answer).__name__)
         except Exception as error:

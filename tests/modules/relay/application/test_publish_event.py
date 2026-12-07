@@ -1,11 +1,11 @@
 """Use case: an app publishes an event, and each app subscribed that it lets hear it gets a copy."""
 
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
 from app.modules.relay.application.ports.outcomes import Outcomes
-from app.modules.relay.application.ports.queue import Publication
+from app.modules.relay.application.ports.queue import Lines, Publication
 from app.modules.relay.contract import (
     Published,
     PublishEvent,
@@ -16,7 +16,7 @@ from app.modules.relay.contract import (
     TooLarge,
     Unreachable,
 )
-from app.modules.relay.domain.delivery import EVENT, PENDING, Subscription
+from app.modules.relay.domain.delivery import EVENT, PENDING, Skip, Subscription
 from tests.fakes.relay import FakeQueue, FakeSubscriptions
 from tests.modules.relay.application.helpers import EVERY_30_S, balance, controller
 from tests.modules.relay.builders import AN_ID, NOW_S, a_peer, records
@@ -223,46 +223,48 @@ def test_the_same_key_again_queues_nothing_more():
     assert len(queue.rows) == 2
 
 
-def test_one_subscriber_s_queue_full_skips_only_it_and_says_so_once():
+def test_one_subscriber_s_queue_full_skips_only_it_and_keeps_one_line_for_a_dispatcher():
     queue, outcomes = FakeQueue(records(1000, sender="shop", receiver="crm")), Mock(spec=Outcomes)
     published = controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH).publish(shipped())
     assert published == Published(AN_ID, 1, 1, {})
     assert [row.receiver for row in queue.rows.values() if row.sender == "shop"] == ["crm"] * 1000 + ["billing"]
-    outcomes.skipped.assert_called_once_with(published.id, "shop", ("crm",), "order-shipped")
-    outcomes.record.assert_not_called()
+    assert queue.lines(100) == Lines((), (Skip(published.id, "shop", "order-shipped", ("crm",)),))
+    assert outcomes.mock_calls == []
 
 
-def test_every_subscriber_s_queue_full_queues_nothing_and_says_so_for_all_at_once():
+def test_every_subscriber_s_queue_full_queues_nothing_and_keeps_one_line_naming_them_all():
     full = [*records(1000, sender="shop", receiver="crm"), *records(10_000, receiver="billing", start=2000)]
     queue, outcomes = FakeQueue(full), Mock(spec=Outcomes)
     published = controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH).publish(shipped())
     assert (published, len(queue.rows), queue.jobs) == (Published(AN_ID, 0, 2, {}), 11_000, {})
-    assert outcomes.skipped.call_args_list == [call(published.id, "shop", ("billing", "crm"), "order-shipped")]
+    assert queue.lines(100) == Lines((), (Skip(published.id, "shop", "order-shipped", ("billing", "crm")),))
+    assert outcomes.mock_calls == []
 
 
-def test_the_same_key_again_after_a_skip_answers_the_first_and_says_nothing_more():
+def test_the_same_key_again_after_a_skip_answers_the_first_and_keeps_no_second_line():
     queue, outcomes = FakeQueue(records(1000, sender="shop", receiver="crm")), Mock(spec=Outcomes)
     relay = controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH)
     first = relay.publish(shipped(key="k"))
     again = relay.publish(shipped(key="k"))
     assert again == first == Published(AN_ID, 1, 1, {})
-    outcomes.skipped.assert_called_once()
+    assert queue.lines(100) == Lines((), (Skip(first.id, "shop", "order-shipped", ("crm",)),))
+    assert outcomes.mock_calls == []
 
 
-def test_a_key_another_request_published_under_first_says_nothing():
-    """The queue found the key's first answer itself, inside its transaction: that publish's skips were said by it."""
+def test_a_key_another_request_published_under_first_keeps_no_line():
+    """The queue found the key's first answer itself, inside its transaction: that publish's line was kept by it."""
     queue, outcomes = FakeQueue(publications={("shop", "k"): (FIRST, NOW_S)}), Mock(spec=Outcomes)
     queue.published = lambda publisher, key, now: None
     assert controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH).publish(shipped(key="k")) == Published(
         "first", 1, 1, {}
     )
-    outcomes.skipped.assert_not_called()
+    assert (queue.lines(100), outcomes.mock_calls) == (Lines((), ()), [])
 
 
-def test_a_publish_with_no_skip_says_nothing():
-    outcomes = Mock(spec=Outcomes)
-    controller(peers=PEERS, outcomes=outcomes, subscribed=BOTH).publish(shipped())
-    outcomes.skipped.assert_not_called()
+def test_a_publish_with_no_skip_keeps_no_line():
+    queue, outcomes = FakeQueue(), Mock(spec=Outcomes)
+    controller(peers=PEERS, queue=queue, outcomes=outcomes, subscribed=BOTH).publish(shipped())
+    assert (queue.lines(100), outcomes.mock_calls) == (Lines((), ()), [])
 
 
 def test_a_subscriber_no_longer_listed_costs_no_read_of_its_app():

@@ -126,6 +126,13 @@ class Lost:
 
 
 @dataclass(frozen=True)
+class Withheld:
+    """Read just before the post, the delivery was no longer allowed, or no longer went to the address it was claimed
+    for: nothing was posted, and it waits again with this attempt not counted. The next claim or sweep cancels it if
+    it is still not allowed."""
+
+
+@dataclass(frozen=True)
 class Swept:
     expired: int
     cancelled: int
@@ -142,7 +149,7 @@ ReadDeliveriesResult = DeliveriesRead | Unknown | Rejected | Unreachable
 ListDeliveriesResult = DeliveriesListed | Rejected | Unreachable
 CancelDeliveriesResult = Cancelled | Rejected | Unreachable
 ClaimDeliveriesResult = Claimed | Unreachable
-DeliverAttemptResult = Delivered | Retrying | Failed | Lost | Unreachable
+DeliverAttemptResult = Delivered | Retrying | Failed | Withheld | Lost | Unreachable
 SweepQueueResult = Swept | Busy | Unreachable
 PublishEventResult = Published | Rejected | Short | TooLarge | Refused | Unreachable
 SubscribeResult = Subscribed | Unknown | Rejected | Refused | Unreachable

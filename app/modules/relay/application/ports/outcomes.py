@@ -1,7 +1,6 @@
 from typing import Protocol
 
-from app.modules.relay.domain.delivery import Record
-from app.modules.relay.domain.values import PublicationId
+from app.modules.relay.domain.delivery import Record, Skip
 
 
 class Outcomes(Protocol):
@@ -13,12 +12,13 @@ class Outcomes(Protocol):
 
     def records(self, deliveries: tuple[Record, ...]) -> None:
         """Writes the line `record` writes for each of these deliveries, in as few short calls as their number allows
-        (one for up to 500): an app's cancel, a claim and the sweep wait on it. Lines that cannot be written are lost,
-        and the deliveries are not affected. Never raises."""
+        (one for up to 500): a claim and the sweep wait on it. Lines that cannot be written are lost, and the
+        deliveries are not affected. Never raises."""
         ...
 
-    def skipped(self, publication: PublicationId, publisher: str, subscribers: tuple[str, ...], event: str) -> None:
-        """Writes, in one short call, one line for each subscriber left out of a publish because its queue was full,
-        each for the publisher and for that subscriber and naming both; never the payload. Lines that cannot be
-        written are lost, and the publish is not affected."""
+    def skipped(self, skips: tuple[Skip, ...]) -> None:
+        """Writes one line for each subscriber each of these publishes left out because its queue was full, each for
+        the publisher and for that subscriber and naming both; never the payload. In as few short calls as their
+        number allows: the sweep waits on it. Lines that cannot be written are lost, and the publishes are not
+        affected. Never raises."""
         ...

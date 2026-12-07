@@ -1,4 +1,4 @@
-from sqlalchemy import Index, Text, UniqueConstraint, text
+from sqlalchemy import Index, Integer, Text, UniqueConstraint, text
 from sqlmodel import JSON, BigInteger, Column, Field, SQLModel
 
 
@@ -82,3 +82,16 @@ class SubscriptionRow(SQLModel, table=True):
     publisher: str = Field(primary_key=True)
     event: str = Field(primary_key=True)
     endpoint: str
+
+
+class LineRow(SQLModel, table=True):
+    """A log line still to be written about a delivery its sender cancelled, or about a publish that left a subscriber
+    out: only which one, never a payload. Written in the transaction that makes the change, and removed by the process
+    that takes it to write it. `id` only orders the rows, oldest first."""
+
+    __tablename__ = "outcome_lines"
+    id: int | None = Field(
+        default=None, sa_column=Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    )
+    delivery_id: str | None = None
+    publication_id: str | None = None

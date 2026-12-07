@@ -49,7 +49,8 @@ status = await doorman.deliveries.get(job.id)
 - `max_wait` is 1 to 604,800 seconds (7 days), and 7 days when left out. A job not delivered by then is `expired`.
 - `key` (1 to 100 characters) makes a send safe to repeat: the same app and key within 24 hours gets the first send's
   answer, and nothing new is queued or charged. The SDK raises `DoormanError` when that first send went to other
-  apps.
+  apps. Only a send or a publish that was accepted is remembered under its key: one that was refused leaves no key,
+  and the same key sent again is tried anew.
 - An app that does not exist, does not accept the job's name, or does not accept it from you: 404, the same for all
   three. The receiver's queue full (below): 429. A payload over 64 KiB: 413. A balance in `spend` short: 402
   ([below](#pay-for-a-send)).
@@ -83,7 +84,8 @@ held = await doorman.events.subscriptions()    # [Subscription(event, endpoint)]
   and the publisher's log has a line naming the subscriber for each copy that reached a final status.
 - A subscriber is **skipped** when its queue holds 1,000 waiting from this publisher, or 10,000 in all. It gets no
   copy of this publish, and nothing is kept for it to receive later; the others get theirs. The skip is written to
-  the publisher's and the subscriber's logs, in a line that names the subscriber.
+  the publisher's and the subscriber's logs, in a line that names the subscriber. The publish does not wait for that
+  line: it is written afterwards, within about 30 seconds.
 - A subscription is to `<publisher>.<event>`, at one of your own endpoints. Subscribing again does nothing; with
   another endpoint it moves the subscription. A new subscriber gets only what is published afterwards. An event that
   does not exist and one you may not hear both answer 404; an endpoint you do not declare, 422. After `unsubscribe`,
@@ -133,15 +135,21 @@ async def hook(request: Request) -> Response:
 | `cancelled` | Dropped while pending. Final |
 
 - **An attempt fails** on anything but a 2xx within 10 seconds (3 to connect): a refused connection, a timeout, a
-  redirect, any other status. The answer's body is not read, and `Retry-After` is ignored. The endpoint's name is
-  looked up first, for up to 3 seconds, so an attempt takes at most 13 seconds.
+  redirect, any other status. The answer's body is not read, and `Retry-After` is ignored. The 10 seconds are for
+  the call, after at most 3 to look the endpoint's name up: an attempt takes at most 13 seconds.
+- An endpoint that cannot be called (its name does not resolve, or resolves to an address that is not public) is a
+  failed attempt, and counts as one of the six. Only the first address a name gives is tried.
 - **Six attempts.** The retries wait 10 seconds, 1 minute, 5 minutes, 30 minutes and 2 hours: about 2 hours 36
   minutes in all, unless `max_wait` ends it sooner. `max_wait` counts from the send, waits between retries included.
 - At most 4 attempts are in flight to one receiver at a time; the rest wait.
-- Whether the receiver still accepts the job, the subscription, and whether the sender is enabled are read again at
-  every attempt. A delivery that lost them is cancelled. A disabled sender's waiting deliveries are cancelled
-  within about 30 seconds; a disabled receiver gets nothing, and its deliveries wait and may expire. A secret renewal
-  cancels nothing.
+- Whether the receiver still accepts the job, the subscription, the endpoint's address, and whether the sender and
+  the receiver are enabled are read again for every attempt: when it is taken from the queue, and once more just
+  before the post. A delivery that is no longer allowed by then is not posted. It waits again, that attempt is not
+  counted, and it is cancelled within about 30 seconds unless it is allowed again by then. A disabled sender's
+  waiting deliveries are cancelled within about 30 seconds; a disabled receiver gets nothing, and its deliveries
+  wait and may expire. A secret renewal cancels nothing.
+- A delivery past its `max_wait` is never sent, but it still reads `pending`, and can still be cancelled, until the
+  dispatcher's next sweep makes it `expired`: up to about 30 seconds.
 - If the process delivering an attempt dies, the delivery is taken again within 60 seconds: the receiver may get it
   twice, with the same ID. An attempt that could not start within 45 seconds of being claimed is not made, and is
   taken again a minute after it was claimed; it counts as one of the six.
@@ -157,7 +165,9 @@ cancelled = await doorman.deliveries.cancel(job.id)      # the IDs that were can
 ```
 
 An app reads and cancels only what it sent. `get` and `cancel` take one ID or a list of up to 100; `list` walks every
-page. Only a `pending` delivery can be cancelled. doorman removes a payload as soon as its delivery is final
+page. Only a `pending` delivery can be cancelled. A cancel answers as soon as it is written; its line in the logs
+(below) is written afterwards. These calls, and `subscriptions()`, are checked when the request arrives only: one
+that arrived just before the app was disabled, or its secret renewed, may still be done just after. doorman removes a payload as soon as its delivery is final
 (`delivered`, `failed`, `expired` or `cancelled`), and the delivery itself 30 days later.
 
 ## Pay for a send
@@ -192,6 +202,9 @@ await doorman.credits.create("hooks", capacity=10, refill=Steady(10, per=MINUTE)
 
 When the balance is short, the delivery waits, which is not an attempt, until the balance would hold a credit (60
 seconds when it never refills by itself); it may expire meanwhile. With no balance of that name, nothing is paced.
+While a balance is short, every delivery it paces waits together, whoever sent it; your deliveries to other endpoints
+go ahead. A credit taken for an attempt is not given back when the attempt fails, nor when the delivery turned out
+to be no longer allowed just before the post and was not sent.
 
 ## Security
 
@@ -216,8 +229,10 @@ No app can obtain such a token, and one is useless against doorman, Keycloak or 
   link-local, and the like), nothing is sent and the attempt fails. The connection goes to the address that was
   checked. A receiver reachable only through NAT64 (its name gives only `64:ff9b::/96` addresses) cannot be called.
 - No payload or callback token is ever written to a log. Each final status is one line in the sender's and in the
-  receiver's log stream, with the delivery's ID, kind, name, both apps, status, attempts and HTTP status. A line is
-  lost if Loki is down; the delivery is not affected.
+  receiver's log stream, with the delivery's ID, kind, name, both apps, status, attempts and HTTP status. The
+  dispatcher writes every such line; the line of a delivery you cancelled, and a skipped subscriber's, within about
+  30 seconds of the call. A line is lost if Loki does not take it, and one of a cancel or a skip also if 10,000 newer
+  ones wait to be written; the delivery is not affected.
 
 ## On your machine
 

@@ -20,12 +20,24 @@ from app.modules.relay.contract import (
     SweepQueue,
     Swept,
     Unreachable,
+    Withheld,
 )
 from app.worker.dispatcher import GRACE, Dispatcher
 
 
 def attempt(number: int) -> Attempt:
-    return Attempt(DeliveryId(f"d{number}"), "shop", 1, "http://shop.example/hooks?k=v", "token-for-shop", '{"payload":1}', 0)
+    return Attempt(
+        DeliveryId(f"d{number}"),
+        "shop",
+        1,
+        "http://shop.example/hooks?k=v",
+        "token-for-shop",
+        '{"payload":1}',
+        0,
+        "job",
+        "billing",
+        "refund",
+    )
 
 
 def relay(claims: list | None = None, deliver: object = None, sweep: object = None) -> Mock:
@@ -283,16 +295,16 @@ def test_a_failure_inside_one_delivery_does_not_stop_the_others():
 
 
 def test_every_answer_a_delivery_may_get_frees_its_thread():
-    answers = iter([Retrying(), Failed(), Lost(), Unreachable(), None])
-    fake = relay([Claimed(tuple(attempt(n) for n in range(5)))], deliver=lambda command: next(answers))
-    dispatcher = Dispatcher(fake, threads=5)
+    answers = iter([Retrying(), Failed(), Lost(), Withheld(), Unreachable(), None])
+    fake = relay([Claimed(tuple(attempt(n) for n in range(6)))], deliver=lambda command: next(answers))
+    dispatcher = Dispatcher(fake, threads=6)
 
     dispatcher.round()
     assert dispatcher.drain(5)
     dispatcher.round()
 
-    assert fake.deliver.call_count == 5
-    assert fake.claim.call_args_list[-1].args == (ClaimDeliveries(5),)
+    assert fake.deliver.call_count == 6
+    assert fake.claim.call_args_list[-1].args == (ClaimDeliveries(6),)
 
 
 def test_a_stop_lets_a_delivery_in_flight_finish():
@@ -333,3 +345,11 @@ def test_a_stop_does_not_wait_for_a_delivery_that_hangs():
 
     assert took < 2
     assert fake.deliver.call_count == 1
+
+
+def test_a_delivery_withheld_is_an_answer_like_any_other_and_logs_no_error(caplog):
+    dispatcher = Dispatcher(relay([Claimed((attempt(1),))], deliver=lambda command: Withheld()))
+    with caplog.at_level("WARNING"):
+        dispatcher.round()
+        assert dispatcher.drain(5)
+    assert caplog.records == []

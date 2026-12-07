@@ -36,6 +36,12 @@ class Attempt:
     """The JSON text posted: the delivery's ID, kind, sender, name, payload and attempt number."""
     lease_until: int
     """When the attempt's lease ends, in epoch seconds: one not yet made 15 seconds before then is not made."""
+    kind: str
+    """`job`, or `event` for an event's copy."""
+    sender: str
+    name: str
+    """The delivery's kind, its sender and the job's or the event's name: what is read again just before the post, to
+    see that the delivery is still allowed and still goes to `url`."""
 
 
 @dataclass(frozen=True)

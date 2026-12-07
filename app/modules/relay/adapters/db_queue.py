@@ -8,7 +8,7 @@ from sqlmodel import and_, case, col, delete, exists, func, or_, select, union_a
 from app.kernel.errors import Unavailable
 from app.kernel.logic.refill import MICRO, refilled, wait_for
 from app.kernel.refill import Refill
-from app.modules.relay.application.ports.queue import Accepted, Publication
+from app.modules.relay.application.ports.queue import Accepted, Lines, Publication
 from app.modules.relay.domain.delivery import (
     CANCELLED,
     DELIVERED,
@@ -22,9 +22,11 @@ from app.modules.relay.domain.delivery import (
     MOST_ATTEMPTS,
     MOST_FROM_ONE,
     MOST_IN_FLIGHT,
+    MOST_LINES_KEPT,
     MOST_WAITING,
     PENDING,
     Record,
+    Skip,
     Waiting,
 )
 from app.modules.relay.domain.errors import CreditsShort, QueueFull
@@ -34,7 +36,7 @@ from app.platform.sql.balances import KEPT_FOR, forget_keys, give, take
 from app.platform.sql.locks import holding, try_xact_lock, xact_lock
 from app.platform.sql.tables.apps import AppRow
 from app.platform.sql.tables.credits import BalanceRow
-from app.platform.sql.tables.relay import DeliveryRow, PublicationRow
+from app.platform.sql.tables.relay import DeliveryRow, LineRow, PublicationRow
 from app.platform.sql.transaction import transaction, written
 
 DAY = 24 * 60 * 60
@@ -51,6 +53,7 @@ FINISH_PAUSES = (0.5, 1.5)
 """Seconds waited before each new try of an attempt's result, when the database did not answer the one before."""
 D = DeliveryRow
 P = PublicationRow
+L = LineRow
 
 
 class DbQueue:
@@ -66,7 +69,10 @@ class DbQueue:
     waiting), then publication rows by ID, then delivery rows by ID, then balance rows by app and name (names ordered
     as bytes, in the database as in Python), all of them at once and last: a claim gives back what it made final and
     takes its receiver's paces in one walk. Each step of `forget` is a transaction of its own that locks rows of one
-    table only."""
+    table only.
+
+    The lines a cancel and a publish keep are rows of `outcome_lines`, written last in their transaction. Whoever
+    takes or drops them passes over the rows another transaction holds, so no line row is ever waited for."""
 
     def __init__(self, engine: Engine):
         self._engine = engine
@@ -128,8 +134,27 @@ class DbQueue:
     def cancel(self, sender: str, ids: tuple[str, ...], now: int) -> tuple[Record, ...]:
         with transaction(self._engine) as session:
             changed = self._made_final(session, (col(D.sender) == sender, col(D.id).in_(ids), col(D.status) == PENDING), CANCELLED, now)
+            self._keep(session, [L(delivery_id=record.id) for record in changed])
         by_id = {record.id: record for record in changed}
         return tuple(by_id[id] for id in dict.fromkeys(ids) if id in by_id)
+
+    def lines(self, most: int) -> Lines:
+        """The rows are locked, passing over those another transaction holds, then deleted, and what they are about
+        read, all in one transaction: two dispatchers never take the same line."""
+        with transaction(self._engine) as session:
+            taken = session.exec(select(L).order_by(col(L.id)).limit(most).with_for_update(skip_locked=True)).all()
+            if not taken:
+                return Lines((), ())
+            session.exec(delete(L).where(col(L.id).in_([line.id for line in taken])).execution_options(synchronize_session=False))
+            stopped = [line.delivery_id for line in taken if line.delivery_id is not None]
+            left_out = [line.publication_id for line in taken if line.publication_id is not None]
+            deliveries = {row.id: self._record(row) for row in session.exec(select(D).where(col(D.id).in_(stopped)))}
+            publications = {row.id: row for row in session.exec(select(P).where(col(P.id).in_(left_out)))}
+            skips = tuple(
+                Skip(PublicationId(found.id), found.publisher, found.event, tuple(found.skipped or ()))
+                for found in (publications[id] for id in left_out if id in publications)
+            )
+            return Lines(tuple(deliveries[id] for id in stopped if id in deliveries), skips)
 
     def due(self, now: int, limit: int) -> tuple[str, ...]:
         """One query: receivers with a lapsed lease, and those with a delivery due that are not disabled (a receiver
@@ -202,6 +227,17 @@ class DbQueue:
             changed = self._returned(session, statement)
             if status in GIVEN_BACK:
                 self._refund(session, changed, now)
+            return self._record(changed[0]) if changed else None
+
+    def release(self, id: str, attempts: int, now: int) -> Record | None:
+        """One try, unlike `finish`: see the port."""
+        statement = (
+            update(D)
+            .where(col(D.id) == id, col(D.status) == DELIVERING, col(D.attempts) == attempts)
+            .values(status=PENDING, attempts=attempts - 1, due_at=now, lease_until=None)
+        )
+        with transaction(self._engine) as session:
+            changed = self._returned(session, statement)
             return self._record(changed[0]) if changed else None
 
     @contextmanager
@@ -369,6 +405,7 @@ class DbQueue:
             for copy in made
         ]
         if written(session, [row, *rows]):
+            self._keep(session, [L(publication_id=publication)] if skipped else [])
             return Publication(publication, len(made), tuple(skipped), charged)
         return None if key is None else self._published(session, publisher, key, now)
 
@@ -459,6 +496,18 @@ class DbQueue:
         in name order, and each app's balances in name order, so balances are locked in one order."""
         for app in sorted(owed):
             give(session, app, dict(sorted(owed[app].items())), now * MICRO, skip_missing=True)
+
+    def _keep(self, session: Session, lines: list[LineRow]) -> None:
+        """Keeps these lines for a dispatcher, in the caller's transaction, and drops unwritten every line older than
+        the newest `MOST_LINES_KEPT`, so the table stays that small when nothing takes them. A row another
+        transaction holds is being taken or dropped by it, and is passed over."""
+        if not lines:
+            return
+        session.add_all(lines)
+        session.flush()
+        oldest_kept = max(line.id for line in lines if line.id is not None) - MOST_LINES_KEPT
+        outgrown = select(L.id).where(col(L.id) <= oldest_kept).with_for_update(skip_locked=True)
+        session.exec(delete(L).where(col(L.id).in_(outgrown)).execution_options(synchronize_session=False))
 
     def _record(self, row: DeliveryRow) -> Record:
         publication = None if row.publication_id is None else PublicationId(row.publication_id)

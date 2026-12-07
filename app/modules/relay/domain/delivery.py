@@ -30,8 +30,11 @@ due and does not come first in every round."""
 LONGEST_ROUND = 5
 """Seconds after a claim round began that it visits no further receiver and hands out what it claimed."""
 LEASE_LEFT = 15
-"""Seconds of its lease an attempt must still have to be made: the longest attempt, a name looked up in 3 seconds and
-a post of 10, and time to write its result."""
+"""Seconds of its lease an attempt must still have to be made, once it is read that the delivery is still allowed: the
+longest attempt, a name looked up in 3 seconds and a post of 10, and time to write its result."""
+MOST_LINES_KEPT, LINES_A_STEP = 10_000, 500
+"""Lines kept for a dispatcher to write, past which the oldest are dropped unwritten; lines a dispatcher takes at a
+time."""
 LONGEST_ID = 100
 """Characters of an ID a caller names."""
 MOST_SPENT, LONGEST_BALANCE, MOST_CREDITS = 100, 200, 10**12
@@ -74,6 +77,16 @@ class Subscription:
 
 
 @dataclass(frozen=True)
+class Skip:
+    """The subscribers one publish left out because their queue was full."""
+
+    publication: PublicationId
+    publisher: str
+    event: str
+    subscribers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Record:
     """What is known of a delivery, its payload aside."""
 
@@ -103,10 +116,11 @@ class DeliveryRules:
 
     @staticmethod
     def endpoint(kind: str, name: str, sender: Peer | None, receiver: Peer | None, subscription: Subscription | None) -> str | None:
-        """Where a delivery goes now, read at every attempt: None when its sender is gone or disabled, or its receiver
-        is gone. A job goes where the receiver takes it from the sender, if it still does. An event's copy goes to the
-        endpoint of the receiver's subscription to the sender's event, while there is one, the endpoint is still
-        declared and the publisher still lets the receiver hear the event."""
+        """Where a delivery goes now, read at every claim, at every sweep and again just before every post: None when
+        its sender is gone or disabled, or its receiver is gone. A job goes where the receiver takes it from the
+        sender, if it still does. An event's copy goes to the endpoint of the receiver's subscription to the sender's
+        event, while there is one, the endpoint is still declared and the publisher still lets the receiver hear the
+        event."""
         if sender is None or sender.disabled or receiver is None:
             return None
         if kind == JOB:

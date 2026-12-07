@@ -4,14 +4,13 @@ import time
 from collections.abc import Iterable
 
 from app.kernel.errors import Unavailable
-from app.modules.relay.domain.delivery import Record
-from app.modules.relay.domain.values import PublicationId
+from app.modules.relay.domain.delivery import Record, Skip
 from app.platform.loki import Loki, LokiRefused
 
 logger = logging.getLogger(__name__)
 REQUEST_WAIT = 2.0
-"""Seconds a push may wait at each step: it is made inside an app's request (a publish's skips, a cancel's lines), a
-claim round or the sweep, which must not stall on the log server."""
+"""Seconds a push may wait at each step: it is made on an attempt's thread, inside a claim round or inside the sweep,
+none of which may stall on the log server. No request of an app's makes one."""
 MOST_A_PUSH = 1000
 """Lines one push holds."""
 
@@ -30,31 +29,16 @@ class LokiOutcomes:
     def records(self, deliveries: tuple[Record, ...]) -> None:
         """Pushes of `MOST_A_PUSH` lines at most, each waiting at most `REQUEST_WAIT`; one Loki does not take is lost
         and the next is still made."""
-        lines = _lines(deliveries)
-        for start in range(0, len(lines), MOST_A_PUSH):
-            self._push(
-                _streams(lines[start : start + MOST_A_PUSH]), "Lines for deliveries' final statuses were lost: Loki did not take them."
-            )
+        self._pushes(_lines(deliveries), "Lines for deliveries' final statuses were lost: Loki did not take them.")
 
-    def skipped(self, publication: PublicationId, publisher: str, subscribers: tuple[str, ...], event: str) -> None:
-        """One push for the whole publish: it is made in the publisher's request."""
-        streams: dict[str, list[list[str]]] = {}
-        at = str(time.time_ns())
-        for subscriber in subscribers:
-            line = json.dumps(
-                {
-                    "publication": publication,
-                    "event": event,
-                    "publisher": publisher,
-                    "subscriber": subscriber,
-                    "status": "skipped",
-                    "reason": "queue full",
-                }
-            )
-            for app in dict.fromkeys((publisher, subscriber)):
-                streams.setdefault(app, []).append([at, line])
-        lost = "The lines for subscribers left out of a publish were lost: Loki did not take them."
-        self._push([{"stream": {"app": app}, "values": values} for app, values in streams.items()], lost)
+    def skipped(self, skips: tuple[Skip, ...]) -> None:
+        """Pushes as `records` makes them: the sweep makes them, for the publishes whose lines it took together."""
+        self._pushes(_skip_lines(skips), "The lines for subscribers left out of a publish were lost: Loki did not take them.")
+
+    def _pushes(self, lines: list[tuple[str, str]], lost: str) -> None:
+        """The lines in pushes of `MOST_A_PUSH` at most; one Loki does not take is lost and the next is still made."""
+        for start in range(0, len(lines), MOST_A_PUSH):
+            self._push(_streams(lines[start : start + MOST_A_PUSH]), lost)
 
     def _push(self, streams: list[dict], lost: str) -> None:
         """Waits at most `REQUEST_WAIT` at each step. `lost` is logged, and nothing raised, when Loki does not take the
@@ -84,6 +68,26 @@ def _lines(deliveries: Iterable[Record]) -> list[tuple[str, str]]:
             }
         )
         lines += [(app, line) for app in dict.fromkeys((delivery.sender, delivery.receiver))]
+    return lines
+
+
+def _skip_lines(skips: Iterable[Skip]) -> list[tuple[str, str]]:
+    """Each left-out subscriber's line, as `(app, line)`, for the publisher and for that subscriber, once when they
+    are the same app."""
+    lines = []
+    for skip in skips:
+        for subscriber in skip.subscribers:
+            line = json.dumps(
+                {
+                    "publication": skip.publication,
+                    "event": skip.event,
+                    "publisher": skip.publisher,
+                    "subscriber": subscriber,
+                    "status": "skipped",
+                    "reason": "queue full",
+                }
+            )
+            lines += [(app, line) for app in dict.fromkeys((skip.publisher, subscriber))]
     return lines
 
 
