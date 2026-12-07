@@ -14,7 +14,7 @@ and delivery semantics, then the sweep and the dispatcher process). Those commit
 2545 server tests, 558 SDK tests, `mkdocs build --strict`, `alembic check` on Postgres 18 and `deploy/sdk_e2e.py`.
 
 The maintainer answered the twelve owner questions on 2026-12-06: ten "yes, as built" and two "no". Both "no"
-answers are built and **not committed, and neither has had a live run**:
+answers are built, committed (`7b0786d`) and have had a live run:
 
 - **Consent is read again just before each post** (Q10). The sender, the receiver, the consent or subscription and
   the address are read after the claim; a post no longer allowed is not made. The delivery goes back to `pending`,
@@ -39,16 +39,12 @@ answers are built and **not committed, and neither has had a live run**:
    - `finish`: a commit that succeeded but was not acknowledged reads as lost, and its final log line is not written.
    - Tests: no test was removed without a rename or split (server 2488 to 2545, SDK 556 to 558).
    - Fixed after the review, same day: a fourth finding (a lapsed sixth attempt could be posted a seventh time) and
-     three loosened sweep assertions in `tests/worker/test_dispatcher.py`. 2557 server tests pass. Neither fix has had
-     a live run.
-   - The two changes of 2026-12-06 (above) pass the whole gate with 2618 server tests and 558 SDK tests. Not checked,
-     for want of a Postgres server and a live stack where they were built: `alembic check` on Postgres, the new
-     table and its `SKIP LOCKED` statements on Postgres, `deploy/e2e.py` and `deploy/sdk_e2e.py`. `e2e.py` has one
-     new check that has never run ("the cancel's line is written by a dispatcher afterwards, once") and waits up to
-     75 s, not 30, for a skip's line. No test runs two dispatchers at once.
-2. **`docs/rules/proposed.md` holds no open question (2026-12-06) and waits for the maintainer's approval of the
-   exact wording.** Nothing is applied to `docs/rules/invariants.md` and no Lean 4 proof is written in
-   `docs/rules/lean/` until then.
+     three loosened sweep assertions in `tests/worker/test_dispatcher.py`.
+   - On `7b0786d`, rebuilt on a stack that already had data: `deploy/e2e.py` passed all 294 checks and
+     `deploy/sdk_e2e.py` all 112, and `alembic check` on Postgres found nothing to change. The gate passes with 2618
+     server tests and 558 SDK tests. No test runs two dispatchers at once (the live stack has two).
+2. **The maintainer approved the wording of `docs/rules/proposed.md` on 2026-12-06.** Next: apply it to
+   `docs/rules/invariants.md` and write the Lean 4 proofs in `docs/rules/lean/`.
    - It holds 17 entries (R-INV-06, 07, 08, 10, 11, 25, 32, 33, 37 with R-P-31, R-A9, R-A10, and P-34 to P-38). The
      twelve questions are in its list "Decided by the owner, 2026-12-06", with the three earlier decisions.
    - Reworded for the two "no" answers: R-INV-08, R-INV-10, R-INV-11, R-INV-25, R-INV-33, R-INV-37, P-34, P-36 and
@@ -73,7 +69,7 @@ answers are built and **not committed, and neither has had a live run**:
      above its capacity. No code change; a test now pins it.
    - Deployment warning, not a question: `compose.yaml` sets `ALLOW_LOCAL_CALLBACKS=true` (development only;
      production must not).
-4. After the wording is approved: the full gate again, an audit by fresh reviewers, `xarch check --strict`, and the
+4. After the proofs: the full gate again, an audit by fresh reviewers, `xarch check --strict`, and the
    maintainer runs `xarch review` themselves.
 
 Deferred minors (can wait): `wait_for` docstring; count per create; SDK nits; port and label rules; clock leeway and
@@ -88,7 +84,9 @@ claim pacing; the opt-in Postgres proofs.
   `DOORMAN_CALLBACKS_SECRET` to `.env`.
 - A database that already has jobs and credits, made before the table `outcome_lines` was added, needs nothing by
   hand: the API creates the table when it starts (ADR 0015). Start the API before a dispatcher, as Compose does.
-- Live checks use a throwaway Compose project with an override file kept outside the repository. Registrations are
+- Live checks run against the local stack under its default project name (`e2e.py` names its network). When port
+  8000 is taken, move it with an override file kept outside the repository and set `DOORMAN_URL` and `COMPOSE_FILE`
+  (see `deploy/e2e.py`). Never stop another project's containers to free a port. Registrations are
   limited to 10 a minute per address: start `deploy/e2e.py` and `deploy/sdk_e2e.py` at least a minute apart. `e2e.py`
   takes about 450 s.
 - The dispatcher is the only process that holds the callbacks secret. The API never does.

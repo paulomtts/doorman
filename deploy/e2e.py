@@ -4,6 +4,9 @@
 
 It reads local secrets from .env, creates throwaway apps, people and containers, and never prints a secret. It stops
 OpenFGA for one registration, and starts it again. Run it at most once a minute: the registration limit is per address.
+
+When doorman is published on another host port, set DOORMAN_URL to its address (here and for sdk_e2e.py), and set
+COMPOSE_FILE to compose.yaml and the override that moves the port, so a service started again keeps it.
 """
 
 import asyncio
@@ -29,7 +32,7 @@ from doorman_client import Doorman, DoormanError, Never, NoAccess, Take, Unauthe
 
 KEYCLOAK = "http://localhost:8080"
 REALM = f"{KEYCLOAK}/realms/doorman"
-DOORMAN = "http://localhost:8000"
+DOORMAN = os.environ.get("DOORMAN_URL", "http://localhost:8000")
 MAILPIT = "http://localhost:8025"
 CALLBACK = "http://localhost:9999/callback"
 ENV = dict(line.split("=", 1) for line in (Path(__file__).parents[1] / ".env").read_text().splitlines() if "=" in line)
