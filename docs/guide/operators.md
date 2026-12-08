@@ -77,7 +77,7 @@ Issue a one-time registration token for the app's name, and hand it to its devel
 uv run doorman issue-token notes
 ```
 
-Run it wherever `doorman-client` is installed: in the app's folder, or at the checkout's root with
+Run it wherever `doorman-sdk` is installed: in the app's folder, or at the checkout's root with
 `uv run --project clients/python doorman issue-token notes`. It asks for your user name and password (or reads
 `DOORMAN_OPERATOR` and `DOORMAN_OPERATOR_PASSWORD`), and shows the token. The developer then runs `doorman register`
 ([Your app's definition](guide/definition.md)); without the SDK, see [HTTP API](reference/http-api.md#register).

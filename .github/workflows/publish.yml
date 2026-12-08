@@ -1,4 +1,4 @@
-# Publishes the Python SDK (clients/python, `doorman-client`) to PyPI. Pushing a tag `client-vX.Y.Z` tests the SDK,
+# Publishes the Python SDK (clients/python, `doorman-sdk`) to PyPI. Pushing a tag `client-vX.Y.Z` tests the SDK,
 # checks that X.Y.Z is the version in clients/python/pyproject.toml, builds the sdist and wheel, and uploads them with
 # the PyPI API token in the repository secret PYPI_TOKEN. A manual run does everything except the upload: a dry run.
 name: PyPI

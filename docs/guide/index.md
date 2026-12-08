@@ -4,7 +4,7 @@ Sign-in and access control for our apps, so no app builds them again.
 
 doorman is a shared service. Your app sends people to it to sign in, and asks it one question before it acts: **may
 this person do this to this item?** Accounts, passwords, invitations, roles and who was given what live in doorman;
-your app keeps only its own data. You use it through a Python SDK, `doorman-client`, with any framework or none:
+your app keeps only its own data. You use it through a Python SDK, `doorman-sdk`, with any framework or none:
 
 ```python
 from doorman_client import Definition, Doorman
@@ -44,7 +44,7 @@ await doorman.items.grant("note", note_id, reader, "reader")
 ```mermaid
 flowchart LR
     Person["Person in a browser"] -->|signs in| Keycloak
-    Person -->|uses| App["Your app + doorman-client"]
+    Person -->|uses| App["Your app + doorman-sdk"]
     App -->|"sign-in, can?, items, invitations, credits, jobs"| doorman
     doorman -.->|"jobs and events, by webhook"| App
     App -.->|logs, through its own Alloy| doorman

@@ -42,13 +42,13 @@ name = "notes"
 version = "0.1.0"
 description = "A small notes app on doorman, in one file: sign-in, items, checks, sharing by email and logs."
 requires-python = ">=3.12"
-dependencies = ["doorman-client", "fastapi>=0.115", "uvicorn>=0.30"]
+dependencies = ["doorman-sdk", "fastapi>=0.115", "uvicorn>=0.30"]
 
 [tool.uv]
 package = false
 
 [tool.uv.sources]
-doorman-client = { path = "../../clients/python", editable = true }
+doorman-sdk = { path = "../../clients/python", editable = true }
 ```
 
 Then, in that folder:
@@ -58,7 +58,7 @@ uv sync
 ```
 
 ???+ question "Why install the SDK from a path?"
-    `doorman-client` lives in the doorman repository, in `clients/python`, and is not on PyPI. From a folder outside
+    `doorman-sdk` lives in the doorman repository, in `clients/python`, and is not on PyPI. From a folder outside
     the checkout, point `path` at your checkout's `clients/python` instead. `package = false` says this folder is an
     app, not a library: `uv sync` installs what it needs and nothing of its own.
 
@@ -116,7 +116,7 @@ notes: dict[str, str] = {}
 
 ## Step 2 — Register it
 
-**The operator**, anywhere `doorman-client` is installed (this folder will do), issues a one-time token for the name:
+**The operator**, anywhere `doorman-sdk` is installed (this folder will do), issues a one-time token for the name:
 
 ```sh
 uv run doorman issue-token notes

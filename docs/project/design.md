@@ -7,7 +7,7 @@
 One shared setup that gives every app sign-in, roles and per-item access control. Keycloak signs people in and holds
 accounts and app roles. OpenFGA answers permission questions about items. `doorman`, a small service of ours, is the
 only thing apps manage either of them through, so an app can touch only what is its own. A Python SDK
-(`doorman-client`) wraps every doorman route. This describes what is built; the queue and credits are approved and not
+(`doorman-sdk`) wraps every doorman route. This describes what is built; the queue and credits are approved and not
 built ([design](../superpowers/specs/2026-12-05-queue-and-credits-design.md)).
 
 ## Components and how they fit

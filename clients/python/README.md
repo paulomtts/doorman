@@ -1,10 +1,10 @@
-# doorman-client
+# doorman-sdk
 
 doorman's Python SDK. Every route doorman serves is a method here: an app writes no HTTP call, handles no token and
 declares no wrapper class. It works with any framework, or none. Python 3.12 or later; every method is async.
 
 ```
-uv add "doorman-client @ git+<this repository>#subdirectory=clients/python"
+uv add "doorman-sdk @ git+<this repository>#subdirectory=clients/python"
 ```
 
 ## The app

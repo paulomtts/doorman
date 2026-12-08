@@ -1,5 +1,5 @@
 [project]
-name = "doorman-client"
+name = "doorman-sdk"
 version = "0.1.0"
 description = "doorman's Python SDK: registration, items, members, checks, logs and operator actions, as plain async calls."
 readme = "README.md"
