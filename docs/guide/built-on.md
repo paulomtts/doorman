@@ -21,7 +21,7 @@ and you run your own **Alloy**. OpenFGA, PostgreSQL and Loki stay behind doorman
 
 ```mermaid
 flowchart LR
-    App["Your app + doorman-client"] --> doorman
+    App["Your app + doorman-sdk"] --> doorman
     App -.->|logs| Alloy["Your Alloy"] -.-> doorman
     doorman --> Keycloak
     doorman --> OpenFGA
